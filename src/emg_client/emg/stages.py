@@ -334,10 +334,14 @@ class NotchStage(SosFilterStage):
             q_factor=config.notch_q,
             order=config.notch_order,
             ripple_db=config.notch_ripple_db,
-            highcut_hz=config.highcut_hz,
+            highcut_hz=(
+                config.highcut_hz if config.enable_bandpass else config.nyquist_limit_hz
+            ),
             nyquist_margin_hz=config.nyquist_margin_hz,
             comb_max_freq_hz=config.comb_max_freq_hz,
-            comb_exclude_highcut_edge=config.comb_exclude_highcut_edge,
+            comb_exclude_highcut_edge=(
+                config.comb_exclude_highcut_edge and config.enable_bandpass
+            ),
             num_channels=num_channels,
         )
 

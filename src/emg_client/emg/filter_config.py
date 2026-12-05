@@ -7,6 +7,7 @@ from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal
 
+from emg_client.config.models import MIN_TARGET_SAMPLE_RATE_HZ
 from emg_client.emg.contracts import BleConstants
 
 if TYPE_CHECKING:
@@ -19,7 +20,7 @@ NormalizeMode = Literal["none", "scale", "zscore"]
 UpdateStrategy = Literal["reset", "preserve_zi", "warm_start"]
 SegmentResetMode = Literal["steady_init", "zero"]
 
-MIN_PIPELINE_SAMPLE_RATE_HZ = 100
+MIN_PIPELINE_SAMPLE_RATE_HZ = MIN_TARGET_SAMPLE_RATE_HZ
 _LEGACY_WARMUP_SAMPLES = 500
 
 VALID_NOTCH_STRATEGIES: tuple[NotchStrategy, ...] = ("none", "single", "comb")
@@ -120,10 +121,16 @@ class EmgPipelineConfig:
         nyquist_limit = nyquist_hz - nyquist_margin
         lowcut = _require_finite_float("lowcut_hz", self.lowcut_hz)
         highcut = _require_finite_float("highcut_hz", self.highcut_hz)
-        if not (0.0 < lowcut < highcut <= nyquist_limit):
+        if self.enable_bandpass:
+            if not (0.0 < lowcut < highcut <= nyquist_limit):
+                raise ValueError(
+                    f"Bandpass edges must satisfy 0 < lowcut_hz ({lowcut}) < "
+                    f"highcut_hz ({highcut}) <= fs/2 - nyquist_margin_hz ({nyquist_limit}) "
+                    f"for fs={fs} Hz"
+                )
+        elif not (0.0 < lowcut < highcut):
             raise ValueError(
-                f"Bandpass edges must satisfy 0 < lowcut_hz ({lowcut}) < highcut_hz ({highcut}) "
-                f"<= fs/2 - nyquist_margin_hz ({nyquist_limit}) for fs={fs} Hz"
+                f"Bandpass edges must satisfy 0 < lowcut_hz ({lowcut}) < highcut_hz ({highcut})"
             )
         object.__setattr__(self, "lowcut_hz", lowcut)
         object.__setattr__(self, "highcut_hz", highcut)
@@ -202,8 +209,11 @@ class EmgPipelineConfig:
                     f"({self.effective_comb_upper_limit_hz})"
                 )
             if (
-                self.notch_strategy == "comb" and self.comb_exclude_highcut_edge
-                and self.comb_max_freq_hz is None and notch_freq >= highcut - 1e-9
+                self.notch_strategy == "comb"
+                and self.enable_bandpass
+                and self.comb_exclude_highcut_edge
+                and self.comb_max_freq_hz is None
+                and notch_freq >= highcut - 1e-9
             ):
                 raise ValueError("Comb notch fundamental must be below the excluded highcut edge")
 
@@ -279,10 +289,11 @@ class EmgPipelineConfig:
 
     @property
     def effective_comb_upper_limit_hz(self) -> float:
-        base_upper = (
-            self.comb_max_freq_hz if self.comb_max_freq_hz is not None else self.highcut_hz
-        )
-        return min(base_upper, self.nyquist_limit_hz)
+        if self.comb_max_freq_hz is not None:
+            return min(self.comb_max_freq_hz, self.nyquist_limit_hz)
+        if self.enable_bandpass:
+            return min(self.highcut_hz, self.nyquist_limit_hz)
+        return self.nyquist_limit_hz
 
     def notch_bandwidth_at(self, freq_hz: float) -> float:
         """Compute stopband bandwidth (Hz) at harmonic frequency `freq_hz`."""
@@ -307,7 +318,12 @@ class EmgPipelineConfig:
             upper_limit_hz=self.effective_comb_upper_limit_hz,
             excluded_highcut_hz=(
                 self.highcut_hz
-                if self.comb_exclude_highcut_edge and self.comb_max_freq_hz is None else None
+                if (
+                    self.enable_bandpass
+                    and self.comb_exclude_highcut_edge
+                    and self.comb_max_freq_hz is None
+                )
+                else None
             ),
         )
 
@@ -320,15 +336,22 @@ class EmgPipelineConfig:
         """Return a new config synchronized to `fs` with optional Nyquist clamping."""
         target_fs = _require_finite_float("fs", fs)
         target_nyquist_limit = (target_fs / 2.0) - self.nyquist_margin_hz
-        new_highcut = (
-            min(self.highcut_hz, target_nyquist_limit) if clamp_highcut else self.highcut_hz
-        )
+        new_lowcut = self.lowcut_hz
+        new_highcut = self.highcut_hz
+        if clamp_highcut and self.enable_bandpass:
+            new_highcut = min(self.highcut_hz, target_nyquist_limit)
+            if new_lowcut >= new_highcut and target_nyquist_limit > 0.1:
+                new_lowcut = min(
+                    max(0.1, round(target_nyquist_limit * 0.1, 1)),
+                    round(new_highcut - 0.1, 1),
+                )
         new_comb_max = self.comb_max_freq_hz
         if new_comb_max is not None and clamp_highcut:
             new_comb_max = min(new_comb_max, target_nyquist_limit)
         return replace(
             self,
             fs=target_fs,
+            lowcut_hz=new_lowcut,
             highcut_hz=new_highcut,
             comb_max_freq_hz=new_comb_max,
         )

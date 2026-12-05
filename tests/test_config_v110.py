@@ -78,12 +78,15 @@ def test_effective_nyquist_and_static_upsampling() -> None:
     EmgConfig(
         resampler=EmgResamplerConfig(target_sample_rate_hz=1500, allow_static_upsampling=True),
     ).validate()
-    with pytest.raises(ValueError, match="1000"):
-        validate_sample_rate_hz(500)
+    with pytest.raises(ValueError, match="between 50 and 4000"):
+        validate_sample_rate_hz(49)
+    with pytest.raises(ValueError, match="between 50 and 4000"):
+        validate_sample_rate_hz(4001)
 
 
 @pytest.mark.parametrize(("field", "value"), [
-    ("target_sample_rate_hz", 500.0), ("target_sample_rate_hz", 99), ("n_half", True),
+    ("target_sample_rate_hz", 500.0), ("target_sample_rate_hz", 19),
+    ("target_sample_rate_hz", 4001), ("n_half", True),
     ("kaiser_beta", float("nan")), ("cutoff_ratio", 0.35), ("prefill_mode", "pchip"),
     ("max_interp_gap_ms", 8.1), ("filter_reset_gap_ms", 1.9), ("enabled", "false"),
 ])

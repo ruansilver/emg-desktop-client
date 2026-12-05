@@ -33,7 +33,7 @@ from PySide6.QtWidgets import (
 
 from emg_client.emg.contracts import BleConstants, EmgBatch, EmgStandardizedBatch
 from emg_client.gui.theme import get_theme_tokens
-from emg_client.gui.waveform_model import EmgRingBufferModel
+from emg_client.gui.waveform_model import DEFAULT_WAVEFORM_SAMPLE_RATE_HZ, EmgRingBufferModel
 from emg_client.gui.waveform_render import WaveformRenderer
 
 _LEFT_GUTTER_PX = 86
@@ -214,7 +214,7 @@ class EmgWaveformMonitor(QWidget):
         parent: QWidget | None = None,
         *,
         channels: int = BleConstants.EMG_CHANNEL_COUNT,
-        sample_rate_hz: int = BleConstants.MAX_SAMPLE_RATE_HZ,
+        sample_rate_hz: int = DEFAULT_WAVEFORM_SAMPLE_RATE_HZ,
         history_seconds: float = 6.0,
         refresh_hz: int = 60,
         model: EmgRingBufferModel | None = None,
@@ -1400,16 +1400,27 @@ class EmgWaveformMonitor(QWidget):
                             painter.drawEllipse(pt, 2.2, 2.2)
                     painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
             else:
-                hi = y_max.copy()
-                lo = y_min.copy()
-                if hi.size > 1:
-                    hi[1:] = np.minimum(hi[1:], y_min[:-1])
-                    lo[1:] = np.maximum(lo[1:], y_max[:-1])
-                lo = np.maximum(lo, hi + 0.6)
-                painter.setPen(_pen(wave, 1))
-                points = _point_polygon(np.repeat(x_coords, 2),
-                                        np.column_stack((hi, lo)).reshape(-1))
-                painter.drawLines(points.data(), len(points) // 2)
+                px_per_bin = plot_w / max(1, bins)
+                if px_per_bin > 1.5 and bool(np.allclose(y_max, y_min, atol=1e-6)):
+                    painter.setPen(_pen(wave, 1.15))
+                    if len(x_coords) == 1:
+                        painter.drawLine(
+                            QPointF(x_coords[0], y_max[0] - 1.5),
+                            QPointF(x_coords[0], y_max[0] + 1.5),
+                        )
+                    else:
+                        painter.drawPolyline(_point_polygon(x_coords, y_max))
+                else:
+                    hi = y_max.copy()
+                    lo = y_min.copy()
+                    if hi.size > 1:
+                        hi[1:] = np.minimum(hi[1:], y_min[:-1])
+                        lo[1:] = np.maximum(lo[1:], y_max[:-1])
+                    lo = np.maximum(lo, hi + 0.6)
+                    painter.setPen(_pen(wave, 1))
+                    points = _point_polygon(np.repeat(x_coords, 2),
+                                            np.column_stack((hi, lo)).reshape(-1))
+                    painter.drawLines(points.data(), len(points) // 2)
 
     def _draw_y_ticks(
         self,

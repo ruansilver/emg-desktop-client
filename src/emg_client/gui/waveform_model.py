@@ -17,6 +17,7 @@ from emg_client.emg.contracts import BleConstants, EmgBatch, EmgStandardizedBatc
 from emg_client.emg.quality_status import BIT_AFTER_EPOCH_BREAK, BIT_DROPOUT_FILL, BIT_FILTER_WARMUP
 
 Envelope = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
+DEFAULT_WAVEFORM_SAMPLE_RATE_HZ = 2000
 
 
 class EmgRingBufferModel(QObject):
@@ -28,7 +29,7 @@ class EmgRingBufferModel(QObject):
 
     def __init__(
         self, *, channels: int = BleConstants.EMG_CHANNEL_COUNT,
-        sample_rate_hz: int = BleConstants.MAX_SAMPLE_RATE_HZ,
+        sample_rate_hz: int = DEFAULT_WAVEFORM_SAMPLE_RATE_HZ,
         history_seconds: float = 6.0,
     ) -> None:
         super().__init__()  # Lifetime follows Python owners, not one particular view.

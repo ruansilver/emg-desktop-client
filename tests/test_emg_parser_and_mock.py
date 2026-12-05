@@ -47,10 +47,10 @@ def test_ble_constants_and_command_builder_exact_android_match() -> None:
     )
     assert cmd8_2000 == b'{"cmd":8,"req":100,"sr":2000,"u":true,"m":false,"d":true}'
 
-    with pytest.raises(ValueError, match="between 1000 and 2000"):
-        BleConstants.build_config_command(sampling_rate=500)
-    with pytest.raises(ValueError, match="between 1000 and 2000"):
-        BleConstants.build_config_command(sampling_rate=2500)
+    with pytest.raises(ValueError, match="between 50 and 4000"):
+        BleConstants.build_config_command(sampling_rate=49)
+    with pytest.raises(ValueError, match="between 50 and 4000"):
+        BleConstants.build_config_command(sampling_rate=4001)
 
     cmd3 = BleConstants.build_start_command()
     assert cmd3 == b'{"cmd":3,"req":201}'

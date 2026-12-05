@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 from emg_client.config.models import (
+    MAX_HARDWARE_SAMPLE_RATE_HZ,
+    MAX_TARGET_SAMPLE_RATE_HZ,
+    MIN_HARDWARE_SAMPLE_RATE_HZ,
+    MIN_TARGET_SAMPLE_RATE_HZ,
     AppConfig,
     CloudPlatformConfig,
     ConfigValidationError,
@@ -16,6 +20,10 @@ from emg_client.config.models import (
 )
 
 __all__ = [
+    "MAX_HARDWARE_SAMPLE_RATE_HZ",
+    "MAX_TARGET_SAMPLE_RATE_HZ",
+    "MIN_HARDWARE_SAMPLE_RATE_HZ",
+    "MIN_TARGET_SAMPLE_RATE_HZ",
     "AppConfig",
     "CloudPlatformConfig",
     "ConfigValidationError",

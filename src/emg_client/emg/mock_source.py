@@ -1,4 +1,4 @@
-"""First-class 1000..2000Hz MockEmgSource with FAD3 binary round-trip and fault injection."""
+"""First-class 50..4000Hz MockEmgSource with FAD3 binary round-trip and fault injection."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ from emg_client.platform_adapters.base import BleAdapter
 from emg_client.platform_adapters.clock import host_monotonic_ns
 
 DEFAULT_MOCK_DEVICE_ID = "mock:wristband-2000hz"
+DEFAULT_MOCK_SAMPLE_RATE_HZ = 2000
 _WIRE_SEGMENT = np.dtype([("tick", ">u8"), ("channels", ">u2"), ("adc", ">u2", (16,))])
 
 
@@ -45,13 +46,13 @@ class MockWaveformConfig:
 
 
 class MockEmgSource(EmgDeviceSource):
-    """High-rate (1000..2000Hz) mock EMG source generating and decoding real FAD3 frames."""
+    """Wide-rate (50..4000Hz) mock EMG source generating and decoding real FAD3 frames."""
 
     def __init__(
         self,
         device_id: str = DEFAULT_MOCK_DEVICE_ID,
         *,
-        sample_rate_hz: int = BleConstants.MAX_SAMPLE_RATE_HZ,
+        sample_rate_hz: int = DEFAULT_MOCK_SAMPLE_RATE_HZ,
         segments_per_packet: int = 10,
         start_tick_ms: int = 1_000,
         realtime_pacing: bool = True,

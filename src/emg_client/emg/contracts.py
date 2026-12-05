@@ -9,6 +9,7 @@ from typing import Literal
 
 import numpy as np
 
+from emg_client.config.models import MAX_HARDWARE_SAMPLE_RATE_HZ, MIN_HARDWARE_SAMPLE_RATE_HZ
 from emg_client.platform_adapters.base import is_valid_ble_device_id, normalize_ble_device_id
 from emg_client.platform_adapters.clock import host_monotonic_ns
 
@@ -30,8 +31,8 @@ class BleConstants:
     # uint64 raw tick (configured ms/us), uint16 ch_count, 16xuint16 ADC.
     FAD3_SEGMENT_BYTES: int = 42
 
-    MIN_SAMPLE_RATE_HZ: int = 1000
-    MAX_SAMPLE_RATE_HZ: int = 2000
+    MIN_SAMPLE_RATE_HZ: int = MIN_HARDWARE_SAMPLE_RATE_HZ
+    MAX_SAMPLE_RATE_HZ: int = MAX_HARDWARE_SAMPLE_RATE_HZ
     DEFAULT_SAMPLE_RATE_HZ: int = 1000
 
     REQUEST_MTU: int = 502
@@ -91,7 +92,7 @@ class BleConstants:
 
 
 def validate_sample_rate_hz(sample_rate_hz: int) -> int:
-    """Validate that EMG sample rate is an integer within 1000..2000 Hz (CTX-010)."""
+    """Validate that EMG sample rate is an integer within 50..4000 Hz."""
     if isinstance(sample_rate_hz, bool) or not isinstance(sample_rate_hz, int):
         raise ValueError(f"sample_rate_hz must be an integer, got {sample_rate_hz!r}")
     if not (BleConstants.MIN_SAMPLE_RATE_HZ <= sample_rate_hz <= BleConstants.MAX_SAMPLE_RATE_HZ):

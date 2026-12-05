@@ -5,10 +5,12 @@ from math import ceil, floor
 from PySide6.QtCore import QSignalBlocker, Signal
 from PySide6.QtWidgets import QCheckBox, QFormLayout, QHBoxLayout, QLabel
 
-from emg_client.config.models import EmgConfig
+from emg_client.config.models import MAX_TARGET_SAMPLE_RATE_HZ, EmgConfig
 from emg_client.emg.filter_config import EmgPipelineConfig
 from emg_client.gui.components import CollapsibleSectionCard, LabeledSliderSpin
 from emg_client.gui.panels.controls import combo
+
+_MAX_FILTER_CUTOFF_HZ = round(MAX_TARGET_SAMPLE_RATE_HZ / 2.0 - 5.0, 1)
 
 
 class EmgProcessingPanel(CollapsibleSectionCard):
@@ -23,10 +25,20 @@ class EmgProcessingPanel(CollapsibleSectionCard):
         self.normalize.setChecked(config.enable_normalize)
 
         self.lowcut = LabeledSliderSpin(
-            "低截止频率", 0.1, 999.8, config.bandpass_low_hz, decimals=1, suffix=" Hz"
+            "低截止频率",
+            0.1,
+            round(_MAX_FILTER_CUTOFF_HZ - 0.1, 1),
+            config.bandpass_low_hz,
+            decimals=1,
+            suffix=" Hz",
         )
         self.highcut = LabeledSliderSpin(
-            "高截止频率", 0.2, 999.9, config.bandpass_high_hz, decimals=1, suffix=" Hz"
+            "高截止频率",
+            0.2,
+            _MAX_FILTER_CUTOFF_HZ,
+            config.bandpass_high_hz,
+            decimals=1,
+            suffix=" Hz",
         )
         self.order = LabeledSliderSpin("带通阶数", 1, 10, config.bandpass_order)
 
@@ -86,11 +98,13 @@ class EmgProcessingPanel(CollapsibleSectionCard):
         """Constrain filter settings before the new acquisition configuration is saved."""
         notch = self.notch.currentData()
         hz = self.notch_freq.currentData()
-        limit = self.config.effective_sample_rate_hz / 2 - 5.0
+        limit = round(self.config.effective_sample_rate_hz / 2.0 - 5.0, 1)
+        bandpass_enabled = self.bandpass.isChecked()
         # The filter uses a 4 Hz stopband and, by default, excludes the highcut edge.
         single_allowed = 2.0 < hz <= limit
         comb_min = (
-            (floor(hz * 10) + 1) / 10 if self.config.comb_exclude_highcut_edge
+            (floor(hz * 10) + 1) / 10
+            if (bandpass_enabled and self.config.comb_exclude_highcut_edge)
             else ceil(hz * 10) / 10
         )
         comb_allowed = single_allowed and comb_min <= limit
@@ -100,17 +114,32 @@ class EmgProcessingPanel(CollapsibleSectionCard):
             with QSignalBlocker(self.notch):
                 self.notch.setCurrentIndex(self.notch.findData("none"))
             notch = "none"
-        min_high = comb_min if notch == "comb" else 0.2
-        if self.lowcut.value() >= limit:
-            self.lowcut.set_range(0.1, limit - 0.1)
-        self.highcut.set_range(max(min_high, round(self.lowcut.value() + 0.1, 1)), limit)
+        min_high = comb_min if (notch == "comb" and bandpass_enabled) else 0.2
+        cur_low = max(0.1, float(self.lowcut.value()))
+        cur_high = float(self.highcut.value())
+        clamped_high = min(max(cur_high, min_high), limit)
+        min_span = max(1.0, round(limit * 0.2, 1))
+        if (
+            cur_low >= limit
+            or cur_low >= clamped_high
+            or (cur_high > limit and clamped_high - cur_low < min_span)
+        ):
+            target_low = max(0.1, round(limit * 0.1, 1))
+            new_low = min(target_low, round(clamped_high - 0.1, 1))
+        else:
+            new_low = cur_low
+        new_high = max(clamped_high, round(new_low + 0.1, 1))
+        self.lowcut.set_range(0.1, round(limit - 0.1, 1))
+        self.highcut.set_range(min_high, limit)
+        self.lowcut.set_value(new_low)
+        self.highcut.set_value(new_high)
         self.lowcut.set_range(0.1, round(self.highcut.value() - 0.1, 1))
         self.highcut.set_range(max(min_high, round(self.lowcut.value() + 0.1, 1)), limit)
         # Keep the frequency selector available if a different fundamental would fit.
         self.notch_freq.setEnabled(notch != "none" or not comb_allowed)
         self.notch.setToolTip(f"当前输出率允许的最高滤波频率为 {limit:g} Hz")
         for control in (self.order, self.lowcut, self.highcut):
-            control.setEnabled(self.bandpass.isChecked())
+            control.setEnabled(bandpass_enabled)
 
         cfg = self.config
         cfg.bandpass_low_hz = float(self.lowcut.value())
@@ -119,9 +148,9 @@ class EmgProcessingPanel(CollapsibleSectionCard):
         cfg.enable_notch = notch != "none"
 
     def _update(self) -> None:
-        self.refresh_sampling()
         cfg = self.config
         cfg.enable_bandpass = self.bandpass.isChecked()
+        self.refresh_sampling()
         cfg.bandpass_order = int(self.order.value())
         cfg.notch_freq_hz = self.notch_freq.currentData()
         cfg.rectify_mode = self.rectify.currentData()

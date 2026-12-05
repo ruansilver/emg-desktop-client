@@ -156,7 +156,7 @@ def test_sampling_lock_and_explicit_upsampling(window: EmgMainWindow) -> None:
     panel = window.ble_panel
     filters = window.processing_panel
     assert panel.target_sample_rate.value() == 1500
-    assert panel.target_sample_rate.spinbox.maximum() == 2000
+    assert panel.target_sample_rate.spinbox.maximum() == 4000
     panel.update_status({"is_connected": True, "is_streaming": False})
     panel.set_locked(True)
     controls = (panel.sample_rate, panel.target_sample_rate, panel.max_interp_gap,

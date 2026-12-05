@@ -43,7 +43,7 @@ class EmgPipeline:
     Guarantees:
     - Mathematical equivalence (< 1e-10 double precision) with Android `libemg_filter.so`
       at default 1000 Hz settings;
-    - Sample rates from 100 to 2000 Hz with Nyquist safety enforcement;
+    - Sample rates from 20 to 4000 Hz with Nyquist safety enforcement;
     - 100% preservation of unfiltered `EmgBatch.raw_uv` (zero warmup sample dropping);
     - Sub-millisecond batch hot-reload (`update_config`) with `FilterEpochEvent` audit trail.
     """
@@ -118,9 +118,9 @@ class EmgPipeline:
     ]:
         previous_cfg = getattr(self, "_config", None)
         bp_keys = ("fs", "enable_bandpass", "lowcut_hz", "highcut_hz", "bandpass_order")
-        notch_keys = ("fs", "notch_strategy", "notch_freq_hz", "notch_width_mode",
-                      "notch_bandwidth_hz", "notch_q", "notch_order", "notch_ripple_db",
-                      "highcut_hz", "nyquist_margin_hz", "comb_max_freq_hz",
+        notch_keys = ("fs", "enable_bandpass", "notch_strategy", "notch_freq_hz",
+                      "notch_width_mode", "notch_bandwidth_hz", "notch_q", "notch_order",
+                      "notch_ripple_db", "highcut_hz", "nyquist_margin_hz", "comb_max_freq_hz",
                       "comb_exclude_highcut_edge")
 
         def unchanged(keys: tuple[str, ...]) -> bool:

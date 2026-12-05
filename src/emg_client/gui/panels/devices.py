@@ -5,7 +5,13 @@ from dataclasses import asdict, replace
 from PySide6.QtCore import QSignalBlocker, Signal
 from PySide6.QtWidgets import QCheckBox, QFormLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy
 
-from emg_client.config.models import EmgConfig
+from emg_client.config.models import (
+    MAX_HARDWARE_SAMPLE_RATE_HZ,
+    MAX_TARGET_SAMPLE_RATE_HZ,
+    MIN_HARDWARE_SAMPLE_RATE_HZ,
+    MIN_TARGET_SAMPLE_RATE_HZ,
+    EmgConfig,
+)
 from emg_client.emg.mock_source import DEFAULT_MOCK_DEVICE_ID
 from emg_client.gui.components import (
     CollapsibleSectionCard,
@@ -49,15 +55,22 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.device_row = DeviceSelectorRow("EMG 设备")
         self.device_row.refresh.setText("扫描设备")
         self.sample_rate = LabeledSliderSpin(
-            "硬件标称采样率", 1000, 2000, config.sample_rate_hz, suffix=" Hz"
+            "硬件标称采样率",
+            MIN_HARDWARE_SAMPLE_RATE_HZ,
+            MAX_HARDWARE_SAMPLE_RATE_HZ,
+            config.sample_rate_hz,
+            suffix=" Hz",
         )
         self.resampling_enabled = QCheckBox("启用重采样")
         self.resampling_enabled.setChecked(config.resampler.enabled)
         self.allow_static_upsampling = QCheckBox("允许静态上采样兼容模式")
         self.allow_static_upsampling.setChecked(config.resampler.allow_static_upsampling)
         self.target_sample_rate = LabeledSliderSpin(
-            "目标记录采样率", 100, self._target_rate_limit(),
-            config.resampler.target_sample_rate_hz, suffix=" Hz",
+            "目标记录采样率",
+            MIN_TARGET_SAMPLE_RATE_HZ,
+            self._target_rate_limit(),
+            config.resampler.target_sample_rate_hz,
+            suffix=" Hz",
         )
         self.max_interp_gap = LabeledSliderSpin(
             "允许插值的最大缺失时长", 1, 8, config.resampler.max_interp_gap_ms,
@@ -147,12 +160,12 @@ class BleDevicePanel(CollapsibleSectionCard):
 
     def _target_rate_limit(self) -> int:
         if self.allow_static_upsampling.isChecked() or not self.resampling_enabled.isChecked():
-            return 2000
+            return MAX_TARGET_SAMPLE_RATE_HZ
         return int(self.sample_rate.value())
 
     def _sampling_edited(self) -> None:
         self.config.sample_rate_hz = int(self.sample_rate.value())
-        self.target_sample_rate.set_range(100, self._target_rate_limit())
+        self.target_sample_rate.set_range(MIN_TARGET_SAMPLE_RATE_HZ, self._target_rate_limit())
         self.config.resampler = replace(
             self.config.resampler,
             enabled=self.resampling_enabled.isChecked(),

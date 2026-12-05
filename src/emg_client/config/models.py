@@ -18,6 +18,11 @@ VALID_ACCELERATORS = {"auto", "gpu", "cpu"}
 VALID_DISCRETE_SUB_MODES = {"fast_transition", "fixed_window"}
 VALID_THEMES = {"light", "dark"}
 
+MIN_HARDWARE_SAMPLE_RATE_HZ = 50
+MAX_HARDWARE_SAMPLE_RATE_HZ = 4000
+MIN_TARGET_SAMPLE_RATE_HZ = 20
+MAX_TARGET_SAMPLE_RATE_HZ = 4000
+
 
 class ConfigValidationError(ValueError):
     """Raised when configuration values violate domain constraints."""
@@ -46,7 +51,10 @@ class EmgResamplerConfig:
             raise ConfigValidationError(
                 "emg.resampler requires grid_polyphase_fir and linear prefill"
             )
-        for name, low, high in (("target_sample_rate_hz", 100, 2000), ("n_half", 8, 16)):
+        for name, low, high in (
+            ("target_sample_rate_hz", MIN_TARGET_SAMPLE_RATE_HZ, MAX_TARGET_SAMPLE_RATE_HZ),
+            ("n_half", 8, 16),
+        ):
             value = getattr(self, name)
             if type(value) is not int or not low <= value <= high:
                 raise ConfigValidationError(
@@ -147,9 +155,13 @@ class EmgConfig:
             raise ConfigValidationError(
                 f"Invalid emg.source_kind={self.source_kind!r}; expected one of {VALID_EMG_SOURCES}"
             )
-        if type(self.sample_rate_hz) is not int or not 1000 <= self.sample_rate_hz <= 2000:
+        if (
+            type(self.sample_rate_hz) is not int
+            or not MIN_HARDWARE_SAMPLE_RATE_HZ <= self.sample_rate_hz <= MAX_HARDWARE_SAMPLE_RATE_HZ
+        ):
             raise ConfigValidationError(
-                f"emg.sample_rate_hz must be between 1000 and 2000 Hz, got {self.sample_rate_hz}"
+                f"emg.sample_rate_hz must be between {MIN_HARDWARE_SAMPLE_RATE_HZ} and "
+                f"{MAX_HARDWARE_SAMPLE_RATE_HZ} Hz, got {self.sample_rate_hz}"
             )
         if self.channels != 16:
             raise ConfigValidationError(f"emg.channels must be 16, got {self.channels}")
@@ -171,10 +183,25 @@ class EmgConfig:
             raise ConfigValidationError("emg.rate_window_seconds must be in [0.25, 2.0]")
 
         nyquist_limit = self.effective_sample_rate_hz / 2.0 - 5.0
-        if not (0.1 <= self.bandpass_low_hz < self.bandpass_high_hz <= nyquist_limit):
+        if (
+            isinstance(self.bandpass_low_hz, bool)
+            or isinstance(self.bandpass_high_hz, bool)
+            or not isinstance(self.bandpass_low_hz, (int, float))
+            or not isinstance(self.bandpass_high_hz, (int, float))
+            or not (math.isfinite(self.bandpass_low_hz) and math.isfinite(self.bandpass_high_hz))
+        ):
             raise ConfigValidationError(
-                f"Invalid bandpass range ({self.bandpass_low_hz}, {self.bandpass_high_hz}) "
-                f"for Nyquist limit={nyquist_limit} Hz"
+                f"Invalid bandpass range ({self.bandpass_low_hz}, {self.bandpass_high_hz})"
+            )
+        if self.enable_bandpass:
+            if not (0.1 <= self.bandpass_low_hz < self.bandpass_high_hz <= nyquist_limit):
+                raise ConfigValidationError(
+                    f"Invalid bandpass range ({self.bandpass_low_hz}, {self.bandpass_high_hz}) "
+                    f"for Nyquist limit={nyquist_limit} Hz"
+                )
+        elif not (0.0 < self.bandpass_low_hz < self.bandpass_high_hz):
+            raise ConfigValidationError(
+                f"Invalid bandpass range ({self.bandpass_low_hz}, {self.bandpass_high_hz})"
             )
         if not (1 <= self.bandpass_order <= 10):
             raise ConfigValidationError(
@@ -514,10 +541,14 @@ class AppConfig:
         notch = emg.notch_strategy or ("comb" if emg.enable_notch else "none")
         high = min(emg.bandpass_high_hz, emg.effective_sample_rate_hz * 0.40)
         if (
-            emg.bandpass_low_hz >= nyquist_limit
+            (emg.enable_bandpass and emg.bandpass_low_hz >= nyquist_limit)
             or (notch != "none" and emg.notch_freq_hz > nyquist_limit)
-            or (notch == "comb" and emg.bandpass_high_hz > nyquist_limit
-                and emg.notch_freq_hz > high)
+            or (
+                notch == "comb"
+                and emg.enable_bandpass
+                and emg.bandpass_high_hz > nyquist_limit
+                and emg.notch_freq_hz > high
+            )
         ):
             # Retain explicit legacy frequency settings when the 500 Hz grid cannot represent them.
             emg.resampler = replace(emg.resampler, enabled=False)
@@ -528,7 +559,7 @@ class AppConfig:
             nyquist_limit = emg.effective_sample_rate_hz / 2.0 - 5.0
             high = nyquist_limit
 
-        if emg.bandpass_high_hz > nyquist_limit:
+        if emg.enable_bandpass and emg.bandpass_high_hz > nyquist_limit:
             old_high = emg.bandpass_high_hz
             emg.bandpass_high_hz = high if high > emg.bandpass_low_hz else nyquist_limit
             _LOGGER.info(

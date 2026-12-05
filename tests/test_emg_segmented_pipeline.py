@@ -208,8 +208,8 @@ def test_effective_factory_and_harmonic_edge_compatibility() -> None:
 
     passthrough = EmgConfig(resampler=EmgResamplerConfig(enabled=False))
     assert EmgPipelineConfig.from_emg_config(passthrough, effective_rate=True).fs == 1000
-    with pytest.raises(ConfigValidationError, match="sample_rate_hz must be between 1000 and 2000"):
-        EmgConfig(sample_rate_hz=500).validate()
+    with pytest.raises(ConfigValidationError, match="sample_rate_hz must be between 50 and 4000"):
+        EmgConfig(sample_rate_hz=49).validate()
     with pytest.raises(ConfigValidationError, match="warmup_seconds"):
         EmgConfig(warmup_seconds=1e308).validate()
 

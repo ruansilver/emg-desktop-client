@@ -10,7 +10,13 @@ from typing import Any, NamedTuple
 import numpy as np
 from scipy.signal import firwin
 
-from emg_client.config.models import EmgResamplerConfig
+from emg_client.config.models import (
+    MAX_HARDWARE_SAMPLE_RATE_HZ,
+    MAX_TARGET_SAMPLE_RATE_HZ,
+    MIN_HARDWARE_SAMPLE_RATE_HZ,
+    MIN_TARGET_SAMPLE_RATE_HZ,
+    EmgResamplerConfig,
+)
 from emg_client.emg.contracts import (
     BleConstants,
     EmgBatch,
@@ -55,9 +61,24 @@ class EmgResampler(ABC):
     """
 
     def __init__(self, hardware_sample_rate_hz: int, target_sample_rate_hz: int) -> None:
-        # The numerical engine also supports synthetic hardware below the BLE minimum.
-        if type(hardware_sample_rate_hz) is not int or not 100 <= hardware_sample_rate_hz <= 2000:
-            raise ValueError("Resampling hardware rate must be an integer in [100, 2000] Hz")
+        if (
+            type(hardware_sample_rate_hz) is not int
+            or not MIN_HARDWARE_SAMPLE_RATE_HZ
+            <= hardware_sample_rate_hz
+            <= MAX_HARDWARE_SAMPLE_RATE_HZ
+        ):
+            raise ValueError(
+                f"Resampling hardware rate must be an integer in "
+                f"[{MIN_HARDWARE_SAMPLE_RATE_HZ}, {MAX_HARDWARE_SAMPLE_RATE_HZ}] Hz"
+            )
+        if (
+            type(target_sample_rate_hz) is not int
+            or not MIN_TARGET_SAMPLE_RATE_HZ <= target_sample_rate_hz <= MAX_TARGET_SAMPLE_RATE_HZ
+        ):
+            raise ValueError(
+                f"Resampling target rate must be an integer in "
+                f"[{MIN_TARGET_SAMPLE_RATE_HZ}, {MAX_TARGET_SAMPLE_RATE_HZ}] Hz"
+            )
         self.hardware_sample_rate_hz = hardware_sample_rate_hz
         self.target_sample_rate_hz = target_sample_rate_hz
         self._period_s = 1 / hardware_sample_rate_hz
@@ -229,8 +250,18 @@ class GridPolyphaseResampler(EmgResampler):
         hardware_sample_rate_hz: int,
         config: EmgResamplerConfig = _DEFAULT_CONFIG,
     ) -> None:
-        super().__init__(hardware_sample_rate_hz, config.target_sample_rate_hz)
+        if (
+            type(hardware_sample_rate_hz) is not int
+            or not MIN_HARDWARE_SAMPLE_RATE_HZ
+            <= hardware_sample_rate_hz
+            <= MAX_HARDWARE_SAMPLE_RATE_HZ
+        ):
+            raise ValueError(
+                f"Resampling hardware rate must be an integer in "
+                f"[{MIN_HARDWARE_SAMPLE_RATE_HZ}, {MAX_HARDWARE_SAMPLE_RATE_HZ}] Hz"
+            )
         config.validate(hardware_sample_rate_hz)
+        super().__init__(hardware_sample_rate_hz, config.target_sample_rate_hz)
         if not config.enabled:
             raise ValueError("Use PassthroughResampler when grid resampling is disabled")
         self._macro_gap_s = (
@@ -516,7 +547,11 @@ class PassthroughResampler(EmgResampler):
         super().__init__(hardware_sample_rate_hz, hardware_sample_rate_hz)
         if not 2 <= filter_reset_gap_ms <= 100:
             raise ValueError("Passthrough reset gap must be in [2, 100] ms")
-        self._reset_gap_s = filter_reset_gap_ms / 1000
+        self._reset_gap_s = (
+            self._period_s
+            + filter_reset_gap_ms / 1000
+            + min(0.25 * self._period_s, 0.0002)
+        )
         self.reset()
 
     @property
@@ -552,7 +587,9 @@ class PassthroughResampler(EmgResampler):
         dt = np.diff(times, prepend=times[0] if previous is None else previous)
         if dt[0] < 0:
             raise ValueError("EMG sample times regressed within a clock epoch")
-        resets = dt > self._reset_gap_s + _TIME_EPSILON_S
+        resets = (dt > 1.5 * self._period_s + _TIME_EPSILON_S) & (
+            dt > self._reset_gap_s + _TIME_EPSILON_S
+        )
         for index in np.flatnonzero(dt > 1.5 * self._period_s + _TIME_EPSILON_S):
             self._record_gap(float(times[index]), float(dt[index]), bool(resets[index]))
         reset_indices = tuple(np.flatnonzero(resets).tolist())
