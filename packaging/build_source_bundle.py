@@ -8,6 +8,7 @@ import io
 import json
 import subprocess
 import tarfile
+import tomllib
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
@@ -17,7 +18,7 @@ MODEL_SHA256 = "fbc2a30080c3c557093b5ddfc334698132eb341044ccee322ccf8bcf3607cde1
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
-    parser.add_argument("--output", type=Path, default=Path("dist/release-1.1.1"))
+    parser.add_argument("--output", type=Path)
     args = parser.parse_args()
     model = args.model.read_bytes()
     if hashlib.sha256(model).hexdigest() != MODEL_SHA256:
@@ -30,6 +31,7 @@ def main() -> int:
         for entry in source:
             if entry.isfile():
                 payload[entry.name] = (source.extractfile(entry).read(), entry.mode)
+    version = tomllib.loads(payload["pyproject.toml"][0].decode("utf-8"))["project"]["version"]
     payload["assets/hand_landmarker.task"] = (model, 0o644)
     payload["SOURCE_COMMIT"] = ((revision + "\n").encode(), 0o644)
     payload["BUILD-MAC.command"] = (
@@ -37,7 +39,7 @@ def main() -> int:
         b'exec bash packaging/build_macos.command\n', 0o755,
     )
     info = {
-        "version": "1.1.1", "source_commit": revision, "target": "macos-arm64",
+        "version": version, "source_commit": revision, "target": "macos-arm64",
         "kind": "source_build_kit", "model_sha256": MODEL_SHA256,
         "native_app_built": False, "target_runtime_verified": False,
         "entrypoint": "BUILD-MAC.command", "instructions": "packaging/README-native.md",
@@ -47,9 +49,9 @@ def main() -> int:
         f"{hashlib.sha256(data).hexdigest()}  {name}\n"
         for name, (data, _) in sorted(payload.items())
     ).encode(), 0o644)
-    output = args.output.resolve()
+    output = (args.output or Path(f"dist/release-{version}")).resolve()
     output.mkdir(parents=True, exist_ok=True)
-    name = "emg-desktop-client-1.1.1-macos-arm64-build-kit"
+    name = f"emg-desktop-client-{version}-macos-arm64-build-kit"
     archive = output / (name + ".zip")
     with ZipFile(archive, "w", compression=ZIP_DEFLATED, compresslevel=6) as bundle:
         for path, (data, mode) in sorted(payload.items()):

@@ -1,9 +1,14 @@
 {
   "application": "emg-desktop-client",
-  "version": "1.1.1",
+  "version": "1.1.2",
   "delivery_kind": "native_windows_x64_and_macos_arm64",
-  "acceptance_as_of": "2026-12-04",
+  "acceptance_as_of": "2026-12-05",
   "acceptance_status": "see_per_artifact_validation",
+  "changes": [
+    "EMG workbench previews Mock at startup and BLE after connection, then resumes preview after recording stops",
+    "Hardware sample rate range: 50–4000 Hz; target recording sample rate range: 20–4000 Hz",
+    "Bandpass follows the effective sample rate and waveform rendering supports sparse samples"
+  ],
   "python": "3.12",
   "entrypoint": "emg_client.__main__:main",
   "native_entrypoint": "packaging/native_entry.py",
