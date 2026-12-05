@@ -114,6 +114,15 @@ jobs:
               self.waveform_monitor.model.setParent(self)
           EmgMainWindow.__init__ = initialize_owned_window
           '''
+          release_waveform = '''
+          from emg_client.gui.app import EmgMainWindow
+          close = EmgMainWindow.closeEvent
+          def close_releasing_waveform(self, event):
+              close(self, event)
+              if event.isAccepted():
+                  self.waveform_monitor.release_history()
+          EmgMainWindow.closeEvent = close_releasing_waveform
+          '''
 
           def pytest_script(name, tests, *, prelude="", plugins="[]"):
               arguments = ["-vv", "-o", "addopts=", "-o", "faulthandler_timeout=30",
@@ -156,11 +165,17 @@ jobs:
                   prelude=waveform_owner)),
               ("suite-window-owns-waveform", pytest_script("suite-window-owns-waveform", suite,
                   prelude=waveform_owner)),
+              ("gui-release-waveform", pytest_script("gui-release-waveform", [gui],
+                  prelude=release_waveform)),
+              ("suite-release-waveform", pytest_script("suite-release-waveform", suite,
+                  prelude=release_waveform)),
+              ("suite-own-and-release-waveform", pytest_script("suite-own-and-release-waveform", suite,
+                  prelude=waveform_owner + release_waveform)),
               ("camera-suite", pytest_script("camera-suite", suite)),
           ]
           cases = [(name, script) for name, script in cases
-                   if name in {"gui-only", "camera-suite", "gui-window-owns-waveform",
-                               "suite-window-owns-waveform"}]
+                   if name in {"gui-only", "camera-suite", "gui-release-waveform",
+                               "suite-release-waveform", "suite-own-and-release-waveform"}]
           report = {"source_commit": os.environ["GITHUB_SHA"],
                     "platform": platform.platform(), "architecture": platform.machine(),
                     "python": sys.version, "checks": []}
