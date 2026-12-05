@@ -12,7 +12,8 @@ class EmgQualityStatus(QLabel):
         self.setContentsMargins(8, 0, 8, 0)
         self.setWordWrap(True)
         self.setToolTip(
-            "到达率按最近一个主机时间窗收到的原始样本计算。"
+            "到达率按最近一个主机时间窗收到的入口唯一样本计算，"
+            "重叠帧不重复计数，无需等待重排窗口出数；毫秒高频旁路时按实际收帧计数。"
             "直接插值和空洞占比分别为本场输出中直接插值行和空洞占位行的比例。"
         )
         self._preview = False

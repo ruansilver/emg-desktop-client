@@ -3,7 +3,7 @@
 from dataclasses import asdict, replace
 
 from PySide6.QtCore import QSignalBlocker, Signal
-from PySide6.QtWidgets import QCheckBox, QFormLayout, QHBoxLayout, QLabel, QPushButton, QSizePolicy
+from PySide6.QtWidgets import QCheckBox, QFormLayout, QLabel, QPushButton, QSizePolicy
 
 from emg_client.config.models import (
     MAX_HARDWARE_SAMPLE_RATE_HZ,
@@ -14,10 +14,12 @@ from emg_client.config.models import (
 )
 from emg_client.emg.mock_source import DEFAULT_MOCK_DEVICE_ID
 from emg_client.gui.components import (
+    ActionBanner,
     CollapsibleSectionCard,
     DeviceSelectorRow,
     LabeledSliderSpin,
     MetricBadge,
+    StatusPill,
 )
 from emg_client.gui.panels.ble_scan_dialog import BleScanDialog
 from emg_client.gui.panels.controls import combo
@@ -30,6 +32,7 @@ class BleDevicePanel(CollapsibleSectionCard):
     cancel_scan_requested = Signal()
     connection_requested = Signal(object)
     sampling_changed = Signal()
+    reorder_window_changed = Signal()
 
     def __init__(self, config: EmgConfig):
         super().__init__("EMG 设备", "未连接", expanded=True)
@@ -78,6 +81,15 @@ class BleDevicePanel(CollapsibleSectionCard):
             "允许插值的最大缺失时长", 1, 8, config.resampler.max_interp_gap_ms,
             decimals=1, suffix=" ms",
         )
+        self.reorder_window = LabeledSliderSpin(
+            "重排回填缓冲窗口", 0, 5, config.reorder_window_seconds,
+            decimals=1, suffix=" s",
+        )
+        self.reorder_hint = QLabel("预览与记录统一延迟；0.0 s 关闭等待，保留轻量重叠去重。")
+        self.reorder_hint.setProperty("role", "caption")
+        self.reorder_hint.setWordWrap(True)
+        self.reorder_limit_hint = ActionBanner()
+        self.reorder_limit_hint.dismiss_button.hide()
         self.upsampling_hint = QLabel(
             "上采样仅增加记录点数，有效带宽仍受硬件限制。"
             "可在「高级采样与链路诊断」中设置。"
@@ -117,6 +129,9 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.body_layout.addWidget(self.target_sample_rate)
         self.body_layout.addWidget(self.upsampling_hint)
         self.body_layout.addWidget(self.max_interp_gap)
+        self.body_layout.addWidget(self.reorder_window)
+        self.body_layout.addWidget(self.reorder_hint)
+        self.body_layout.addWidget(self.reorder_limit_hint)
         self.body_layout.addWidget(self.connect_button)
 
         self.link_summary = QLabel("连接后自动预览并保活，停止采集保持长连接。")
@@ -139,12 +154,37 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.link_status.setProperty("role", "caption")
         self.link_status.setWordWrap(True)
         self.diagnostics_section.body_layout.addWidget(self.link_status)
-        stats = QHBoxLayout()
-        stats.setSpacing(6)
-        for badge in (self.rate, self.drops, self.ticks):
-            stats.addWidget(badge)
-        stats.addStretch(1)
-        self.diagnostics_section.body_layout.addLayout(stats)
+        self.diagnostics_section.body_layout.addWidget(self.rate)
+        self.reorder_status = QLabel("重排回填：待接收数据")
+        self.reorder_status.setProperty("role", "caption")
+        self.reorder_status.setWordWrap(True)
+        self.diagnostics_section.body_layout.addWidget(self.reorder_status)
+        self.reorder_metrics: dict[str, StatusPill] = {}
+        for title, rows in (
+            ("正常重叠与回填", (
+                ("duplicate_skipped_count", "跳过重叠帧"),
+                ("backfilled_samples_count", "窗内回填帧"),
+                ("max_backfill_lateness_ms", "最大回填迟到"),
+            )),
+            ("真正异常", (
+                ("late_dropped_count", "超窗晚到丢弃"),
+                ("buffer_overflow_evicted_count", "缓冲溢出逐出"),
+                ("future_outlier_dropped_count", "未来跳变丢弃"),
+            )),
+        ):
+            label = QLabel(title)
+            label.setProperty("role", "caption")
+            self.diagnostics_section.body_layout.addWidget(label)
+            metrics_form = QFormLayout()
+            metrics_form.setSpacing(6)
+            for key, caption in rows:
+                metric = StatusPill("—")
+                self.reorder_metrics[key] = metric
+                metrics_form.addRow(caption, metric)
+            self.diagnostics_section.body_layout.addLayout(metrics_form)
+        self.malformed = MetricBadge("线缆错包")
+        for badge in (self.drops, self.ticks, self.malformed):
+            self.diagnostics_section.body_layout.addWidget(badge)
         self.body_layout.addWidget(self.diagnostics_section)
 
         self._set_options()
@@ -158,6 +198,7 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.allow_static_upsampling.toggled.connect(self._sampling_edited)
         self.target_sample_rate.value_changed.connect(self._sampling_edited)
         self.max_interp_gap.value_changed.connect(self._gap_edited)
+        self.reorder_window.value_changed.connect(self._reorder_window_edited)
         self.connect_button.clicked.connect(self._connect_clicked)
 
     def _target_rate_limit(self) -> int:
@@ -183,6 +224,11 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.sampling_changed.emit()
         self.changed.emit()
 
+    def _reorder_window_edited(self, value: float) -> None:
+        self.config.reorder_window_seconds = value
+        self.reorder_window_changed.emit()
+        self.changed.emit()
+
     def _reset_link_display(self) -> None:
         self.connect_button.setText("连接")
         if self.connect_button.property("role") != "accent":
@@ -195,6 +241,10 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.rate.set_value("—")
         self.drops.set_value("0", "neutral")
         self.ticks.set_value("0", "neutral")
+        self.malformed.set_value("0", "neutral")
+        self.reorder_status.setText("重排回填：待接收数据")
+        for metric in self.reorder_metrics.values():
+            metric.set_status("—")
 
     def _source_changed(self) -> None:
         self.config.source_kind = self.source.currentData()
@@ -211,6 +261,7 @@ class BleDevicePanel(CollapsibleSectionCard):
 
     def _tick_unit_changed(self) -> None:
         self.config.tick_unit = self.tick_unit.currentData()
+        self._refresh_enabled()
         self.sampling_changed.emit()
         self.changed.emit()
 
@@ -308,7 +359,7 @@ class BleDevicePanel(CollapsibleSectionCard):
         self._locked = locked
         for control in (
             self.sample_rate, self.target_sample_rate, self.max_interp_gap, self.resampling_enabled,
-            self.source, self.tick_unit, self.allow_static_upsampling,
+            self.source, self.tick_unit, self.allow_static_upsampling, self.reorder_window,
         ):
             control.setToolTip(self.lock_hint.text() if locked else "")
         if not locked:
@@ -345,6 +396,7 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.resampling_enabled.setEnabled(sampling_editable)
         self.target_sample_rate.setEnabled(sampling_editable and self.config.resampler.enabled)
         self.max_interp_gap.setEnabled(sampling_editable and self.config.resampler.enabled)
+        self.reorder_window.setEnabled(sampling_editable)
         self.allow_static_upsampling.setEnabled(sampling_editable and self.config.resampler.enabled)
         self.upsampling_hint.setVisible(
             self.config.resampler.enabled
@@ -359,8 +411,14 @@ class BleDevicePanel(CollapsibleSectionCard):
                 or bool(self.config.target_device_id)
             )
         )
+        self.reorder_limit_hint.set_message(
+            "毫秒精度无法区分同毫秒多帧，已自动旁路重叠去重与延迟回填。"
+            "请切换至微秒（µs），或将硬件采样率降至 ≤ 1000 Hz。"
+            if self.config.tick_unit == "ms" and self.config.sample_rate_hz > 1000 else "",
+            tone="warning",
+        )
 
-    def update_status(self, payload: dict) -> None:
+    def update_status(self, payload: dict, *, include_quality: bool = True) -> None:
         if payload.get("source_kind", self.config.source_kind) != self.config.source_kind:
             return
         self._connected = bool(payload.get("is_connected"))
@@ -426,10 +484,56 @@ class BleDevicePanel(CollapsibleSectionCard):
             self.link_summary.setText("状态：Mock 采集中")
         elif not self._connected:
             self.link_summary.setText("连接后自动预览并保活，停止采集保持长连接。")
-        quality = payload.get("quality_metrics", {})
-        drops = payload.get("sample_accounting", {}).get("drop_overflow", 0)
-        ticks = quality.get("non_positive_tick_count", 0)
-        self.rate.set_value(f'{quality.get("effective_hz", 0):.0f} Hz' if streaming else "—")
-        self.drops.set_value(str(drops), "warning" if drops else "neutral")
-        self.ticks.set_value(str(ticks), "warning" if ticks else "neutral")
+        if not link:
+            self.link_status.setText(
+                self.link_summary.text() if self._connected else "尚未建立连接。"
+            )
+        if include_quality:
+            self.update_quality(payload)
+        if not streaming:
+            self.rate.set_value("—")
         self._refresh_enabled()
+
+    def update_quality(self, payload: dict) -> None:
+        """Apply accepted telemetry without changing device/connection state.
+
+        EMG_QUALITY omits wire diagnostics and accounting. Keep those readings until
+        a complete heartbeat arrives; absence is not a new zero measurement.
+        """
+        if payload.get("source_kind", self.config.source_kind) != self.config.source_kind:
+            return
+        quality = payload.get("quality_metrics") or {}
+        if "effective_hz" in quality:
+            self.rate.set_value(f'{quality["effective_hz"]:.0f} Hz')
+        for key, badge in (
+            ("non_positive_tick_count", self.ticks), ("malformed_packets", self.malformed),
+        ):
+            if key in quality:
+                value = quality[key]
+                badge.set_value(str(value), "warning" if value else "neutral")
+        accounting = payload.get("sample_accounting") or {}
+        if "drop_overflow" in accounting:
+            drops = accounting["drop_overflow"]
+            self.drops.set_value(str(drops), "warning" if drops else "neutral")
+        reorder = payload.get("reorder_quality") or {}
+        for key, badge in self.reorder_metrics.items():
+            if key not in reorder:
+                continue
+            value = reorder[key]
+            text = f"{value:.1f} ms" if key == "max_backfill_lateness_ms" else str(value)
+            anomalous = key in (
+                "late_dropped_count", "buffer_overflow_evicted_count",
+                "future_outlier_dropped_count",
+            )
+            badge.set_status(text, "warning" if anomalous and value else "neutral")
+        if "reorder_mode" in reorder:
+            mode = {
+                "active": "时间窗回填",
+                "zero_delay_dedup": "零等待 · 轻量去重",
+                "bypassed_coarse_ms_high_rate": "毫秒高频受限 · 已旁路",
+            }.get(reorder["reorder_mode"], reorder["reorder_mode"])
+            self.reorder_status.setText(
+                f"{mode} · 窗口 {reorder.get('reorder_window_seconds', 0):.1f} s\n"
+                f"缓冲 {reorder.get('pending_samples', 0)} / "
+                f"{reorder.get('buffer_capacity_samples', 0)} 帧"
+            )

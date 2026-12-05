@@ -142,6 +142,7 @@ class WorkbenchController(QObject):
         window.ble_panel.connection_requested.connect(self._configure_device)
         window.ble_panel.source_changed.connect(self._on_emg_source_changed)
         window.ble_panel.sampling_changed.connect(self._queue_emg_sampling_refresh)
+        window.ble_panel.reorder_window_changed.connect(self._queue_emg_sampling_refresh)
         window.ble_panel.scan_requested.connect(self._discover_ble)
         window.ble_panel.cancel_scan_requested.connect(self._stop_ble_scan)
         window.camera_panel.scan_requested.connect(self._discover_cameras)
@@ -912,16 +913,23 @@ class WorkbenchController(QObject):
     def handle_status(self, status: StatusEvent) -> None:
         self.status_received.emit(status)
         role, event, payload = status.source_role, status.event_type, status.payload
-        if role == Role.P2_EMG and "resampling_quality" in payload:
+        if role == Role.P2_EMG and any(
+            key in payload for key in ("resampling_quality", "reorder_quality", "quality_metrics")
+        ):
+            quality_accepted = False
             if (
                 self._state in ("starting", "active", "stopping")
                 and payload.get("session_active")
                 and payload.get("session_id") == self._session.get("session_id")
+                and payload.get("source_kind", self.config.emg.source_kind)
+                == self.config.emg.source_kind
             ):
-                self.window.emg_quality.update_quality(
-                    payload["resampling_quality"], preview=False,
-                )
-                self.window.emg_badge.set_value(self.window.emg_quality.arrival_text)
+                quality_accepted = True
+                if "resampling_quality" in payload:
+                    self.window.emg_quality.update_quality(
+                        payload["resampling_quality"], preview=False,
+                    )
+                    self.window.emg_badge.set_value(self.window.emg_quality.arrival_text)
             elif (
                 self._state == "idle"
                 and payload.get("preview_active")
@@ -932,15 +940,19 @@ class WorkbenchController(QObject):
                 and payload.get("source_kind", self.config.emg.source_kind)
                 == self.config.emg.source_kind
             ):
-                self.window.emg_quality.update_quality(
-                    payload["resampling_quality"], preview=True,
-                )
-                rate = payload["resampling_quality"].get("instant_rate_hz")
-                self.window.emg_badge.set_value(
-                    f"预览 {self.window.emg_quality.arrival_text}"
-                    if rate is not None
-                    else "预览就绪"
-                )
+                quality_accepted = True
+                if "resampling_quality" in payload:
+                    self.window.emg_quality.update_quality(
+                        payload["resampling_quality"], preview=True,
+                    )
+                    rate = payload["resampling_quality"].get("instant_rate_hz")
+                    self.window.emg_badge.set_value(
+                        f"预览 {self.window.emg_quality.arrival_text}"
+                        if rate is not None
+                        else "预览就绪"
+                    )
+            if quality_accepted:
+                self.window.ble_panel.update_quality(payload)
         if event == Event.EMG_QUALITY:
             return
         request = self._pending.get(status.correlation_id)
@@ -951,6 +963,14 @@ class WorkbenchController(QObject):
                          and payload.get("session_id") is None
                          and payload.get("session_active") is False)):
             return
+        if (
+            role == Role.P2_EMG and event == Event.SESSION_STOPPED
+            and request == Command.STOP_SESSION
+            and payload.get("session_id") == self._session.get("session_id")
+        ):
+            # P2 already cleared session_active, but its matched stop proof contains
+            # the final flush counters rather than the resumed preview counters.
+            self.window.ble_panel.update_quality(payload)
         if self._motion_request and status.correlation_id == self._motion_request:
             self._motion_timer.stop()
             panel = self.window.task_panel.motion_section
@@ -1033,7 +1053,7 @@ class WorkbenchController(QObject):
         if role == Role.P2_EMG and "filter_epochs" in payload:
             self._filter_epochs = payload["filter_epochs"]
         if role == Role.P2_EMG and "is_connected" in payload:
-            self.window.ble_panel.update_status(payload)
+            self.window.ble_panel.update_status(payload, include_quality=False)
             drops = payload.get("sample_accounting", {}).get("drop_overflow", 0)
             self.window.drop_badge.set_value(str(drops), "warning" if drops else "neutral")
             self.window.drop_badge.setVisible(bool(drops))
