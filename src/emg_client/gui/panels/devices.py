@@ -25,6 +25,7 @@ from emg_client.gui.panels.controls import combo
 
 class BleDevicePanel(CollapsibleSectionCard):
     changed = Signal()
+    source_changed = Signal(str)
     scan_requested = Signal()
     cancel_scan_requested = Signal()
     connection_requested = Signal(object)
@@ -40,6 +41,7 @@ class BleDevicePanel(CollapsibleSectionCard):
         self._scanning = False
         self.connection_ready = False
         self._maintaining = False
+        self._previewing = False
         self._ble_devices: list[tuple[str, str]] = []
         self.scan_dialog = BleScanDialog(self)
         self.scan_dialog.scan_requested.connect(self.scan_requested)
@@ -117,7 +119,7 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.body_layout.addWidget(self.max_interp_gap)
         self.body_layout.addWidget(self.connect_button)
 
-        self.link_summary = QLabel("连接后自动保活，停止采集保持长连接。")
+        self.link_summary = QLabel("连接后自动预览并保活，停止采集保持长连接。")
         self.link_summary.setProperty("role", "caption")
         self.link_summary.setWordWrap(True)
         self.link_summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -181,17 +183,35 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.sampling_changed.emit()
         self.changed.emit()
 
+    def _reset_link_display(self) -> None:
+        self.connect_button.setText("连接")
+        if self.connect_button.property("role") != "accent":
+            self.connect_button.setProperty("role", "accent")
+            self.connect_button.style().unpolish(self.connect_button)
+            self.connect_button.style().polish(self.connect_button)
+        self.summary.set_status("未连接", "neutral")
+        self.link_summary.setText("连接后自动预览并保活，停止采集保持长连接。")
+        self.link_status.setText("尚未建立连接。")
+        self.rate.set_value("—")
+        self.drops.set_value("0", "neutral")
+        self.ticks.set_value("0", "neutral")
+
     def _source_changed(self) -> None:
         self.config.source_kind = self.source.currentData()
         self.config.target_device_id = None
+        self._connected = False
         self.connection_ready = False
         self._maintaining = False
+        self._previewing = False
+        self._reset_link_display()
         self._set_options()
         self._refresh_enabled()
+        self.source_changed.emit(self.config.source_kind)
         self.changed.emit()
 
     def _tick_unit_changed(self) -> None:
         self.config.tick_unit = self.tick_unit.currentData()
+        self.sampling_changed.emit()
         self.changed.emit()
 
     def _device_changed(self) -> None:
@@ -267,12 +287,14 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.scan_dialog.update_status(text, payload)
 
     def _connect_clicked(self) -> None:
-        self.connection_requested.emit(
-            {
-                "connect": not (self._connected or self._maintaining),
-                "emg_config": asdict(self.config),
-            }
-        )
+        connecting = not (self._connected or self._maintaining)
+        payload: dict[str, object] = {
+            "connect": connecting,
+            "emg_config": asdict(self.config),
+        }
+        if connecting:
+            payload["preview"] = True
+        self.connection_requested.emit(payload)
 
     def set_scanning(self, scanning: bool) -> None:
         self._scanning = scanning
@@ -302,18 +324,23 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.scan_dialog.set_busy(busy or self._locked or self._connected or self._maintaining)
         if busy and not self._connected:
             self.summary.set_status("正在连接／处理", "warning")
+        elif not busy and not self._connected and not self._maintaining:
+            self.summary.set_status("未连接", "neutral")
         self._refresh_enabled()
 
     def _refresh_enabled(self) -> None:
         idle = not self._locked and not self._busy
         is_ble = self.config.source_kind == "ble"
         editable = idle and not self._connected and not self._maintaining
-        self.source.setEnabled(editable and not self._scanning)
-        self.tick_unit.setEnabled(editable and not self._scanning)
+        source_editable = idle and not self._scanning and (
+            not is_ble or (not self._connected and not self._maintaining)
+        )
+        sampling_editable = idle and not self._scanning
+        self.source.setEnabled(source_editable)
+        self.tick_unit.setEnabled(sampling_editable)
         self.device_row.device.setEnabled(editable and is_ble)
         self.device_row.refresh.setEnabled(editable and is_ble)
         self.lock_hint.setVisible(self._locked)
-        sampling_editable = idle and not self._scanning
         self.sample_rate.setEnabled(sampling_editable)
         self.resampling_enabled.setEnabled(sampling_editable)
         self.target_sample_rate.setEnabled(sampling_editable and self.config.resampler.enabled)
@@ -341,6 +368,11 @@ class BleDevicePanel(CollapsibleSectionCard):
         self._maintaining = bool(payload.get("connection_requested", self._connected))
         self.connection_ready = self._connected and bool(link.get("phase1_ready", True))
         streaming = bool(payload.get("is_streaming"))
+        session_active = bool(payload.get("session_active"))
+        preview_active = bool(payload.get("preview_active")) or (
+            streaming and not session_active and bool(payload.get("preview_enabled"))
+        )
+        self._previewing = preview_active
         self.connect_button.setText(
             "断开" if self._connected else ("取消重连" if self._maintaining else "连接")
         )
@@ -350,14 +382,20 @@ class BleDevicePanel(CollapsibleSectionCard):
             self.connect_button.style().unpolish(self.connect_button)
             self.connect_button.style().polish(self.connect_button)
 
+        if session_active:
+            summary_text = "采集中"
+        elif preview_active:
+            summary_text = "预览中"
+        elif streaming:
+            summary_text = "采集中"
+        elif self.connection_ready:
+            summary_text = "连接就绪"
+        elif self._busy:
+            summary_text = "正在连接"
+        else:
+            summary_text = "未连接"
         self.summary.set_status(
-            "采集中"
-            if streaming
-            else (
-                "连接就绪"
-                if self.connection_ready
-                else ("正在连接" if self._busy else "未连接")
-            ),
+            summary_text,
             "positive" if self._connected else "neutral",
         )
         if link:
@@ -366,7 +404,7 @@ class BleDevicePanel(CollapsibleSectionCard):
                 "connecting": "正在连接",
                 "reconnecting": "正在重连",
                 "connected_phase1": "连接就绪",
-                "streaming": "采集中",
+                "streaming": "预览中" if preview_active else "采集中",
                 "starting_phase2": "正在开流",
                 "disconnecting": "正在断开",
             }.get(link.get("phase"), link.get("phase", ""))
@@ -382,6 +420,12 @@ class BleDevicePanel(CollapsibleSectionCard):
                 f"重连 {link.get('reconnect_success_count', 0)} / "
                 f"{link.get('reconnect_attempt_count', 0)} · MTU {mtu}"
             )
+        elif self._connected and preview_active:
+            self.link_summary.setText("状态：Mock 实时预览中")
+        elif self._connected and session_active:
+            self.link_summary.setText("状态：Mock 采集中")
+        elif not self._connected:
+            self.link_summary.setText("连接后自动预览并保活，停止采集保持长连接。")
         quality = payload.get("quality_metrics", {})
         drops = payload.get("sample_accounting", {}).get("drop_overflow", 0)
         ticks = quality.get("non_positive_tick_count", 0)

@@ -91,6 +91,10 @@ class EmgDeviceSource(ABC):
     def disconnect(self) -> None:
         """Disconnect and release device resources."""
 
+    def reset_stream_session_boundary(self) -> None:
+        """Discard pre-session buffered packets and reset parser/diagnostics for a new session."""
+        return None
+
     def __enter__(self) -> EmgDeviceSource:
         if not self._connected:
             self.connect()

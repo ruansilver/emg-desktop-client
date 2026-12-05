@@ -237,7 +237,6 @@ def test_s007_workbench_resampling_matrix(tmp_path, monkeypatch, mode, hardware,
     try:
         task = window.task_panel
         _wait(task.start_button.isEnabled)
-        window.ble_panel.connect_button.click()
         _wait(lambda: window.ble_panel.connect_button.text() == "断开")
         task.mode.setCurrentIndex(task.mode.findData(mode))
         if mode == "discrete":

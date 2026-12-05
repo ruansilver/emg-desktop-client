@@ -179,11 +179,14 @@ class P2EmgRuntime:
         self.gui_accounting = QueueAccounting(queue_name="P2-EMG->P1.emg_gui")
 
         self._session_active: bool = False
+        self._preview_enabled: bool = False
+        self._shutting_down: bool = False
         self._session_id: str | None = None
         self._session_errors: list[dict[str, Any]] = []
         self._recording_complete = True
         self._last_heartbeat_mono: float = time.monotonic()
         self._session_start_mono = 0.0
+        self._preview_start_mono = 0.0
         self._last_live_quality_mono = 0.0
         self._background_mode = False
         self._lifecycle_thread: threading.Thread | None = None
@@ -208,28 +211,57 @@ class P2EmgRuntime:
         return self._session_active
 
     @property
+    def preview_enabled(self) -> bool:
+        return self._preview_enabled
+
+    @property
+    def preview_active(self) -> bool:
+        return bool(
+            self._preview_enabled
+            and not self._session_active
+            and self._source.is_streaming
+        )
+
+    @property
     def session_id(self) -> str | None:
         return self._session_id
 
+    def _is_streaming_active(self) -> bool:
+        return bool(
+            (self._session_active or self._preview_enabled)
+            and self._source.is_streaming
+        )
+
     def _live_arrival_rate(self, now: float) -> float | None:
         monitor = self._recording.rate
-        processed = monitor.live_rate_hz(now, self._session_start_mono)
+        start_mono = self._session_start_mono if self._session_active else self._preview_start_mono
+        processed = monitor.live_rate_hz(now, start_mono)
         if processed is None:
             return None
         pending = self._micro_batcher.pending_arrivals(now - monitor.window_seconds, now)
         return processed + pending / monitor.window_seconds
 
     def build_telemetry_payload(
-        self, *, full_audit: bool = True, now_mono: float | None = None, **extra: Any,
+        self,
+        *,
+        full_audit: bool = True,
+        now_mono: float | None = None,
+        live_rate: bool | None = None,
+        **extra: Any,
     ) -> dict[str, Any]:
         """Construct a rich telemetry snapshot of stream quality, filter epochs, and queues."""
         quality = self._recording.quality_snapshot()
-        if self._session_active:
+        include_live = (
+            (self._session_active or self.preview_active) if live_rate is None else bool(live_rate)
+        )
+        if include_live:
             now = time.monotonic() if now_mono is None else now_mono
             quality["instant_rate_hz"] = self._live_arrival_rate(now)
         payload: dict[str, Any] = {
             "platform": self._bundle.platform.value,
             "session_active": self._session_active,
+            "preview_enabled": self._preview_enabled,
+            "preview_active": self.preview_active,
             "session_success": self._recording_complete,
             "session_id": self._session_id,
             "source_kind": self._source.source_kind,
@@ -311,23 +343,27 @@ class P2EmgRuntime:
                 self.status_accounting.drop_overflow += 1
             return event
 
-    def _enqueue_recording(self, packet: EmgRecordedPacket) -> None:
+    def _enqueue_recording(
+        self, packet: EmgRecordedPacket, *, record_to_storage: bool | None = None,
+    ) -> None:
+        to_storage = self._session_active if record_to_storage is None else bool(record_to_storage)
         raw = packet.raw_batch
         standard = packet.standardized_batch
-        accounts = ((self.data_accounting, 1),
-                    (self.sample_accounting, raw.sample_count if raw else 0),
-                    (self.standardized_accounting, standard.sample_count if standard else 0))
-        try:
-            if self._emg_data_queue is not None:
-                # Allow a busy storage consumer to catch up without holding the
-                # acquisition loop indefinitely if P4 has stopped responding.
-                self._emg_data_queue.put(packet, timeout=0.05)
-            for counter, size in accounts:
-                counter.record_put_success(size)
-        except queue.Full:
-            self._recording_complete = False
-            for counter, size in accounts:
-                counter.record_put_drop(size)
+        if to_storage:
+            accounts = ((self.data_accounting, 1),
+                        (self.sample_accounting, raw.sample_count if raw else 0),
+                        (self.standardized_accounting, standard.sample_count if standard else 0))
+            try:
+                if self._emg_data_queue is not None:
+                    # Allow a busy storage consumer to catch up without holding the
+                    # acquisition loop indefinitely if P4 has stopped responding.
+                    self._emg_data_queue.put(packet, timeout=0.05)
+                for counter, size in accounts:
+                    counter.record_put_success(size)
+            except queue.Full:
+                self._recording_complete = False
+                for counter, size in accounts:
+                    counter.record_put_drop(size)
 
         if standard is not None and self._waveform is not None:
             if self._waveform.publish(standard):
@@ -335,43 +371,68 @@ class P2EmgRuntime:
             else:
                 self.gui_accounting.record_put_drop(1)
 
-    def _publish_output(self, raw: EmgBatch | None, output: EmgResampledBatch | None) -> None:
+    def _publish_output(
+        self,
+        raw: EmgBatch | None,
+        output: EmgResampledBatch | None,
+        *,
+        record_to_storage: bool | None = None,
+    ) -> None:
+        to_storage = self._session_active if record_to_storage is None else bool(record_to_storage)
         intervals = self._recording.resampler.take_raw_quality_intervals()
         if output is not None:
             for standard in self._recording.filter(output):
-                self._enqueue_recording(EmgRecordedPacket(raw, standard, intervals))
-                # A mixed-epoch FIR result can require additional standard-only packets.
-                raw = None
-                intervals = ()
-        if raw is not None or intervals:
+                if to_storage:
+                    self._enqueue_recording(
+                        EmgRecordedPacket(raw, standard, intervals), record_to_storage=True,
+                    )
+                    # A mixed-epoch FIR result can require additional standard-only packets.
+                    raw = None
+                    intervals = ()
+                else:
+                    self._enqueue_recording(
+                        EmgRecordedPacket(None, standard), record_to_storage=False,
+                    )
+        if to_storage and (raw is not None or intervals):
             self._enqueue_recording(
-                EmgRecordedPacket(raw_batch=raw, raw_quality_intervals=intervals)
+                EmgRecordedPacket(raw_batch=raw, raw_quality_intervals=intervals),
+                record_to_storage=True,
             )
 
-    def _process_raw_batch(self, batch: EmgBatch | None) -> EmgBatch | None:
+    def _process_raw_batch(
+        self, batch: EmgBatch | None, *, record_to_storage: bool | None = None,
+    ) -> EmgBatch | None:
         if batch is not None and batch.sample_count:
-            self._publish_output(batch, self._recording.push(batch))
+            self._publish_output(
+                batch, self._recording.push(batch), record_to_storage=record_to_storage,
+            )
         return batch
 
-    def _finish_recording(self) -> None:
-        self.flush_pending_samples()
-        self._publish_output(None, self._recording.resampler.flush_session())
+    def _finish_recording(self, *, record_to_storage: bool = True) -> None:
+        self.flush_pending_samples(record_to_storage=record_to_storage)
+        self._publish_output(
+            None, self._recording.resampler.flush_session(), record_to_storage=record_to_storage,
+        )
 
-    def _accept_raw(self, batch: EmgBatch) -> EmgBatch | None:
+    def _accept_raw(
+        self, batch: EmgBatch, *, record_to_storage: bool | None = None,
+    ) -> EmgBatch | None:
         result = None
         for ready in self._micro_batcher.push(
             batch, now=time.monotonic(), sample_rate_hz=self._source.sample_rate_hz,
         ):
-            result = self._process_raw_batch(ready)
+            result = self._process_raw_batch(ready, record_to_storage=record_to_storage)
         return result
 
-    def flush_pending_samples(self) -> EmgBatch | None:
-        return self._process_raw_batch(self._micro_batcher.flush())
+    def flush_pending_samples(self, *, record_to_storage: bool | None = None) -> EmgBatch | None:
+        return self._process_raw_batch(
+            self._micro_batcher.flush(), record_to_storage=record_to_storage,
+        )
 
     def acquire_and_process_once(self, read_timeout_s: float | None = None) -> EmgBatch | None:
         """Read once, flushing a full/due micro-window without blocking commands."""
-        if not self._session_active or not self._source.is_streaming:
-            return self.flush_pending_samples()
+        if not self._is_streaming_active():
+            return self.flush_pending_samples() if self._session_active else None
 
         timeout = self._read_timeout_sec if read_timeout_s is None else float(read_timeout_s)
         if self._micro_batcher.sample_count:
@@ -383,19 +444,60 @@ class P2EmgRuntime:
         try:
             raw_batch = self._source.read_batch(timeout_s=timeout)
         except BleCommandRejected as exc:
-            self._report_session_failure(exc, operation="recover_stream")
+            self._handle_ble_rejection(exc, operation="recover_stream")
             return None
         if raw_batch is None or raw_batch.sample_count == 0:
             return self._process_raw_batch(self._micro_batcher.flush_due(time.monotonic()))
         return self._accept_raw(raw_batch)
 
+    def _handle_ble_rejection(
+        self,
+        exc: BleCommandRejected,
+        *,
+        operation: str,
+        correlation_id: str | None = None,
+    ) -> None:
+        if self._session_active:
+            self._report_session_failure(exc, operation=operation, correlation_id=correlation_id)
+        else:
+            self._report_preview_failure(exc, operation=operation, correlation_id=correlation_id)
+
+    def _report_preview_failure(
+        self, exc: Exception, *, operation: str, correlation_id: str | None = None,
+    ) -> None:
+        """Stop preview cleanly and surface device rejection without polluting session audit."""
+        self._preview_enabled = False
+        self._micro_batcher.clear()
+        detail: dict[str, Any] = {
+            "error": f"EMG preview failed ({operation}, {type(exc).__name__}): {exc}",
+            "operation": operation,
+            "error_type": type(exc).__name__,
+            "traceback": traceback.format_exc(),
+            "preview_enabled": False,
+            "preview_active": False,
+        }
+        if isinstance(exc, BleCommandRejected):
+            detail["device_response"] = exc.response
+            reason = str(exc.response.get("error") or exc.response.get("status") or "未知原因")
+            detail["user_message"] = (
+                f"腕带拒绝预览配置命令：{reason}。预览已停止，自动重连已暂停。"
+                "请确认采样率设置与腕带状态后重新连接；若再次出现，请检查错误报告。"
+            )
+        payload = self.build_telemetry_payload(live_rate=False, **detail)
+        self._write_error_report(payload)
+        self.emit_status(StatusEventType.ERROR, correlation_id=correlation_id, payload=payload)
+
     def _report_session_failure(
         self, exc: Exception, *, operation: str, correlation_id: str | None = None,
     ) -> None:
         """Publish terminal state immediately and keep the original reply outside aborted ZIPs."""
-        self._finish_recording()
+        if self._session_active:
+            self._finish_recording(record_to_storage=True)
+        else:
+            self._micro_batcher.clear()
         self._recording_complete = False
         self._session_active = False
+        self._preview_enabled = False
         detail: dict[str, Any] = {
             "error": f"Failed to start EMG session ({operation}, {type(exc).__name__}): {exc}",
             "operation": operation, "error_type": type(exc).__name__,
@@ -408,7 +510,7 @@ class P2EmgRuntime:
                 f"腕带拒绝采集命令：{reason}。本次采集已停止，自动重连已暂停。"
                 "请确认腕带已完成开机，再点击连接和开始采集；若再次出现，请检查错误报告。"
             )
-        payload = self.build_telemetry_payload(**detail)
+        payload = self.build_telemetry_payload(live_rate=False, **detail)
         self._write_error_report(payload)
         self._session_errors.append({
             key: payload[key] for key in (
@@ -496,21 +598,111 @@ class P2EmgRuntime:
                 )
         return app, target
 
+    def _normalized_device_id(self, config: EmgConfig) -> str:
+        target_id = config.target_device_id or (
+            DEFAULT_MOCK_DEVICE_ID if config.source_kind == "mock" else "AA:BB:CC:DD:EE:01"
+        )
+        return self._bundle.ble.normalize_device_id(target_id)
+
+    def _hardware_matches(self, config: EmgConfig) -> bool:
+        return (
+            self._bluez_adapter == config.bluez_adapter
+            and (
+                self._source.source_kind,
+                self._source.device_id,
+                self._source.sample_rate_hz,
+                self._source.diagnostics.tick_unit,
+            ) == (
+                config.source_kind,
+                self._normalized_device_id(config),
+                config.sample_rate_hz,
+                config.tick_unit,
+            )
+        )
+
+    def _rebuild_preview_stream(
+        self,
+        *,
+        target_pipeline: EmgPipelineConfig | None = None,
+        reset_waveform: bool = False,
+    ) -> None:
+        capture = replace(self._config.emg, sample_rate_hz=self._source.sample_rate_hz)
+        capture.validate()
+        self._config.emg = replace(capture)
+        target = (
+            target_pipeline
+            if target_pipeline is not None
+            else self._pipeline.config.with_sample_rate(capture.effective_sample_rate_hz)
+        )
+        self._pipeline = EmgPipeline(
+            target, extra_stages=self._pipeline.extra_stages, segmented=True,
+        )
+        self._pipeline.reset()
+        self._recording = EmgRecordingStream(
+            capture, self._source.sample_rate_hz, self._pipeline,
+        )
+        self._preview_start_mono = time.monotonic()
+        self._last_live_quality_mono = self._preview_start_mono
+        if reset_waveform and self._waveform is not None:
+            self._waveform.reset()
+
+    def _start_or_refresh_preview(self, config: EmgConfig) -> None:
+        config.validate()
+        self._micro_batcher.clear()
+        hardware_same = self._hardware_matches(config)
+        resampler_same = (
+            config.resampler == self._config.emg.resampler
+            and config.rate_window_seconds == self._config.emg.rate_window_seconds
+        )
+        if hardware_same and self._source.is_connected and self._source.is_streaming:
+            target = EmgPipelineConfig.from_emg_config(config, effective_rate=True)
+            self._config.emg = replace(config)
+            self._preview_enabled = True
+            if resampler_same and self._pipeline.config == target:
+                return
+            self._rebuild_preview_stream(
+                target_pipeline=target, reset_waveform=not resampler_same,
+            )
+            return
+
+        self._configure_source(config)
+        self._connect_source()
+        capture = replace(self._config.emg, sample_rate_hz=self._source.sample_rate_hz)
+        capture.validate()
+        self._config.emg = replace(capture)
+        target = EmgPipelineConfig.from_emg_config(capture, effective_rate=True)
+        self._rebuild_preview_stream(target_pipeline=target, reset_waveform=True)
+        if not self._source.is_streaming:
+            self._source.start_stream()
+        self._preview_enabled = True
+        self._preview_start_mono = time.monotonic()
+        self._last_live_quality_mono = self._preview_start_mono
+
     def _configure_source(self, config: EmgConfig) -> None:
         config.validate()
         target = EmgPipelineConfig.from_emg_config(config, effective_rate=True)
         self._set_source(config)
         if self._pipeline.config != target:
             self._pipeline.update_config(target)
-        self._config.emg = config
+        self._config.emg = replace(config)
 
     def _set_source(self, config: EmgConfig) -> None:
-        target_id = config.target_device_id or (
-            DEFAULT_MOCK_DEVICE_ID if config.source_kind == "mock" else "AA:BB:CC:DD:EE:01"
-        )
-        target_id = self._bundle.ble.normalize_device_id(target_id)
+        target_id = self._normalized_device_id(config)
         current = self._source
         controller_changed = self._bluez_adapter != config.bluez_adapter
+        if (
+            not controller_changed
+            and isinstance(current, BleakEmgSource)
+            and current.is_connected
+            and (current.source_kind, current.device_id) == (config.source_kind, target_id)
+            and (current.sample_rate_hz, current.diagnostics.tick_unit)
+            != (config.sample_rate_hz, config.tick_unit)
+        ):
+            # Reconfigure BLE sampling rate / tick unit in place via cmd=5 without GATT teardown.
+            current.reconfigure_stream_parameters(
+                sample_rate_hz=config.sample_rate_hz, tick_unit=config.tick_unit,
+            )
+            return
         if controller_changed or (current.source_kind, current.device_id, current.sample_rate_hz,
             current.diagnostics.tick_unit) != (
             config.source_kind, target_id, config.sample_rate_hz, config.tick_unit
@@ -797,15 +989,44 @@ class P2EmgRuntime:
                             payload=self.build_telemetry_payload(gatt_probe=result),
                         )
                         return
-                    self._configure_source(EmgConfig(**cmd.payload["emg_config"]))
-                    self._connect_source()
+                    emg_raw = cmd.payload.get("emg_config")
+                    new_emg = (
+                        emg_raw if isinstance(emg_raw, EmgConfig)
+                        else (EmgConfig(**emg_raw) if emg_raw is not None else self._config.emg)
+                    )
+                    if cmd.payload.get("preview", False):
+                        self._start_or_refresh_preview(new_emg)
+                    else:
+                        self._preview_enabled = False
+                        self._micro_batcher.clear()
+                        self._configure_source(new_emg)
+                        self._connect_source()
                 else:
+                    self._preview_enabled = False
+                    self._micro_batcher.clear()
                     self._source.disconnect()
+                    emg_raw = cmd.payload.get("emg_config")
+                    if emg_raw is not None:
+                        new_emg = (
+                            emg_raw if isinstance(emg_raw, EmgConfig)
+                            else EmgConfig(**emg_raw)
+                        )
+                        self._configure_source(new_emg)
+                    if self._waveform is not None:
+                        self._waveform.reset()
                 event = StatusEventType.DEVICE_CONFIGURED
                 payload = self.build_telemetry_payload()
+        except BleCommandRejected as exc:
+            self._report_preview_failure(
+                exc, operation=cmd.command_type.value, correlation_id=cmd.command_id,
+            )
+            return
         except Exception as exc:
+            self._preview_enabled = False
+            self._micro_batcher.clear()
             event = StatusEventType.ERROR
             payload = self.build_telemetry_payload(
+                live_rate=False,
                 error=f"EMG device operation failed: {exc}",
                 operation=cmd.command_type.value, error_type=type(exc).__name__,
                 traceback=traceback.format_exc(),
@@ -835,6 +1056,8 @@ class P2EmgRuntime:
                     "device_id": self._source.device_id,
                     "is_connected": self._source.is_connected,
                     "is_streaming": self._source.is_streaming,
+                    "preview_enabled": self._preview_enabled,
+                    "preview_active": self.preview_active,
                 },
             )
             return True
@@ -861,22 +1084,64 @@ class P2EmgRuntime:
             try:
                 if self._scan_thread is not None:
                     raise RuntimeError("Stop scanning before starting collection")
-                if "config" in cmd.payload:
-                    self._configure_source(AppConfig.from_dict(cmd.payload["config"]).emg)
-                self._connect_source()
-                capture = replace(self._config.emg, sample_rate_hz=self._source.sample_rate_hz)
-                capture.validate()
-                self._config.emg = replace(capture)
-                target = self._pipeline.config.with_sample_rate(capture.effective_sample_rate_hz)
-                self._pipeline = EmgPipeline(target, extra_stages=self._pipeline.extra_stages,
-                                             segmented=True)
-                self._pipeline.reset()
-                self._recording = EmgRecordingStream(capture, self._source.sample_rate_hz,
-                                                     self._pipeline)
-                self._locked_capture_spec = capture
-                if not self._source.is_streaming:
-                    operation = "start_stream"
-                    self._source.start_stream()
+                requested_emg = (
+                    AppConfig.from_dict(cmd.payload["config"]).emg
+                    if "config" in cmd.payload
+                    else self._config.emg
+                )
+                requested_emg.validate()
+                seamless = (
+                    self._preview_enabled
+                    and self._source.is_connected
+                    and self._source.is_streaming
+                    and self._hardware_matches(requested_emg)
+                )
+                self._micro_batcher.clear()
+                if seamless:
+                    # Seamless cutover from active preview: preserve the live stream without
+                    # repeating cmd=5/cmd=8/cmd=3, while atomically dropping pre-session samples.
+                    self._source.reset_stream_session_boundary()
+                    capture = replace(requested_emg, sample_rate_hz=self._source.sample_rate_hz)
+                    capture.validate()
+                    self._config.emg = replace(capture)
+                    target = (
+                        EmgPipelineConfig.from_emg_config(capture, effective_rate=True)
+                        if "config" in cmd.payload
+                        else self._pipeline.config.with_sample_rate(
+                            capture.effective_sample_rate_hz,
+                        )
+                    )
+                    self._pipeline = EmgPipeline(
+                        target, extra_stages=self._pipeline.extra_stages, segmented=True,
+                    )
+                    self._pipeline.reset()
+                    self._recording = EmgRecordingStream(
+                        capture, self._source.sample_rate_hz, self._pipeline,
+                    )
+                    self._locked_capture_spec = capture
+                else:
+                    if "config" in cmd.payload:
+                        self._configure_source(requested_emg)
+                    self._connect_source()
+                    capture = replace(self._config.emg, sample_rate_hz=self._source.sample_rate_hz)
+                    capture.validate()
+                    self._config.emg = replace(capture)
+                    target = self._pipeline.config.with_sample_rate(
+                        capture.effective_sample_rate_hz,
+                    )
+                    self._pipeline = EmgPipeline(
+                        target, extra_stages=self._pipeline.extra_stages, segmented=True,
+                    )
+                    self._pipeline.reset()
+                    self._recording = EmgRecordingStream(
+                        capture, self._source.sample_rate_hz, self._pipeline,
+                    )
+                    self._locked_capture_spec = capture
+                    if self._preview_enabled and self._source.is_streaming:
+                        self._source.reset_stream_session_boundary()
+                    if not self._source.is_streaming:
+                        operation = "start_stream"
+                        self._source.start_stream()
                 self._session_active = True
                 self._session_start_mono = time.monotonic()
                 self._last_live_quality_mono = self._session_start_mono
@@ -885,7 +1150,7 @@ class P2EmgRuntime:
                 self.emit_status(
                     StatusEventType.SESSION_STARTED,
                     correlation_id=cmd.command_id,
-                    payload=self.build_telemetry_payload(),
+                    payload=self.build_telemetry_payload(seamless_from_preview=seamless),
                 )
             except Exception as exc:
                 self._report_session_failure(exc, operation=operation,
@@ -893,7 +1158,35 @@ class P2EmgRuntime:
             return True
 
         if cmd.command_type == ControlCommandType.STOP_SESSION:
-            # Stop collection while keeping the device connection alive (cmd=5 persistent link)
+            # When preview is enabled and the link is still alive (not shutting down),
+            # seal the session boundary cleanly and immediately return to live preview.
+            keep_preview = (
+                self._preview_enabled
+                and not self._shutting_down
+                and self._session_active
+                and self._source.is_connected
+                and self._source.is_streaming
+            )
+            if keep_preview:
+                self._finish_recording(record_to_storage=True)
+                self._session_active = False
+                payload = self.build_telemetry_payload(live_rate=False)
+                if isinstance(self._source, BleakEmgSource):
+                    payload["quality_metrics"]["stop_command"] = {
+                        "ack_required": False,
+                        "response_status": "kept_streaming_for_preview",
+                        "connected_after_local_stop": self._source.is_connected,
+                    }
+                self.emit_status(
+                    StatusEventType.SESSION_STOPPED,
+                    correlation_id=cmd.command_id,
+                    payload=payload,
+                )
+                self._rebuild_preview_stream(reset_waveform=False)
+                return True
+
+            # Standard stop path (low-level callers without preview, or SHUTDOWN):
+            # send cmd=5 while keeping the Phase 1 link alive.
             stop_errors: list[dict[str, str]] = []
             try:
                 if self._source.is_streaming:
@@ -906,6 +1199,7 @@ class P2EmgRuntime:
                     StatusEventType.ERROR, correlation_id=cmd.command_id,
                     payload={**error, "traceback": traceback.format_exc()},
                 )
+            record_stop_tail = self._session_active or not self._preview_enabled
             try:
                 if isinstance(self._source, BleakEmgSource):
                     # stop_stream closes the sample gate even on write failure;
@@ -913,7 +1207,7 @@ class P2EmgRuntime:
                     while self._source.notification_accounting()["pending"]:
                         batch = self._source.drain_buffered_batch()
                         if batch is not None:
-                            self._accept_raw(batch)
+                            self._accept_raw(batch, record_to_storage=record_stop_tail)
             except Exception as exc:
                 self._recording_complete = False
                 error = {"error": f"Error draining EMG tail ({type(exc).__name__}): {exc}",
@@ -923,9 +1217,12 @@ class P2EmgRuntime:
                     StatusEventType.ERROR, correlation_id=cmd.command_id,
                     payload={**error, "traceback": traceback.format_exc()},
                 )
-            self._finish_recording()
+            if record_stop_tail:
+                self._finish_recording(record_to_storage=True)
+            else:
+                self._micro_batcher.clear()
             self._session_active = False
-            payload = self.build_telemetry_payload()
+            payload = self.build_telemetry_payload(live_rate=False)
             if isinstance(self._source, BleakEmgSource):
                 payload["quality_metrics"]["stop_command"] = {
                     "ack_required": False,
@@ -946,11 +1243,46 @@ class P2EmgRuntime:
         if cmd.command_type == ControlCommandType.UPDATE_CONFIG:
             try:
                 app, target_cfg = self._resolve_pipeline_update_config(cmd.payload)
-                if not self._session_active and app.emg != self._config.emg:
-                    self._set_source(app.emg)
-                self.flush_pending_samples()
-                epoch_event: FilterEpochEvent = self._pipeline.update_config(target_cfg)
-                self._config = app
+                if (
+                    not self._session_active
+                    and self._preview_enabled
+                    and app.emg != self._config.emg
+                ):
+                    hardware_changed = not self._hardware_matches(app.emg)
+                    resampler_changed = (
+                        app.emg.resampler != self._config.emg.resampler
+                        or app.emg.rate_window_seconds != self._config.emg.rate_window_seconds
+                    )
+                    if hardware_changed:
+                        self._micro_batcher.clear()
+                        self._set_source(app.emg)
+                        self._connect_source()
+                        self._config = app
+                        self._rebuild_preview_stream(
+                            target_pipeline=target_cfg, reset_waveform=True,
+                        )
+                        if not self._source.is_streaming:
+                            self._source.start_stream()
+                        self._preview_start_mono = time.monotonic()
+                        self._last_live_quality_mono = self._preview_start_mono
+                        epoch_event: FilterEpochEvent = self._pipeline.epoch_history[-1]
+                    elif resampler_changed:
+                        self._micro_batcher.clear()
+                        self._config = app
+                        self._rebuild_preview_stream(
+                            target_pipeline=target_cfg, reset_waveform=True,
+                        )
+                        epoch_event = self._pipeline.epoch_history[-1]
+                    else:
+                        self.flush_pending_samples()
+                        epoch_event = self._pipeline.update_config(target_cfg)
+                        self._config = app
+                else:
+                    if not self._session_active and app.emg != self._config.emg:
+                        self._set_source(app.emg)
+                    self.flush_pending_samples()
+                    epoch_event = self._pipeline.update_config(target_cfg)
+                    self._config = app
                 self.emit_status(
                     StatusEventType.CONFIG_UPDATED,
                     correlation_id=cmd.command_id,
@@ -958,7 +1290,11 @@ class P2EmgRuntime:
                         latest_epoch=epoch_event.to_dict(),
                     ),
                 )
-            except (ConfigValidationError, ValueError, TypeError) as exc:
+            except BleCommandRejected as exc:
+                self._report_preview_failure(
+                    exc, operation="update_config", correlation_id=cmd.command_id,
+                )
+            except (ConfigValidationError, ValueError, TypeError, RuntimeError, OSError) as exc:
                 self.emit_status(
                     StatusEventType.ERROR,
                     correlation_id=cmd.command_id,
@@ -967,12 +1303,14 @@ class P2EmgRuntime:
             return True
 
         if cmd.command_type == ControlCommandType.SHUTDOWN:
+            self._shutting_down = True
+            self._preview_enabled = False
             if self._session_active:
                 self.handle_command(ControlCommand(
                     command_type=ControlCommandType.STOP_SESSION,
                     target_role=self._role, command_id=cmd.command_id,
                 ))
-            self.flush_pending_samples()
+            self._micro_batcher.clear()
             self._scan_stop.set()
             if self._scan_thread is not None:
                 self._scan_thread.join(timeout=5.0)
@@ -987,7 +1325,7 @@ class P2EmgRuntime:
             self.emit_status(
                 StatusEventType.SHUTTING_DOWN,
                 correlation_id=cmd.command_id,
-                payload=self.build_telemetry_payload(),
+                payload=self.build_telemetry_payload(live_rate=False),
             )
             if self._waveform is not None:
                 self._waveform.close()
@@ -1029,12 +1367,18 @@ class P2EmgRuntime:
             self._last_heartbeat_mono = now
             self._last_live_quality_mono = now
             return True
-        if (self._waveform is not None and self._session_active
-                and now - self._last_live_quality_mono >= _LIVE_QUALITY_INTERVAL_S):
+        if (
+            self._waveform is not None
+            and (self._session_active or self.preview_active)
+            and now - self._last_live_quality_mono >= _LIVE_QUALITY_INTERVAL_S
+        ):
             self.emit_status(
                 StatusEventType.EMG_QUALITY,
                 payload={
-                    "session_id": self._session_id, "session_active": True,
+                    "session_id": self._session_id if self._session_active else None,
+                    "session_active": self._session_active,
+                    "preview_active": self.preview_active,
+                    "source_kind": self._source.source_kind,
                     "resampling_quality": self._recording.live_quality_snapshot(
                         self._live_arrival_rate(now),
                     ),
@@ -1051,7 +1395,7 @@ class P2EmgRuntime:
             try:
                 self._source.maintain_connection()
             except BleCommandRejected as exc:
-                self._report_session_failure(exc, operation="recover_connection")
+                self._handle_ble_rejection(exc, operation="recover_connection")
 
     def _poll_lifecycle(self) -> bool:
         thread = self._lifecycle_thread
@@ -1071,11 +1415,17 @@ class P2EmgRuntime:
                         try:
                             self._source.settle_control()
                         except BleCommandRejected as exc:
-                            self._report_session_failure(exc, operation="recover_stream")
+                            self._handle_ble_rejection(exc, operation="recover_stream")
                     self._lifecycle_result = self.handle_command(cmd)
                 except Exception as exc:
-                    self._report_session_failure(exc, operation=cmd.command_type.value,
-                                                 correlation_id=cmd.command_id)
+                    if self._session_active or cmd.command_type == ControlCommandType.START_SESSION:
+                        self._report_session_failure(
+                            exc, operation=cmd.command_type.value, correlation_id=cmd.command_id,
+                        )
+                    else:
+                        self._report_preview_failure(
+                            exc, operation=cmd.command_type.value, correlation_id=cmd.command_id,
+                        )
                     self._lifecycle_result = cmd.command_type != ControlCommandType.SHUTDOWN
 
             self._lifecycle_thread = threading.Thread(target=run, name="p2-device-control")
@@ -1112,18 +1462,20 @@ class P2EmgRuntime:
                     try:
                         self._source.poll_control()
                     except BleCommandRejected as exc:
-                        self._report_session_failure(exc, operation="recover_stream")
+                        self._handle_ble_rejection(exc, operation="recover_stream")
                 self.maybe_emit_heartbeat()
 
-                if self._session_active and self._source.is_streaming:
+                if self._is_streaming_active():
                     if not self.process_pending_commands(wait_timeout_s=0.0):
-                        logger.info("P2 EMG worker shutting down cleanly from active session")
+                        logger.info("P2 EMG worker shutting down cleanly from streaming state")
                         break
-                    if (not self._deferred_commands and self._session_active
-                            and self._source.is_streaming):
+                    if not self._deferred_commands and self._is_streaming_active():
                         self.acquire_and_process_once(read_timeout_s=self._read_timeout_sec)
                 else:
-                    self.flush_pending_samples()
+                    if self._session_active:
+                        self.flush_pending_samples()
+                    else:
+                        self._micro_batcher.clear()
                     if not self.process_pending_commands(
                         wait_timeout_s=self._idle_cmd_timeout_sec
                     ):

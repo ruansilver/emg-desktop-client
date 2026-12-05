@@ -173,6 +173,13 @@ class MockEmgSource(EmgDeviceSource):
         self._streaming = False
         self._connected = False
 
+    def reset_stream_session_boundary(self) -> None:
+        """Reset parser state and re-anchor pacing when cutting over from preview to a session."""
+        self._parser.reset()
+        if self._streaming:
+            self._stream_start_mono_ns = self._clock_fn()
+            self._paced_samples = 0
+
     # ------------------------------------------------------------------
     # Programmable fault injection hooks
     # ------------------------------------------------------------------

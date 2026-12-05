@@ -259,6 +259,7 @@ class EmgZoomDialog(QDialog):
         self._cleaned_up = False
         source.processing_changed.connect(self._sync_processing)
         source.acquisition_active_changed.connect(self.monitor.set_acquisition_active)
+        source.preview_active_changed.connect(self.monitor.set_preview_active)
 
     def _apply_preset_4ch(self) -> None:
         self.set_compared_channels([0, 1, 2, 3])
@@ -353,6 +354,7 @@ class EmgZoomDialog(QDialog):
         for signal, slot in (
             (self._source.processing_changed, self._sync_processing),
             (self._source.acquisition_active_changed, self.monitor.set_acquisition_active),
+            (self._source.preview_active_changed, self.monitor.set_preview_active),
         ):
             try:
                 signal.disconnect(slot)

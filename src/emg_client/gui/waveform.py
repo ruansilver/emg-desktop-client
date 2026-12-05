@@ -208,6 +208,7 @@ class EmgWaveformMonitor(QWidget):
     sample_rate_changed = Signal(int)
     processing_changed = Signal(str, bool)
     acquisition_active_changed = Signal(bool)
+    preview_active_changed = Signal(bool)
 
     def __init__(
         self,
@@ -243,6 +244,7 @@ class EmgWaveformMonitor(QWidget):
         self._signal_normalized = False
         self._rectify_mode = "none"
         self._acquisition_active = False
+        self._preview_active = False
         self._has_received_data = self.model.count > 0
         self._last_scale_value = 0.0
         self._last_y_bounds: dict[int, tuple[float, float]] = {}
@@ -581,6 +583,15 @@ class EmgWaveformMonitor(QWidget):
         if active != self._acquisition_active:
             self._acquisition_active = active
             self.acquisition_active_changed.emit(active)
+            self._refresh_meta_labels()
+            self._request_repaint()
+
+    @Slot(bool)
+    def set_preview_active(self, active: bool) -> None:
+        active = bool(active)
+        if active != self._preview_active:
+            self._preview_active = active
+            self.preview_active_changed.emit(active)
             self._refresh_meta_labels()
             self._request_repaint()
 
@@ -926,6 +937,7 @@ class EmgWaveformMonitor(QWidget):
         self.set_signal_normalized(source._signal_normalized)
         self.set_rectify_mode(source._rectify_mode)
         self.set_acquisition_active(source._acquisition_active)
+        self.set_preview_active(source._preview_active)
         self.set_display_mode(source._display_mode)
         self.set_view_seconds(source._view_seconds)
         self.set_fixed_scale(source._fixed_scale)
@@ -1018,7 +1030,11 @@ class EmgWaveformMonitor(QWidget):
                 " · 松开恢复最新"
             )
         else:
-            state = "实时" if self._acquisition_active else "末段"
+            state = (
+                "采集中"
+                if self._acquisition_active
+                else ("实时预览" if self._preview_active else "末段")
+            )
             if visible < self._count:
                 self.sample_label.setText(
                     f"{state} · {self.sample_rate_hz} Hz · 最近 {dur_text} "

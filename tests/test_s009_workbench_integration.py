@@ -56,7 +56,6 @@ def test_workbench_discrete_start_hot_update_and_finalize(tmp_path: Path) -> Non
         device.target_sample_rate.spinbox.setValue(750)
         device.max_interp_gap.spinbox.setValue(4.5)
         assert window.waveform_monitor.sample_rate_hz == 750
-        device.connect_button.click()
         _wait(lambda: device.connect_button.text() == "断开")
         task.mode.setCurrentIndex(task.mode.findData("discrete"))
         task.subject_id.setText("S009-Mock")
@@ -158,6 +157,12 @@ def test_workbench_discrete_start_hot_update_and_finalize(tmp_path: Path) -> Non
         assert saved.rectify_mode == "rms" and not saved.resampler.enabled
         assert saved.resampler.target_sample_rate_hz == 750
         assert saved.resampler.max_interp_gap_ms == 4.5
+        _wait(
+            lambda: window.emg_quality.is_preview
+            and window.emg_quality.arrival_text.endswith(" Hz")
+        )
+        device.connect_button.click()
+        _wait(lambda: device.connect_button.text() == "连接")
         assert window.emg_quality.arrival_text == "待采集"
     finally:
         window.close()

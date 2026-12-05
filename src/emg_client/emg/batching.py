@@ -54,6 +54,12 @@ class EmgMicroBatcher:
     def flush_due(self, now: float) -> EmgBatch | None:
         return self.flush() if self._pending and self.remaining(now) <= 0 else None
 
+    def clear(self) -> None:
+        """Discard buffered samples without emitting them (used at preview/session boundaries)."""
+        self._pending = []
+        self.sample_count = 0
+        self._started = 0.0
+
     def flush(self) -> EmgBatch | None:
         if not self._pending:
             return None

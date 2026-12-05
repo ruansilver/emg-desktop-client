@@ -66,7 +66,6 @@ def test_s011_workbench_mode_matrix_hot_reload_and_clean_shutdown(tmp_path: Path
     try:
         task = window.task_panel
         _wait(task.start_button.isEnabled)
-        window.ble_panel.connect_button.click()
         _wait(lambda: window.ble_panel.connect_button.text() == "断开")
 
         # Continuous session, including a live preprocessing update.

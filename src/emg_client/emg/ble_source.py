@@ -12,7 +12,7 @@ import time
 from abc import ABC, abstractmethod
 from collections import deque
 from collections.abc import Callable, Sequence
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import asdict, dataclass, field, fields, replace
 from enum import StrEnum
 from typing import Any
 
@@ -1686,6 +1686,54 @@ class BleakEmgSource(EmgDeviceSource):
                     BleConnectionPhase.CONNECTED_PHASE1 if self._connected
                     else BleConnectionPhase.IDLE
                 )
+
+    def reconfigure_stream_parameters(self, *, sample_rate_hz: int, tick_unit: str) -> None:
+        """Stop active streaming via cmd=5 and update rate/tick_unit without GATT disconnect."""
+        resolved_rate = validate_sample_rate_hz(sample_rate_hz)
+        if tick_unit not in ("ms", "us"):
+            raise ValueError("tick_unit must be ms or us")
+        if self._background_control and threading.current_thread() is not self._control_thread:
+            self.settle_control()
+        if self._streaming or self._stream_start_requested:
+            self.stop_stream()
+        with self._notification_lock:
+            while True:
+                try:
+                    self._packet_queue.get_nowait()
+                    self._link_diagnostics.notification_discarded_count += 1
+                except queue.Empty:
+                    break
+            self._sample_rate_hz = resolved_rate
+            self._ble_config = replace(
+                self._ble_config, sampling_rate=resolved_rate, tick_unit=tick_unit,
+            )
+            with self._parser_lock:
+                self._parser = EmgPacketParser(
+                    source_kind=self._source_kind,
+                    device_id=self._device_id,
+                    sample_rate_hz=self._sample_rate_hz,
+                    tick_unit=tick_unit,
+                )
+
+    def reset_stream_session_boundary(self) -> None:
+        """Atomically drop pre-session preview packets and reset parser/diagnostics."""
+        if self._background_control and threading.current_thread() is not self._control_thread:
+            self.settle_control()
+        discarded = 0
+        now_ns = self._clock_fn()
+        with self._notification_lock:
+            while True:
+                try:
+                    self._packet_queue.get_nowait()
+                    self._link_diagnostics.notification_discarded_count += 1
+                    discarded += 1
+                except queue.Empty:
+                    break
+            with self._parser_lock:
+                self._parser.reset()
+            self._stream_start_mono_ns = now_ns
+            self._last_packet_mono_ns = now_ns
+        self._record_event("session_boundary_from_preview", discarded_packets=discarded)
 
     def disconnect(self) -> None:
         """Gracefully stop active streaming (if any) and close the BLE GATT connection."""

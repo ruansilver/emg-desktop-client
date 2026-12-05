@@ -400,8 +400,11 @@ class WaveformRenderer:
     def _message(self, p, width, height, state):
         m, c = self.monitor, self.colors
         if state == "empty":
-            title, subtitle, color = ("等待 EMG 波形数据",
-                "连接 Mock 或蓝牙腕带并点击“开始采集”后，在此展示 16 通道实时信号。", c["text"])
+            title, subtitle, color = (
+                "等待 EMG 波形数据",
+                "连接 Mock 或蓝牙腕带后即在此实时预览 16 通道信号，无需先点击“开始采集”。",
+                c["text"],
+            )
         elif state == "dropout":
             title, subtitle, color = ("当前时间窗全部为缺失样本",
                 "收到有效样本后，波形将从新的一段继续绘制。", c["warning"])

@@ -602,7 +602,6 @@ def test_four_process_wideband_recording_bundle_conservation(
         task = window.task_panel
         ble = window.ble_panel
         _wait_qt(task.start_button.isEnabled)
-        ble.connect_button.click()
         _wait_qt(lambda: ble.connect_button.text() == "断开")
 
         for hardware, target in ((100, 50), (50, 20), (4000, 500)):

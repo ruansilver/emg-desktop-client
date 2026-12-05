@@ -113,6 +113,7 @@ def run_product(
     controller = WorkbenchController(
         window, supervisor, settings,
         prepare_camera_on_start=gatt_probe is None or probe_before_product,
+        prepare_emg_on_start=gatt_probe is None,
     )
     latest: dict[tuple, dict] = {}
     errors: list[str] = []
@@ -153,7 +154,11 @@ def run_product(
     try:
         task = window.task_panel
         with evidence.phase("product_startup"):
-            wait(lambda: controller._ready and not controller._camera_request)
+            wait(
+                lambda: controller._ready
+                and not controller._camera_request
+                and not controller._emg_preview_request
+            )
             if gatt_probe is not None:
                 from emg_client.contracts.ipc import ControlCommandType
 
@@ -188,9 +193,13 @@ def run_product(
                 "离散第 1 个动作移动后停稳，第 2 个保持静止。",
                 flush=True,
             )
-            if not probe_before_product:
+            if not probe_before_product and window.ble_panel.connect_button.text() == "连接":
                 window.ble_panel.connect_button.click()
-            wait(lambda: window.ble_panel.connect_button.text() == "断开", timeout=60)
+            wait(
+                lambda: window.ble_panel.connect_button.text() == "断开"
+                and not controller._device_busy,
+                timeout=60,
+            )
 
         modes = ("whole_hand", "finger_wrist") if motion_modes == "both" else (
             config.discrete.motion_mode,

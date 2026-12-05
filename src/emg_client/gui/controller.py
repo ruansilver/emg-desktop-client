@@ -50,6 +50,7 @@ class WorkbenchController(QObject):
         settings_path: Path | None,
         *,
         prepare_camera_on_start: bool = True,
+        prepare_emg_on_start: bool = True,
     ) -> None:
         super().__init__(window)
         self.window = window
@@ -77,9 +78,15 @@ class WorkbenchController(QObject):
         self._motion_sent: dict | None = None
         self._ready = False
         self._prepare_camera_on_start = prepare_camera_on_start
+        self._prepare_emg_on_start = prepare_emg_on_start
         self._camera_request: str | None = None
         self._camera_pending = False
         self._camera_ready = False
+        self._emg_preview_active = False
+        self._emg_preview_request: str | None = None
+        self._emg_preview_pending = False
+        self._emg_manually_disconnected = False
+        self._p2_session_started = False
         self._ble_scan_request: str | None = None
         self._connect_after_scan: dict | None = None
         self._failed_roles: set[Role] = set()
@@ -125,9 +132,16 @@ class WorkbenchController(QObject):
         self._camera_timer.setSingleShot(True)
         self._camera_timer.timeout.connect(self._prepare_camera)
 
+        self._emg_sampling_timer = QTimer(self)
+        self._emg_sampling_timer.setInterval(300)
+        self._emg_sampling_timer.setSingleShot(True)
+        self._emg_sampling_timer.timeout.connect(self._send_emg_preview_refresh)
+
         window.changed.connect(self._settings_changed)
         window.processing_panel.update_requested.connect(self._queue_filter)
         window.ble_panel.connection_requested.connect(self._configure_device)
+        window.ble_panel.source_changed.connect(self._on_emg_source_changed)
+        window.ble_panel.sampling_changed.connect(self._queue_emg_sampling_refresh)
         window.ble_panel.scan_requested.connect(self._discover_ble)
         window.ble_panel.cancel_scan_requested.connect(self._stop_ble_scan)
         window.camera_panel.scan_requested.connect(self._discover_cameras)
@@ -314,8 +328,25 @@ class WorkbenchController(QObject):
 
     def _drain_monitor_updates(self) -> None:
         monitor = self.window.waveform_monitor
+        active_source = self.config.emg.source_kind
+        expected_rate = self.config.emg.effective_sample_rate_hz
+        session_accepting = self._state in ("active", "stopping") or (
+            self._state == "starting" and self._p2_session_started
+        )
+        preview_accepting = (
+            self._state == "idle"
+            and self._emg_preview_active
+            and not self._emg_sampling_timer.isActive()
+            and not self._emg_preview_pending
+            and self._emg_preview_request is None
+        )
         for batch, warmup_samples in self.supervisor.drain_emg_gui_batches():
-            monitor.append_batch(batch, warmup_samples=warmup_samples)
+            if session_accepting:
+                monitor.append_batch(batch, warmup_samples=warmup_samples)
+            elif preview_accepting and batch.source_kind == active_source:
+                if hasattr(batch, "sample_rate_hz") and batch.sample_rate_hz != expected_rate:
+                    continue
+                monitor.append_batch(batch, warmup_samples=warmup_samples)
         for update in self.supervisor.drain_vision_gui_updates():
             if isinstance(update, HandLandmarkFrame):
                 self.window.camera_monitor.set_landmarks(update)
@@ -509,8 +540,119 @@ class WorkbenchController(QObject):
             self._connect_after_scan = payload
             self._discover_ble()
             return
-        self.window.show_notice("正在连接腕带…" if payload.get("connect") else "正在断开腕带…")
+        self._emg_sampling_timer.stop()
+        self._emg_preview_pending = False
+        if payload.get("connect"):
+            self._emg_manually_disconnected = False
+            self.window.show_notice(
+                "正在连接腕带并启动预览…"
+                if payload.get("preview")
+                else "正在连接腕带…"
+            )
+        else:
+            self._emg_manually_disconnected = True
+            self._emg_preview_active = False
+            self.window.waveform_monitor.set_preview_active(False)
+            self.window.waveform_monitor.clear()
+            self.window.emg_quality.set_config(self.config.emg, preview=False)
+            self.window.emg_badge.set_value("—")
+            self.window.show_notice("正在断开腕带…")
         self._request_device(Command.CONFIGURE_DEVICE, payload)
+
+    def _start_emg_preview(self) -> None:
+        if (
+            not self._ready
+            or self._closing
+            or self._state != "idle"
+            or self._device_busy
+            or self._ble_scan_request
+            or self._failed_roles
+        ):
+            return
+        if self._emg_preview_request is not None:
+            self._emg_preview_pending = True
+            return
+        self._filter_timer.stop()
+        self._filter_payload = None
+        try:
+            self._emg_preview_request = self._request(
+                Role.P2_EMG,
+                Command.CONFIGURE_DEVICE,
+                {
+                    "connect": True,
+                    "preview": True,
+                    "emg_config": asdict(self.config.emg),
+                },
+            )
+        except (RuntimeError, queue.Full) as exc:
+            self.window.show_notice(f"无法启动 EMG 预览：{exc}", error=True)
+            return
+        self._emg_preview_pending = False
+
+    def _on_emg_source_changed(self, source_kind: str) -> None:
+        self._emg_sampling_timer.stop()
+        self._emg_preview_pending = False
+        self._emg_preview_active = False
+        self._emg_manually_disconnected = False
+        self.window.waveform_monitor.clear()
+        self.window.waveform_monitor.set_preview_active(False)
+        self.window.emg_quality.set_config(self.config.emg, preview=False)
+        self.window.emg_badge.set_value("—")
+        if (
+            self._ready
+            and not self._closing
+            and self._state == "idle"
+            and not self._failed_roles
+            and not self._device_busy
+            and not self._ble_scan_request
+        ):
+            if source_kind == "ble":
+                try:
+                    self._emg_preview_request = self._request(
+                        Role.P2_EMG,
+                        Command.CONFIGURE_DEVICE,
+                        {
+                            "connect": False,
+                            "emg_config": asdict(self.config.emg),
+                        },
+                    )
+                except (RuntimeError, queue.Full) as exc:
+                    self.window.show_notice(f"切换数据源失败：{exc}", error=True)
+            elif source_kind == "mock" and self._prepare_emg_on_start:
+                self._start_emg_preview()
+        self._refresh_controls()
+
+    def _queue_emg_sampling_refresh(self) -> None:
+        if not self._ready or self._closing or self._state != "idle":
+            return
+        if self._emg_preview_active or self._emg_preview_request is not None:
+            self.window.emg_quality.set_config(
+                self.config.emg, preview=self._emg_preview_active,
+            )
+            self._emg_preview_pending = True
+            self._emg_sampling_timer.start()
+
+    def _send_emg_preview_refresh(self) -> None:
+        should_preview = self._emg_preview_active or (
+            self.config.emg.source_kind == "mock"
+            and self._prepare_emg_on_start
+            and not self._emg_manually_disconnected
+        )
+        if (
+            not self._ready
+            or self._closing
+            or self._state != "idle"
+            or self._device_busy
+            or self._ble_scan_request
+            or self._failed_roles
+            or not should_preview
+        ):
+            self._emg_preview_pending = False
+            return
+        if self._emg_preview_request is not None:
+            self._emg_preview_pending = True
+            return
+        self._start_emg_preview()
 
     def _queue_filter(self, payload: dict) -> None:
         if self._state == "stopping":
@@ -522,6 +664,10 @@ class WorkbenchController(QObject):
     def _send_filter(self) -> None:
         if (not self._ready or self._state not in ("idle", "active")
                 or self._filter_payload is None or self._closing or self._failed_roles):
+            return
+        if self._state == "idle" and (
+            self._emg_sampling_timer.isActive() or self._emg_preview_request is not None
+        ):
             return
         if Command.UPDATE_CONFIG in self._pending.values():
             return
@@ -563,6 +709,9 @@ class WorkbenchController(QObject):
         }[self._state]
         self.window.session_badge.set_status(text, tone)
         self.window.waveform_monitor.set_acquisition_active(self._state == "active")
+        self.window.waveform_monitor.set_preview_active(
+            self._state == "idle" and self._emg_preview_active
+        )
 
         self._update_readiness_display(force=force_display)
 
@@ -628,6 +777,9 @@ class WorkbenchController(QObject):
         # The start snapshot includes all idle edits, even those still being debounced.
         self._filter_timer.stop()
         self._filter_payload = None
+        self._emg_sampling_timer.stop()
+        self._emg_preview_pending = False
+        self._p2_session_started = False
         self._session = {
             **payload,
             "infer_hand_side": False,
@@ -663,6 +815,8 @@ class WorkbenchController(QObject):
         self._state = "stopping"
         self._filter_timer.stop()
         self._filter_payload = None
+        self._emg_sampling_timer.stop()
+        self._emg_preview_pending = False
         self._abort = abort
         self._stops = {}
         self._refresh_controls()
@@ -729,6 +883,7 @@ class WorkbenchController(QObject):
 
     def _return_to_idle(self) -> None:
         self._storage_finalizing = False
+        self._p2_session_started = False
         self._motion_timer.stop()
         if self._motion_request:
             self.window.task_panel.motion_section.status.setText("采集已结束，请重新应用参数。")
@@ -740,21 +895,51 @@ class WorkbenchController(QObject):
         self.window.live_motion_bar.setValue(0)
         self.window.live_motion_bar.setFormat("运动检测 · 待采集")
         self.window.live_phase_label.setText("采集已结束，可查看实验数据或继续下一次采集。")
+        p2_stop = self._stops.get(Role.P2_EMG, {})
+        emg_preview_resumed = bool(
+            p2_stop.get("preview_active")
+            and p2_stop.get("source_kind", self.config.emg.source_kind)
+            == self.config.emg.source_kind
+        )
+        self._emg_preview_active = emg_preview_resumed
         self._state = "idle"
-        self.window.emg_quality.set_config(self.config.emg)
-        self.window.emg_badge.set_value("—")
+        self.window.emg_quality.set_config(self.config.emg, preview=emg_preview_resumed)
+        self.window.emg_badge.set_value("预览就绪" if emg_preview_resumed else "—")
         self.window.cloud_upload_manager.set_collection_active(False)
         self._refresh_controls()
 
     def handle_status(self, status: StatusEvent) -> None:
         self.status_received.emit(status)
         role, event, payload = status.source_role, status.event_type, status.payload
-        if (role == Role.P2_EMG and self._state in ("starting", "active", "stopping")
+        if role == Role.P2_EMG and "resampling_quality" in payload:
+            if (
+                self._state in ("starting", "active", "stopping")
                 and payload.get("session_active")
                 and payload.get("session_id") == self._session.get("session_id")
-                and "resampling_quality" in payload):
-            self.window.emg_quality.update_quality(payload["resampling_quality"])
-            self.window.emg_badge.set_value(self.window.emg_quality.arrival_text)
+            ):
+                self.window.emg_quality.update_quality(
+                    payload["resampling_quality"], preview=False,
+                )
+                self.window.emg_badge.set_value(self.window.emg_quality.arrival_text)
+            elif (
+                self._state == "idle"
+                and payload.get("preview_active")
+                and not payload.get("session_active")
+                and self._emg_preview_active
+                and not self._emg_sampling_timer.isActive()
+                and self._emg_preview_request is None
+                and payload.get("source_kind", self.config.emg.source_kind)
+                == self.config.emg.source_kind
+            ):
+                self.window.emg_quality.update_quality(
+                    payload["resampling_quality"], preview=True,
+                )
+                rate = payload["resampling_quality"].get("instant_rate_hz")
+                self.window.emg_badge.set_value(
+                    f"预览 {self.window.emg_quality.arrival_text}"
+                    if rate is not None
+                    else "预览就绪"
+                )
         if event == Event.EMG_QUALITY:
             return
         request = self._pending.get(status.correlation_id)
@@ -851,6 +1036,22 @@ class WorkbenchController(QObject):
             drops = payload.get("sample_accounting", {}).get("drop_overflow", 0)
             self.window.drop_badge.set_value(str(drops), "warning" if drops else "neutral")
             self.window.drop_badge.setVisible(bool(drops))
+            if (
+                self._state == "idle"
+                and self._emg_preview_request is None
+                and "preview_active" in payload
+                and payload.get("source_kind", self.config.emg.source_kind)
+                == self.config.emg.source_kind
+            ):
+                new_preview = bool(payload["preview_active"])
+                if new_preview != self._emg_preview_active:
+                    self._emg_preview_active = new_preview
+                    if new_preview:
+                        self.window.emg_quality.set_config(self.config.emg, preview=True)
+                        self.window.emg_badge.set_value("预览就绪")
+                    else:
+                        self.window.emg_quality.set_config(self.config.emg, preview=False)
+                        self.window.emg_badge.set_value("—")
 
         if role == Role.P3_VISION and "diagnostics" in payload:
             motion_fb = payload.get("motion_feedback")
@@ -875,15 +1076,60 @@ class WorkbenchController(QObject):
                 self.stop_session()
 
         if role == Role.P2_EMG:
+            is_preview_req = (
+                status.correlation_id is not None
+                and status.correlation_id == self._emg_preview_request
+            )
             if request == Command.CONFIGURE_DEVICE:
-                self._device_busy = False
+                if is_preview_req:
+                    self._emg_preview_request = None
+                else:
+                    self._device_busy = False
                 if event == Event.DEVICE_CONFIGURED:
-                    self.window.show_notice(
-                        "腕带连接就绪，未采集时也会保活。"
-                        if payload.get("is_connected")
-                        else "腕带已断开。",
-                        tone="positive" if payload.get("is_connected") else "neutral",
-                    )
+                    if (
+                        payload.get("source_kind", self.config.emg.source_kind)
+                        == self.config.emg.source_kind
+                    ):
+                        preview_on = bool(payload.get("preview_active"))
+                        self._emg_preview_active = preview_on
+                        if preview_on:
+                            self.window.emg_quality.set_config(self.config.emg, preview=True)
+                            self.window.emg_badge.set_value("预览就绪")
+                        else:
+                            self.window.emg_quality.set_config(self.config.emg, preview=False)
+                            self.window.emg_badge.set_value("—")
+                            if not payload.get("is_connected"):
+                                self.window.waveform_monitor.clear()
+                    if not is_preview_req:
+                        notice_text = (
+                            "腕带已连接，正在预览实时波形。"
+                            if payload.get("preview_active")
+                            else (
+                                "腕带连接就绪，未采集时也会保活。"
+                                if payload.get("is_connected")
+                                else "腕带已断开。"
+                            )
+                        )
+                        self.window.show_notice(
+                            notice_text,
+                            tone="positive" if payload.get("is_connected") else "neutral",
+                        )
+                elif event == Event.ERROR:
+                    self._emg_preview_active = False
+                    self._emg_preview_pending = False
+                    self._emg_sampling_timer.stop()
+                    self.window.emg_quality.set_config(self.config.emg, preview=False)
+                    self.window.emg_badge.set_value("—")
+                if is_preview_req:
+                    if self._emg_preview_pending and self._state == "idle" and not self._closing:
+                        self._emg_preview_pending = False
+                        self._emg_sampling_timer.start()
+                    elif (
+                        self._filter_payload is not None
+                        and self._state == "idle"
+                        and not self._closing
+                    ):
+                        self._filter_timer.start()
             self._refresh_controls()
 
         if request == Command.DISCOVER_DEVICES and self._connect_after_scan:
@@ -902,6 +1148,16 @@ class WorkbenchController(QObject):
                 f"{payload.get('error', message)}\n"
                 f"错误报告：{payload.get('diagnostic_path', '未生成')}"
             )
+            if role == Role.P2_EMG and (
+                payload.get("preview_active") is False or payload.get("is_connected") is False
+            ):
+                self._emg_preview_active = False
+                self._emg_preview_pending = False
+                self._emg_sampling_timer.stop()
+                if self._state == "idle":
+                    self.window.emg_quality.set_config(self.config.emg, preview=False)
+                    self.window.emg_badge.set_value("—")
+                    self._refresh_controls()
             if request == Command.START_SESSION and self._state == "starting":
                 self._finish_session(abort=True)
             elif (role in (Role.P2_EMG, Role.P4_STORAGE) and payload.get("session_terminal")
@@ -923,6 +1179,7 @@ class WorkbenchController(QObject):
                 self._request_start(Role.P2_EMG)
             elif role == Role.P2_EMG:
                 self.window.waveform_monitor.clear()
+                self._p2_session_started = True
                 self._filter_epochs = payload.get("filter_epochs", self._filter_epochs)
                 self._request_start(Role.P3_VISION)
             else:
@@ -992,6 +1249,8 @@ class WorkbenchController(QObject):
                 self._discover_cameras()
                 if self._prepare_camera_on_start:
                     self._prepare_camera()
+                if self._prepare_emg_on_start and self.config.emg.source_kind == "mock":
+                    self._start_emg_preview()
             self._startup = None
             self._refresh_controls()
 
@@ -1045,6 +1304,8 @@ class WorkbenchController(QObject):
         self.window.close_deferred = True
         self._save_timer.stop()
         self._camera_timer.stop()
+        self._emg_sampling_timer.stop()
+        self._emg_preview_pending = False
         self._save()
         if self._state == "active":
             self.stop_session()

@@ -15,19 +15,26 @@ class EmgQualityStatus(QLabel):
             "到达率按最近一个主机时间窗收到的原始样本计算。"
             "直接插值和空洞占比分别为本场输出中直接插值行和空洞占位行的比例。"
         )
+        self._preview = False
         self.set_config(config)
 
-    def set_config(self, config: EmgConfig) -> None:
+    @property
+    def is_preview(self) -> bool:
+        return self._preview
+
+    def set_config(self, config: EmgConfig, *, preview: bool = False) -> None:
         self._hardware_hz = config.sample_rate_hz
         self._output_hz = config.effective_sample_rate_hz
         self._window_s = config.rate_window_seconds
-        self.arrival_text = "待采集"
+        self._preview = bool(preview)
+        self.arrival_text = "预览中" if self._preview else "待采集"
         self._show_values("—", "—")
 
-    def update_quality(self, quality: dict) -> None:
+    def update_quality(self, quality: dict, *, preview: bool = False) -> None:
         self._hardware_hz = quality.get("hardware_sample_rate_hz", self._hardware_hz)
         self._output_hz = quality.get("target_sample_rate_hz", self._output_hz)
         self._window_s = quality.get("rate_window_seconds", self._window_s)
+        self._preview = bool(preview)
         rate = quality.get("instant_rate_hz")
         self.arrival_text = "窗口未满" if rate is None else f"{rate:g} Hz"
         percentages = quality.get("sample_status_ratios", {})
@@ -39,8 +46,9 @@ class EmgQualityStatus(QLabel):
             self._show_values("—", "—")
 
     def _show_values(self, interpolated: str, dropout: str) -> None:
+        prefix = "预览中    ·    " if self._preview else ""
         self.setText(
-            f"标称硬件 {self._hardware_hz} Hz    ·    到达率（{self._window_s:g} s）"
+            f"{prefix}标称硬件 {self._hardware_hz} Hz    ·    到达率（{self._window_s:g} s）"
             f"{self.arrival_text}    ·    有效输出 {self._output_hz} Hz    ·    "
             f"直接插值 {interpolated}    ·    空洞 {dropout}"
         )
