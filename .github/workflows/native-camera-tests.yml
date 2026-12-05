@@ -106,6 +106,14 @@ jobs:
                   from PySide6.QtWidgets import QApplication
                   self.app = QApplication.instance() or QApplication([])
           '''
+          waveform_owner = '''
+          from emg_client.gui.app import EmgMainWindow
+          initialize = EmgMainWindow.__init__
+          def initialize_owned_window(self, *args, **kwargs):
+              initialize(self, *args, **kwargs)
+              self.waveform_monitor.model.setParent(self)
+          EmgMainWindow.__init__ = initialize_owned_window
+          '''
 
           def pytest_script(name, tests, *, prelude="", plugins="[]"):
               arguments = ["-vv", "-o", "addopts=", "-o", "faulthandler_timeout=30",
@@ -144,8 +152,15 @@ jobs:
                   prelude="from emg_client.gui.app import EmgMainWindow\n"
                           "EmgMainWindow._start_credential_restore = lambda self: None")),
               ("gui-no-widget-in-closures", pytest_script("gui-no-widget-in-closures", [gui])),
+              ("gui-window-owns-waveform", pytest_script("gui-window-owns-waveform", [gui],
+                  prelude=waveform_owner)),
+              ("suite-window-owns-waveform", pytest_script("suite-window-owns-waveform", suite,
+                  prelude=waveform_owner)),
               ("camera-suite", pytest_script("camera-suite", suite)),
           ]
+          cases = [(name, script) for name, script in cases
+                   if name in {"gui-only", "camera-suite", "gui-window-owns-waveform",
+                               "suite-window-owns-waveform"}]
           report = {"source_commit": os.environ["GITHUB_SHA"],
                     "platform": platform.platform(), "architecture": platform.machine(),
                     "python": sys.version, "checks": []}
