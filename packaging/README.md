@@ -1,6 +1,6 @@
 # 源码交付与运行说明
 
-1.1.2 Windows 与 macOS ARM64 原生包的入口和验证方式见 [原生打包说明](README-native.md)。下文保留源码包的运行方式及 1.0.0 历史验收背景，当前平台状态以 [发布清单](release-manifest.json) 和每份制品的构建记录为准。
+1.1.3 Windows 与 macOS ARM64 原生包的入口和验证方式见 [原生打包说明](README-native.md)。下文保留源码包的运行方式及 1.0.0 历史验收背景，当前平台状态以 [发布清单](release-manifest.json) 和每份制品的构建记录为准。
 
 1.0.0 本地交付是含模型的源码包，使用 Python 3.12 运行。
 当前 Ubuntu 主机与绿联 B 的产品场景和扫描修复已通过真机验证。

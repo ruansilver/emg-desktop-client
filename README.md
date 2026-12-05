@@ -14,12 +14,12 @@
 
 ## 下载
 
-当前版本 **v1.1.2**。应用包已包含运行环境和手部模型，解压后即可启动，无需单独安装 Python。
+当前版本 **v1.1.3**。应用包已包含运行环境和手部模型，解压后即可启动，无需单独安装 Python。
 
 | 平台 | 应用包 | 启动方式 |
 | --- | --- | --- |
-| **Windows · x64** | [下载 Windows ZIP](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.1.2/emg-desktop-client-1.1.2-windows-x64.zip) | 解压完整目录，运行 `EMGDesktop/EMGDesktop.exe` |
-| **macOS · Apple Silicon** | [下载 Mac ARM64 ZIP](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.1.2/emg-desktop-client-1.1.2-darwin-arm64.zip) | 解压后打开 `EMGDesktop.app` |
+| **Windows · x64** | [下载 Windows ZIP](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.1.3/emg-desktop-client-1.1.3-windows-x64.zip) | 解压完整目录，运行 `EMGDesktop/EMGDesktop.exe` |
+| **macOS · Apple Silicon** | [下载 Mac ARM64 ZIP](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.1.3/emg-desktop-client-1.1.3-darwin-arm64.zip) | 解压后打开 `EMGDesktop.app` |
 
 Mac 面向 M4 等 Apple Silicon 设备，需要 macOS 13 或更高版本。Linux 当前使用源码运行。
 
@@ -30,6 +30,7 @@ Mac 面向 M4 等 Apple Silicon 设备，需要 macOS 13 或更高版本。Linux
 | 功能 | 使用体验 |
 | --- | --- |
 | **实时肌电** | 开始采集前即可预览 16 通道波形，支持通道对比与独立放大窗口 |
+| **重叠与晚到处理** | 自动跳过重复样本，在可调时间窗内补齐晚到数据；预览与记录共用设置 |
 | **信号处理** | 配置带通、陷波、全波整流和 RMS，保留原始采集数据 |
 | **手部追踪** | 摄像头实时预览、21 点手部关键点及可选原始视频记录 |
 | **采集模式** | 连续记录，或按动作标签与试次列表进行离散手势采集 |
@@ -51,6 +52,12 @@ Mac 面向 M4 等 Apple Silicon 设备，需要 macOS 13 或更高版本。Linux
 
 平台上传需要配置配套服务并登录账号。本地采集与导出可独立使用。
 
+### 重排回填窗口
+
+在 **EMG 设备** 中设置 **重排回填缓冲窗口**，默认 **1.0 秒**，可调范围 **0.0–5.0 秒**。较大的窗口可以等待更晚到达的样本，也会增加波形预览与记录处理的延迟；设为 **0.0 秒** 时立即处理新样本，并保留轻量去重。采集中该设置锁定，停止时会立即处理已经收到的尾段数据。
+
+**高级采样与链路诊断** 分别展示正常重叠、窗内回填和异常丢弃。使用毫秒时间戳且硬件采样率高于 1000 Hz 时，应用会提示去重与回填受限；可切换至微秒时间戳或调低采样率。
+
 ### 多摄像头选择
 
 接入多个摄像头后，在 **摄像头与 MediaPipe** 中点击 **刷新**。下拉框会列出系统已识别的摄像头，并在名称后显示设备路径（Linux）或设备编号（Windows/macOS），便于区分同型号设备。
@@ -63,7 +70,7 @@ Mac 面向 M4 等 Apple Silicon 设备，需要 macOS 13 或更高版本。Linux
 
 Windows 与 Mac 应用包已通过启动自检、进程通信和模型推理检查。Mac 构建在 ARM64 云端环境验证，M4 真机的蓝牙与相机采集仍待验收。
 
-Windows 应用尚未签名，Mac 采用 ad-hoc 签名且尚未完成 Apple 公证，首次打开时可能出现系统安全提示。每个版本的验证范围随发布记录提供。[查看 v1.1.2 说明](https://github.com/ruansilver/emg-desktop-client/releases/tag/v1.1.2)
+Windows 应用尚未签名，Mac 采用 ad-hoc 签名且尚未完成 Apple 公证，首次打开时可能出现系统安全提示。每个版本的验证范围随发布记录提供。[查看 v1.1.3 说明](https://github.com/ruansilver/emg-desktop-client/releases/tag/v1.1.3)
 
 ## 问题反馈
 
