@@ -83,6 +83,7 @@ class EmgResamplerConfig:
 
 LOCKED_SESSION_EMG_FIELDS = (
     "sample_rate_hz", "tick_unit", "source_kind", "target_device_id", "rate_window_seconds",
+    "reorder_window_seconds",
     "resampler.enabled", "resampler.algorithm", "resampler.target_sample_rate_hz",
     "resampler.allow_static_upsampling", "resampler.n_half", "resampler.kaiser_beta",
     "resampler.cutoff_ratio", "resampler.max_interp_gap_ms", "resampler.filter_reset_gap_ms",
@@ -125,6 +126,7 @@ class EmgConfig:
     resampler: EmgResamplerConfig = field(default_factory=EmgResamplerConfig)
     segment_reset_mode: str = "steady_init"
     rate_window_seconds: float = 0.5
+    reorder_window_seconds: float = 1.0
     warmup_seconds: float | None = None
     comb_exclude_highcut_edge: bool = True
 
@@ -136,6 +138,16 @@ class EmgConfig:
                 raise ConfigValidationError(f"Invalid emg.resampler fields: {exc}") from exc
         elif not isinstance(self.resampler, EmgResamplerConfig):
             raise ConfigValidationError("emg.resampler must be an object")
+
+    @property
+    def reorder_dedup_supported(self) -> bool:
+        return self.tick_unit == "us" or self.sample_rate_hz <= 1000
+
+    @property
+    def reorder_mode(self) -> str:
+        if not self.reorder_dedup_supported:
+            return "bypassed_coarse_ms_high_rate"
+        return "active" if self.reorder_window_seconds > 0 else "zero_delay_dedup"
 
     @property
     def effective_sample_rate_hz(self) -> int:
@@ -165,6 +177,10 @@ class EmgConfig:
             )
         if self.channels != 16:
             raise ConfigValidationError(f"emg.channels must be 16, got {self.channels}")
+        if (type(self.reorder_window_seconds) not in (int, float)
+                or not math.isfinite(self.reorder_window_seconds)
+                or not 0.0 <= self.reorder_window_seconds <= 5.0):
+            raise ConfigValidationError("emg.reorder_window_seconds must be finite in [0.0, 5.0]")
         self.resampler.validate(self.sample_rate_hz)
         if self.segment_reset_mode not in ("steady_init", "zero"):
             raise ConfigValidationError("Invalid emg.segment_reset_mode")

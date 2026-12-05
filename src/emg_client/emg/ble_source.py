@@ -27,6 +27,7 @@ from emg_client.emg.contracts import (
 )
 from emg_client.emg.parser import EmgPacketParser, SegmentInput, encode_fad3_packet
 from emg_client.emg.source import EmgDeviceSource
+from emg_client.emg.source_timeline import SourcePacketParser
 from emg_client.platform_adapters.base import (
     BleAdapter,
     HostPlatform,
@@ -1118,7 +1119,7 @@ class BleakEmgSource(EmgDeviceSource):
         self._sleep_fn = sleep_fn
         self._uses_custom_sleep = sleep_fn is not time.sleep
 
-        self._parser = EmgPacketParser(
+        self._parser = SourcePacketParser(
             source_kind=self._source_kind,
             device_id=self._device_id,
             sample_rate_hz=self._sample_rate_hz,
@@ -1708,7 +1709,7 @@ class BleakEmgSource(EmgDeviceSource):
                 self._ble_config, sampling_rate=resolved_rate, tick_unit=tick_unit,
             )
             with self._parser_lock:
-                self._parser = EmgPacketParser(
+                self._parser = SourcePacketParser(
                     source_kind=self._source_kind,
                     device_id=self._device_id,
                     sample_rate_hz=self._sample_rate_hz,

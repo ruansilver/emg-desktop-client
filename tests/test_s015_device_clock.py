@@ -13,11 +13,12 @@ import numpy as np
 import pytest
 
 from emg_client.acceptance.ble import VirtualClock
-from emg_client.config.models import AppConfig
+from emg_client.config.models import AppConfig, EmgConfig
 from emg_client.emg.ble_source import BleakEmgSource, SimulatedBleGattTransport
 from emg_client.emg.contracts import EmgBatch
 from emg_client.emg.parser import EmgPacketParser, encode_fad3_packet
 from emg_client.emg.pipeline import EmgPipeline
+from emg_client.emg.reorder import EmgReorderBuffer
 from emg_client.processes.p2_emg import P2EmgRuntime, build_emg_source_from_config
 
 
@@ -60,9 +61,16 @@ def test_microsecond_conversion_and_missing_samples_use_same_unit():
     assert batch.tick_unit == "us"
     assert parser.diagnostics.tick_jump_count == 0
     assert parser.diagnostics.estimated_missing_samples == 0
-    parser.parse_packet_to_batch(packet(3_699_085), t_host_mono_ns=10_010_000_000)
-    assert parser.diagnostics.estimated_missing_samples == 19
-    assert parser.diagnostics.max_gap_ms == 10
+    tail = parser.parse_packet_to_batch(packet(3_699_085), t_host_mono_ns=10_010_000_000)
+    engine = EmgReorderBuffer(EmgConfig(sample_rate_hz=2000, tick_unit="us"))
+    engine.push(batch, 10_000_000_000)
+    engine.push(tail, 10_010_000_000)
+    ordered = engine.flush_all()[0]
+    gap = ordered.t_device_s[-1] - ordered.t_device_s[-2]
+    assert round(gap * 2000) - 1 == 19
+    assert gap * 1000 == pytest.approx(10)
+    assert parser.diagnostics.estimated_missing_samples == 0
+    assert parser.diagnostics.max_gap_ms == 0
 
 
 def test_clock_epoch_preserves_raw_time_and_maps_restart_gap():
@@ -73,15 +81,24 @@ def test_clock_epoch_preserves_raw_time_and_maps_restart_gap():
     parser.begin_clock_epoch("restart")
     after = parser.parse_packet_to_batch(packet(1000, 1500), t_host_mono_ns=6_000_000_000)
     np.testing.assert_allclose(after.t_device_s, [0.001, 0.0015])
-    assert after.t_stream_s[0] == pytest.approx(before.t_stream_s[-1] + 5)
-    assert np.diff(after.t_stream_s)[0] == pytest.approx(0.0005)
+    # Decoder leaves device time untouched; only the reorder output owns stream time.
+    np.testing.assert_array_equal(after.t_stream_s, after.t_device_s)
+    engine = EmgReorderBuffer(EmgConfig(
+        sample_rate_hz=2000, tick_unit="us", reorder_window_seconds=0))
+    first = engine.push(before, 1_000_000_000).batches[0]
+    second = engine.push(after, 6_000_000_000).batches[0]
+    assert second.t_stream_s[0] == pytest.approx(first.t_stream_s[-1] + 5)
+    assert np.diff(second.t_stream_s)[0] == pytest.approx(0.0005)
     assert parser.diagnostics.estimated_missing_samples == 0
     assert parser.diagnostics.clock_epoch_count == 2
     assert parser.diagnostics.valid_samples == 4
-    # A regression within the same epoch still has to be audited and rejected.
-    assert parser.parse_packet_to_batch(packet(1200)) is None
-    assert parser.diagnostics.regression_tick_count == 1
-    assert parser.diagnostics.valid_samples == 4
+    # A legal late row reaches the reorder layer, which classifies a missed zero-delay window.
+    late = parser.parse_packet_to_batch(packet(1200), 6_001_000_000)
+    assert late is not None
+    assert not engine.push(late, 6_001_000_000).batches
+    assert engine.diagnostics.late_dropped_count == 1
+    assert parser.diagnostics.regression_tick_count == 0
+    assert parser.diagnostics.valid_samples == 5
 
 
 def test_stop_start_new_epoch_does_not_require_gatt_disconnect():
@@ -130,13 +147,14 @@ def test_bundle_preserves_raw_clock_and_monotonic_export_after_restart(tmp_path)
 
     parser = EmgPacketParser(sample_rate_hz=2000, tick_unit="us")
     writer = SessionBundleWriter(data_root_dir=tmp_path, session_id="clock", mode="continuous")
-    writer.write_emg_batch(
-        parser.parse_packet_to_batch(packet(10_000_000, 10_000_500), t_host_mono_ns=1_000_000_000)
-    )
-    parser.begin_clock_epoch("reconnect")
-    writer.write_emg_batch(
-        parser.parse_packet_to_batch(packet(1000, 1500), t_host_mono_ns=6_000_000_000)
-    )
+    engine = EmgReorderBuffer(EmgConfig(
+        sample_rate_hz=2000, tick_unit="us", reorder_window_seconds=0))
+    for ticks, host in [((10_000_000, 10_000_500), 1_000_000_000),
+                        ((1000, 1500), 6_000_000_000)]:
+        decoded = parser.parse_packet_to_batch(packet(*ticks), t_host_mono_ns=host)
+        for ordered in engine.push(decoded, host).batches:
+            writer.write_emg_batch(ordered)
+        parser.begin_clock_epoch("reconnect")
     result = writer.finalize()
     with ZipFile(result.zip_path) as bundle:
         raw = list(csv.DictReader(io.StringIO(bundle.read("emg_timing.csv").decode())))

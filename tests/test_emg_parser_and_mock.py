@@ -159,26 +159,21 @@ def test_fad3_parser_anomaly_auditing_and_crash_resilience() -> None:
     assert parser.parse_packet(ch65_pkt) == []
     assert diag.channel_mismatch_count == 3
 
-    # 6. Non-positive tick (tick_ms == 0 and tick_ms < 0) and tick regression (< prev_tick_ms)
-    mixed_ticks_pkt = encode_fad3_packet(
-        [
-            (0, [32768] * 16),       # Non-positive (0)
-            (-15, [32768] * 16),     # Non-positive (-15 in 64-bit two's complement)
-            (950, [32768] * 16),     # Regression (< 1000)
-            (1005, [32868] * 16),    # Valid monotonic advance (+5ms gap from 1000)
-        ]
-    )
+    # Zero is invalid; negative encoder input is a legal uint64 bit pattern.
+    # Temporal regressions and gaps are now evaluated after the wire decoder.
+    mixed_ticks_pkt = encode_fad3_packet([
+        (0, [32768] * 16), (-15, [32768] * 16),
+        (950, [32768] * 16), (1005, [32868] * 16),
+    ])
     batch = parser.parse_packet_to_batch(mixed_ticks_pkt, t_host_mono_ns=1_005_000_000)
     assert batch is not None
-    assert batch.sample_count == 1
-    assert batch.tick_ms is not None
-    assert int(batch.tick_ms[0]) == 1005
-    assert diag.non_positive_tick_count == 2
-    assert diag.regression_tick_count == 1
-    assert diag.valid_samples == 2
-    assert diag.max_gap_ms == pytest.approx(5.0)
-    assert diag.tick_jump_count == 1
-    assert diag.estimated_missing_samples == 4
+    assert batch.tick_raw.tolist() == [2**64 - 15, 950, 1005]
+    assert diag.non_positive_tick_count == 1
+    assert diag.regression_tick_count == 0
+    assert diag.valid_samples == 4
+    assert diag.max_gap_ms == 0
+    assert diag.tick_jump_count == 0
+    assert diag.estimated_missing_samples == 0
 
 
 def test_cross_platform_device_id_and_batch_contract() -> None:
@@ -349,8 +344,9 @@ def test_mock_emg_source_fault_injection_hooks() -> None:
         source.inject_tick_regression(backstep_ms=100, count=1)
         b_reg = source.read_batch()
         assert b_reg is not None
-        assert b_reg.sample_count == 3
-        assert source.diagnostics.regression_tick_count == 1
+        assert b_reg.sample_count == 4
+        assert b_reg.tick_raw[0] < b_nonpos.tick_raw[-1]
+        assert source.diagnostics.regression_tick_count == 0
 
         # 7. Sequence jump injection (skip 40 samples @ 2000Hz -> +20ms gap)
         source.inject_sequence_jump(skip_samples=40)

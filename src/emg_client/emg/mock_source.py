@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import heapq
+import math
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -20,6 +22,7 @@ from emg_client.emg.parser import (
     encode_fad3_packet,
 )
 from emg_client.emg.source import EmgDeviceSource
+from emg_client.emg.source_timeline import SourcePacketParser
 from emg_client.platform_adapters.base import BleAdapter
 from emg_client.platform_adapters.clock import host_monotonic_ns
 
@@ -104,7 +107,7 @@ class MockEmgSource(EmgDeviceSource):
         self._sleep_fn = sleep_fn
         self._rng = np.random.default_rng(self._waveform_config.random_seed)
 
-        self._parser = EmgPacketParser(
+        self._parser = SourcePacketParser(
             source_kind="mock",
             device_id=self._device_id,
             sample_rate_hz=self._sample_rate_hz,
@@ -126,6 +129,11 @@ class MockEmgSource(EmgDeviceSource):
         self._pending_channel_mismatches: list[int] = []
         self._pending_non_positive_ticks: list[int] = []
         self._pending_tick_regressions: list[int] = []
+        self._pending_overlaps: list[bytes] = []
+        self._pending_delays: list[float] = []
+        self._pending_future_ticks: list[int] = []
+        self._delayed_packets: list[tuple[int, int, bytes]] = []
+        self._delivery_order = 0
 
     @property
     def source_kind(self) -> EmgSourceKind:
@@ -176,6 +184,10 @@ class MockEmgSource(EmgDeviceSource):
     def reset_stream_session_boundary(self) -> None:
         """Reset parser state and re-anchor pacing when cutting over from preview to a session."""
         self._parser.reset()
+        self._delayed_packets.clear()
+        self._pending_overlaps.clear()
+        self._pending_delays.clear()
+        self._pending_future_ticks.clear()
         if self._streaming:
             self._stream_start_mono_ns = self._clock_fn()
             self._paced_samples = 0
@@ -232,7 +244,8 @@ class MockEmgSource(EmgDeviceSource):
             raise ValueError(f"tick_ms for non-positive tick injection must be <= 0, got {tick_ms}")
         if count <= 0:
             raise ValueError("count must be > 0")
-        self._pending_non_positive_ticks.extend([int(tick_ms)] * count)
+        # The wire field is unsigned: zero is its only non-positive value.
+        self._pending_non_positive_ticks.extend([0] * count)
 
     def inject_tick_regression(self, *, backstep_ms: int = 50, count: int = 1) -> None:
         """Queue `count` FAD3 segments whose device tick steps backward by `backstep_ms`."""
@@ -248,6 +261,40 @@ class MockEmgSource(EmgDeviceSource):
             raise ValueError(f"skip_samples must be > 0, got {skip_samples}")
         self._device_sample_cursor += int(skip_samples)
 
+    def inject_packet_overlap(self, *, segments: int | None = None, count: int = 1) -> None:
+        """Prefix the next packets with a byte-exact tail of the last encoded packet."""
+        packet = self._last_encoded_packet
+        if packet is None or packet[0] != BleConstants.PACKET_HEADER:
+            raise ValueError("overlap requires a preceding valid packet")
+        available, remainder = divmod(len(packet) - 1, _WIRE_SEGMENT.itemsize)
+        segments = available if segments is None else segments
+        if remainder or not 1 <= segments <= available or count < 1:
+            raise ValueError("invalid overlap segment count")
+        self._pending_overlaps.extend([packet[-segments * _WIRE_SEGMENT.itemsize:]] * count)
+
+    def inject_delayed_packet(self, *, delay_seconds: float, count: int = 1) -> None:
+        """Hold upcoming notifications while subsequent normal packets continue arriving."""
+        if not math.isfinite(delay_seconds) or delay_seconds <= 0 or count < 1:
+            raise ValueError("packet delay and count must be positive")
+        self._pending_delays.extend([delay_seconds] * count)
+
+    def inject_out_of_order_burst(self, *, packets: int = 3) -> None:
+        """Reverse the next N packet arrivals by scheduling byte-exact delayed delivery."""
+        if not 2 <= packets <= 256:
+            raise ValueError("out-of-order burst must contain 2..256 packets")
+        period = self._segments_per_packet / self._sample_rate_hz
+        self._pending_delays.extend(2 * (packets - i) * period for i in range(packets))
+
+    def inject_future_tick_outlier(self, *, jump_seconds: float = 3600, count: int = 1) -> None:
+        """Change only wire timestamps; do not advance the actual device sampling cursor."""
+        if not math.isfinite(jump_seconds) or jump_seconds <= 0 or count < 1:
+            raise ValueError("future jump and count must be positive")
+        self._pending_future_ticks.extend([
+            round(jump_seconds * 1000 * self._tick_multiplier)] * count)
+
+    def _has_pending_delivery_fault(self) -> bool:
+        return bool(self._pending_delays or self._delayed_packets)
+
     def _has_pending_packet_fault(self) -> bool:
         return bool(
             self._pending_invalid_headers
@@ -255,6 +302,7 @@ class MockEmgSource(EmgDeviceSource):
             or self._pending_channel_mismatches
             or self._pending_non_positive_ticks
             or self._pending_tick_regressions
+            or self._pending_future_ticks
         )
 
     def _is_stalled(self, now_ns: int) -> bool:
@@ -293,6 +341,15 @@ class MockEmgSource(EmgDeviceSource):
                 + (sample_index * 1000 * self._tick_multiplier) // self._sample_rate_hz)
 
     def build_next_fad3_packet(self, n_segments: int | None = None) -> bytes:
+        packet = self._build_next_fad3_packet(n_segments)
+        if self._pending_overlaps:
+            prefix = self._pending_overlaps.pop(0)
+            packet = packet[:1] + prefix + packet[1:]
+            self._total_encoded_segments += len(prefix) // _WIRE_SEGMENT.itemsize
+            self._last_encoded_packet = packet
+        return packet
+
+    def _build_next_fad3_packet(self, n_segments: int | None = None) -> bytes:
         """Build the next big-endian FAD3 packet (including any queued fault injection)."""
         seg_count = self._segments_per_packet if n_segments is None else int(n_segments)
         indices = np.arange(
@@ -337,6 +394,8 @@ class MockEmgSource(EmgDeviceSource):
             normal_tick = self._sample_index_to_tick_ms(int(sample_idx))
             if self._pending_non_positive_ticks:
                 tick_ms = self._pending_non_positive_ticks.pop(0)
+            elif self._pending_future_ticks:
+                tick_ms = normal_tick + self._pending_future_ticks.pop(0)
             elif self._pending_tick_regressions:
                 backstep = self._pending_tick_regressions.pop(0)
                 tick_ms = max(1, normal_tick - backstep * self._tick_multiplier)
@@ -385,7 +444,18 @@ class MockEmgSource(EmgDeviceSource):
 
     def _emit_single_packet_batch(self, packet_due_ns: int) -> EmgBatch | None:
         raw_packet = self.build_next_fad3_packet(self._segments_per_packet)
-        return self._parser.parse_packet_to_batch(raw_packet, t_host_mono_ns=packet_due_ns)
+        packets = []
+        if self._pending_delays:
+            delay = self._pending_delays.pop(0)
+            self._delivery_order += 1
+            heapq.heappush(self._delayed_packets, (
+                packet_due_ns + round(delay * 1e9), self._delivery_order, raw_packet))
+        else:
+            packets.append((packet_due_ns, raw_packet))
+        while self._delayed_packets and self._delayed_packets[0][0] <= packet_due_ns:
+            _, _, delayed = heapq.heappop(self._delayed_packets)
+            packets.append((packet_due_ns, delayed))
+        return self._parser.parse_packets_to_batch(packets)
 
     @staticmethod
     def _concat_batches(batches: list[EmgBatch]) -> EmgBatch:
@@ -403,6 +473,7 @@ class MockEmgSource(EmgDeviceSource):
             tick_raw=np.concatenate([b.tick_raw for b in batches]),
             tick_unit=first.tick_unit, clock_epoch_id=first.clock_epoch_id,
             t_stream_s=np.concatenate([b.t_stream_s for b in batches]),
+            anchor_eligible=EmgBatch.concatenate_anchors(batches),
         )
 
     def read_batch(self, timeout_s: float = 0.05) -> EmgBatch | None:
@@ -438,7 +509,7 @@ class MockEmgSource(EmgDeviceSource):
             self._sleep_fn(wait_s)
             now_ns = max(next_due_ns, self._clock_fn())
 
-        if self._has_pending_packet_fault():
+        if self._has_pending_packet_fault() or self._has_pending_delivery_fault():
             num_packets = 1
         else:
             due_total_samples = int(

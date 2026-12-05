@@ -29,7 +29,7 @@ _VERSION = 2
 _HEADER_BYTES = 2048
 _ROW = np.dtype([
     ("seq", "<u8"), ("host", "<i8"), ("device", "<f8"), ("tick_ms", "<f8"),
-    ("tick_raw", "<i8"), ("stream", "<f8"), ("raw", "<f8", (16,)),
+    ("tick_raw", "<u8"), ("stream", "<f8"), ("raw", "<f8", (16,)),
     ("filtered", "<f8", (16,)), ("epoch", "<u8"), ("publication", "<u8"),
     ("status_mask", "u1"), ("sample_rate_hz", "<u4"), ("has_filtered", "u1"),
 ])

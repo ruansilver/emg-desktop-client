@@ -72,7 +72,9 @@ class EmgMicroBatcher:
                                   "tick_raw", "t_stream_s")}
             result = EmgBatch(source_kind=first.source_kind, device_id=first.device_id,
                               seq_start=first.seq_start, tick_unit=first.tick_unit,
-                              clock_epoch_id=first.clock_epoch_id, **arrays, _trusted=True)
+                              clock_epoch_id=first.clock_epoch_id,
+                              anchor_eligible=EmgBatch.concatenate_anchors(self._pending),
+                              **arrays, _trusted=True)
         self._pending = []
         self.sample_count = 0
         return result

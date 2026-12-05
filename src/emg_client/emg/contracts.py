@@ -204,6 +204,7 @@ class EmgSample:
     tick_unit: str = "ms"
     clock_epoch_id: int = 0
     t_stream_s: float | None = None
+    anchor_eligible: bool | None = None
 
     def __post_init__(self) -> None:
         if self.source_kind not in VALID_SOURCE_KINDS:
@@ -212,6 +213,9 @@ class EmgSample:
             )
         if not is_valid_ble_device_id(self.device_id):
             raise ValueError(f"Invalid device_id {self.device_id!r}")
+        if (self.anchor_eligible is not None
+                and not isinstance(self.anchor_eligible, (bool, np.bool_))):
+            raise ValueError("anchor_eligible must be boolean or None")
         arr = np.asarray(self.channels_uv, dtype=np.float64)
         if arr.shape != (BleConstants.EMG_CHANNEL_COUNT,):
             raise ValueError(
@@ -242,6 +246,7 @@ class EmgBatch:
     tick_unit: str = "ms"
     clock_epoch_id: int = 0
     t_stream_s: np.ndarray | None = None
+    anchor_eligible: np.ndarray | None = None
 
     # Internal producers have already checked identity, dtype and array shapes.
     _trusted: InitVar[bool] = field(default=False, kw_only=True)
@@ -284,8 +289,8 @@ class EmgBatch:
                 raise ValueError(f"tick_ms shape {self.tick_ms.shape} != ({n_samples},)")
 
         self.tick_raw = (
-            np.rint(self.tick_ms * (1000 if self.tick_unit == "us" else 1)).astype(np.int64)
-            if self.tick_raw is None else np.asarray(self.tick_raw, dtype=np.int64)
+            np.rint(self.tick_ms * (1000 if self.tick_unit == "us" else 1)).astype(np.uint64)
+            if self.tick_raw is None else np.asarray(self.tick_raw, dtype=np.uint64)
         )
         self.t_stream_s = (
             self.t_device_s.copy() if self.t_stream_s is None
@@ -293,6 +298,12 @@ class EmgBatch:
         )
         if self.tick_raw.shape != (n_samples,) or self.t_stream_s.shape != (n_samples,):
             raise ValueError("Raw tick and stream timestamp shapes must match sample count")
+
+        if self.anchor_eligible is not None:
+            self.anchor_eligible = np.asarray(self.anchor_eligible)
+            if (self.anchor_eligible.shape != (n_samples,)
+                    or self.anchor_eligible.dtype != np.bool_):
+                raise ValueError("anchor_eligible must be a boolean mask of shape (N,)")
 
         if self.filtered_uv is not None:
             self.filtered_uv = np.asarray(self.filtered_uv, dtype=np.float64)
@@ -327,6 +338,8 @@ class EmgBatch:
                 channels_uv=self.raw_uv[idx].copy(),
                 tick_raw=int(self.tick_raw[idx]), tick_unit=self.tick_unit,
                 clock_epoch_id=self.clock_epoch_id, t_stream_s=float(self.t_stream_s[idx]),
+                anchor_eligible=(None if self.anchor_eligible is None
+                                 else bool(self.anchor_eligible[idx])),
             )
             for idx in range(self.sample_count)
         ]
@@ -368,10 +381,24 @@ class EmgBatch:
             t_device_s=np.array([s.t_device_s for s in samples], dtype=np.float64),
             raw_uv=np.vstack([s.channels_uv for s in samples]).astype(np.float64, copy=False),
             tick_ms=np.array([s.tick_ms for s in samples], dtype=np.float64),
-            tick_raw=np.array([s.tick_raw for s in samples], dtype=np.int64),
+            tick_raw=np.array([s.tick_raw for s in samples], dtype=np.uint64),
             tick_unit=first.tick_unit, clock_epoch_id=first.clock_epoch_id,
             t_stream_s=np.array([s.t_stream_s for s in samples], dtype=np.float64),
+            anchor_eligible=(None if all(s.anchor_eligible is None for s in samples)
+                             else np.array([
+                                 True if s.anchor_eligible is None else bool(s.anchor_eligible)
+                                 for s in samples])),
         )
+
+    @staticmethod
+    def concatenate_anchors(batches: Sequence[EmgBatch]) -> np.ndarray | None:
+        """An omitted mask is the legacy all-eligible contract."""
+        if all(batch.anchor_eligible is None for batch in batches):
+            return None
+        return np.concatenate([
+            np.ones(batch.sample_count, dtype=np.bool_) if batch.anchor_eligible is None
+            else batch.anchor_eligible for batch in batches
+        ])
 
 
 @dataclass(slots=True)

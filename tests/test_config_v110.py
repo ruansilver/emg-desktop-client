@@ -99,7 +99,7 @@ def test_session_lock_diffs_only_core_fields() -> None:
     before = EmgConfig()
     after = replace(
         before, source_kind="ble", sample_rate_hz=2000, tick_unit="us", target_device_id="device",
-        rate_window_seconds=1.0,
+        rate_window_seconds=1.0, reorder_window_seconds=0.2,
         resampler=replace(
             before.resampler, enabled=False, algorithm="other", target_sample_rate_hz=800,
             allow_static_upsampling=True, n_half=16, kaiser_beta=8.0, cutoff_ratio=0.48,
