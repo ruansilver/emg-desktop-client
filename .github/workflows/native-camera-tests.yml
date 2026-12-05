@@ -67,6 +67,7 @@ jobs:
           # These tests use simulated detectors and temporary model fixtures.
           # No external model download or physical camera is needed.
           gui = "tests/test_s009_gui_framework_and_panels.py"
+          camera_filter = "test_same_name_cameras or test_camera_refresh"
           asset_test = gui + "::test_gesture_catalog_asset_and_edits_update_scheduled_trials"
           drag_test = gui + "::test_discrete_trial_drop_order_reaches_start_request"
           suite = [
@@ -99,11 +100,19 @@ jobs:
               print("Leaving Python for native cleanup", flush=True)
           ''')
 
-          def pytest_script(name, tests):
+          app_fixture = '''
+          class SessionApplication:
+              def pytest_sessionstart(self, session):
+                  from PySide6.QtWidgets import QApplication
+                  self.app = QApplication.instance() or QApplication([])
+          '''
+
+          def pytest_script(name, tests, *, prelude="", plugins="[]"):
               arguments = ["-vv", "-o", "addopts=", "-o", "faulthandler_timeout=30",
                            "--junitxml=" + str(output / (name + ".xml")), *tests]
               return ("import faulthandler, pytest, sys\n"
-                      f"code = pytest.main({arguments!r})\n"
+                      f"{textwrap.dedent(prelude)}\n"
+                      f"code = pytest.main({arguments!r}, plugins={plugins})\n"
                       "faulthandler.enable()\n"
                       "print('pytest returned; entering native cleanup', code, flush=True)\n"
                       "raise SystemExit(code)\n")
@@ -122,6 +131,19 @@ jobs:
               ("switching-then-asset", pytest_script("switching-then-asset", [
                   "tests/test_camera_switching.py", asset_test,
               ])),
+              ("gui-legacy", pytest_script("gui-legacy", [gui, "-k", f"not ({camera_filter})"])),
+              ("gui-new-camera-then-asset", pytest_script("gui-new-camera-then-asset", [
+                  gui, "-k", f"{camera_filter} or test_gesture_catalog_asset",
+              ])),
+              ("gui-without-theme-toggle", pytest_script("gui-without-theme-toggle", [
+                  gui, "-k", "not test_workbench_theme_drawer_and_collapsible_panel",
+              ])),
+              ("gui-session-app", pytest_script("gui-session-app", [gui],
+                  prelude=app_fixture, plugins="[SessionApplication()]")),
+              ("gui-no-credential-thread", pytest_script("gui-no-credential-thread", [gui],
+                  prelude="from emg_client.gui.app import EmgMainWindow\n"
+                          "EmgMainWindow._start_credential_restore = lambda self: None")),
+              ("gui-no-widget-in-closures", pytest_script("gui-no-widget-in-closures", [gui])),
               ("camera-suite", pytest_script("camera-suite", suite)),
           ]
           report = {"source_commit": os.environ["GITHUB_SHA"],
@@ -130,6 +152,14 @@ jobs:
           for name, script in cases:
               started = time.monotonic()
               print(f"Starting {name}", flush=True)
+              source = Path(gui)
+              original = None
+              if name == "gui-no-widget-in-closures":
+                  original = source.read_bytes()
+                  changed = original.replace(b"lambda: changes.append(panel.config.",
+                                             b"lambda config=panel.config: changes.append(config.")
+                  assert changed != original
+                  source.write_bytes(changed)
               try:
                   result = subprocess.run([sys.executable, "-c", script],
                                           stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -137,6 +167,9 @@ jobs:
                   log, code, timed_out = result.stdout, result.returncode, False
               except subprocess.TimeoutExpired as exc:
                   log, code, timed_out = exc.stdout or b"", None, True
+              finally:
+                  if original is not None:
+                      source.write_bytes(original)
               (output / (name + ".log")).write_bytes(log)
               check = {"name": name, "returncode": code, "timed_out": timed_out,
                        "elapsed_seconds": round(time.monotonic() - started, 3)}
