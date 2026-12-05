@@ -63,18 +63,24 @@ class EmgMicroBatcher:
     def flush(self) -> EmgBatch | None:
         if not self._pending:
             return None
-        first = self._pending[0]
-        if len(self._pending) == 1:
+        result = self.concatenate(self._pending)
+        self._pending = []
+        self.sample_count = 0
+        return result
+
+    @staticmethod
+    def concatenate(batches: list[EmgBatch]) -> EmgBatch:
+        """Join compatible consecutive output, preserving uint64 ticks and anchor masks."""
+        first = batches[0]
+        if len(batches) == 1:
             result = first
         else:
-            arrays = {key: np.concatenate([getattr(b, key) for b in self._pending])
+            arrays = {key: np.concatenate([getattr(b, key) for b in batches])
                       for key in ("t_host_mono_ns", "t_device_s", "raw_uv", "tick_ms",
                                   "tick_raw", "t_stream_s")}
             result = EmgBatch(source_kind=first.source_kind, device_id=first.device_id,
                               seq_start=first.seq_start, tick_unit=first.tick_unit,
                               clock_epoch_id=first.clock_epoch_id,
-                              anchor_eligible=EmgBatch.concatenate_anchors(self._pending),
+                              anchor_eligible=EmgBatch.concatenate_anchors(batches),
                               **arrays, _trusted=True)
-        self._pending = []
-        self.sample_count = 0
         return result

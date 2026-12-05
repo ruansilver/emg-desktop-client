@@ -83,7 +83,8 @@ def test_full_mock_link_phases_heartbeat_and_separate_rate_windows(tmp_path, mon
     assert stable["samples"] == 12000
     assert stable["arrival_hz"] == 2000
     assert stable["counter_deltas"]["link"]["cmd4_heartbeat_sent_count"] == 1
-    assert stable["counter_deltas"]["stream"]["duplicate_tick_count"] > 0
+    assert stable["counter_deltas"]["stream"]["duplicate_tick_count"] == 0
+    assert stable["after"]["reorder_quality"]["reorder_mode"] == "bypassed_coarse_ms_high_rate"
     assert phases["stop_hold"]["still_connected"]
     assert phases["controlled_disconnect"]["recovery_observed"]
     assert not phases["controlled_disconnect"]["stable_rate_window"]
@@ -213,7 +214,7 @@ def test_notification_overflow_discard_and_stop_drain_are_accounted(monkeypatch)
         clock_fn=clock.now,
         sleep_fn=clock.sleep,
     )
-    packets = MockEmgSource()
+    packets = MockEmgSource(sample_rate_hz=source.sample_rate_hz)
     source.connect()
     source.start_stream()
     for _ in range(4):

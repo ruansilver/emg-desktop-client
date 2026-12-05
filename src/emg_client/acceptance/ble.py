@@ -270,6 +270,10 @@ class LinkAcceptance:
         }
         if self.runtime:
             result["p2_samples"] = asdict(self.runtime.sample_accounting)
+            telemetry = self.runtime.build_telemetry_payload(live_rate=False)
+            result["reorder_quality"] = telemetry["reorder_quality"]
+            result["resampling_quality"] = telemetry["resampling_quality"]
+            result["recovered_stream"] = telemetry["quality_metrics"]
         return result
 
     @contextmanager
@@ -416,8 +420,11 @@ class LinkAcceptance:
 
     def collect(self, name: str, seconds: float, *, recovery: bool = False) -> None:
         with self.phase(name) as phase:
-            assert self.source is not None
+            assert self.source is not None and self.runtime is not None
             samples = WindowSamples()
+            ingress_start = self.runtime._reorder.diagnostics.unique_samples_accepted
+            def accepted():
+                return self.runtime._reorder.diagnostics.unique_samples_accepted - ingress_start
             started = self.now()
             deadline = started + int(seconds * 1e9)
             next_snapshot = started + 1_000_000_000
@@ -442,7 +449,7 @@ class LinkAcceptance:
                     self.transport.simulate_unexpected_disconnect()
             try:
                 while self.now() < deadline:
-                    samples_before_read = samples.samples
+                    samples_before_read = accepted()
                     notifications_before_read = self.source.link_diagnostics.fad3_notification_count
                     self.read(samples)
                     if (
@@ -456,7 +463,7 @@ class LinkAcceptance:
                         self.source.link_diagnostics.unexpected_disconnect_count > disconnects
                         and self.source.link_diagnostics.reconnect_success_count > successes
                         and samples_at_reconnect is not None
-                        and samples.samples > samples_at_reconnect
+                        and accepted() > samples_at_reconnect
                     ):
                         phase["recovery_observed"] = True
                         break
@@ -484,7 +491,7 @@ class LinkAcceptance:
                     raise AcceptanceFailure(
                         failure, "See disconnect/reconnect/notification/sample evidence separately"
                     )
-                if not samples.samples:
+                if not accepted():
                     raise AcceptanceFailure("zero_samples", f"{name}: no valid EMG samples")
             finally:
                 if recovery:
@@ -492,7 +499,10 @@ class LinkAcceptance:
                     self._recovery_window_active = False
                 elapsed = (self.now() - started) / 1e9
                 phase.update(vars(samples))
-                phase["arrival_hz"] = samples.samples / elapsed if elapsed else 0.0
+                phase["output_samples"] = samples.samples
+                phase["samples"] = accepted()
+                phase["pending_reorder_samples"] = self.runtime._reorder.pending_samples
+                phase["arrival_hz"] = accepted() / elapsed if elapsed else 0.0
                 baseline = phase["before"].get("link", {})
                 invalid = []
                 if recovery:
@@ -514,7 +524,7 @@ class LinkAcceptance:
                             self.source.link_diagnostics.reconnect_success_count > successes
                         ),
                         post_reconnect_samples=(
-                            samples.samples - samples_at_reconnect
+                            accepted() - samples_at_reconnect
                             if samples_at_reconnect is not None
                             else 0
                         ),
@@ -777,6 +787,11 @@ class LinkAcceptance:
             active_error = sys.exc_info()[0] is not None
             errors = []
             drained_packets = drained_samples = 0
+            if self.runtime is not None and self.runtime.session_active:
+                try:
+                    self.command(ControlCommandType.STOP_SESSION)
+                except Exception as exc:
+                    errors.append(f"Final session stop: {type(exc).__name__}: {exc}")
             if self.source is not None:
                 try:
                     self.source.disconnect()

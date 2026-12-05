@@ -375,7 +375,7 @@ def test_p2_emg_runtime_2000hz_5min_equivalent_conservation_and_hot_reload(
             rss.append(_current_rss_mib())
 
     assert max(rss) - rss[0] < 35, f"5-minute RSS samples (MiB): {rss}"
-    assert runtime.sample_accounting.enqueued == 600_000
+    assert runtime.sample_accounting.enqueued + runtime._reorder.pending_samples == 600_000
     assert 0 < runtime.standardized_accounting.enqueued < 150_000
     runtime.handle_command(ControlCommand(
         ControlCommandType.STOP_SESSION, ProcessRole.P2_EMG, "stop", session,
@@ -393,6 +393,7 @@ def test_p2_emg_runtime_2000hz_5min_equivalent_conservation_and_hot_reload(
         {**session, "emg_samples_enqueued": stopped.payload["sample_accounting"]["enqueued"],
          "standardized_rows": stopped.payload["standardized_rows"],
          "resampling_quality": stopped.payload["resampling_quality"],
+         "reorder_quality": stopped.payload["reorder_quality"],
          "filter_epochs": stopped.payload["filter_epochs"]},
     ))
     summary = storage.last_finalize_summary

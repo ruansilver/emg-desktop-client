@@ -451,6 +451,7 @@ class ProcessSupervisor:
                 ),
                 "emg_quality_metrics": emg.get("quality_metrics"),
                 "resampling_quality": emg.get("resampling_quality"),
+                "reorder_quality": emg.get("reorder_quality"),
                 "filter_epochs": emg.get("filter_epochs"),
                 "vision_diagnostics": vision.get("diagnostics"),
                 "video_recording": vision.get("video_recording"),

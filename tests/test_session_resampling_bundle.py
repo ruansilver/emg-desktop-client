@@ -70,6 +70,7 @@ def test_two_sessions_persist_their_own_configuration_terminal_audit_and_filtere
             "emg_samples_enqueued": end["sample_accounting"]["enqueued"],
             "standardized_rows": end["standardized_rows"], "filter_epochs": end["filter_epochs"],
             "resampling_quality": end["resampling_quality"],
+            "reorder_quality": end["reorder_quality"],
         }
         storage.handle_command(ControlCommand(stop, Role.P4_STORAGE, "save", terminal))
         result = p4_status.get_nowait()

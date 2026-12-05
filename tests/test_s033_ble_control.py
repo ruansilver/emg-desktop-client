@@ -55,7 +55,9 @@ def test_gatt_heartbeat_does_not_block_samples_ping_or_stop(tmp_path, terminal):
         ble_config=BleDeviceConfig(time_sync_interval_ms=50, stall_timeout_ms=30_000),
     )
     commands, statuses, data = queue.Queue(), queue.Queue(), queue.Queue()
-    runtime = P2EmgRuntime(AppConfig(data_root_dir=str(tmp_path)), commands, statuses,
+    cfg = AppConfig(data_root_dir=str(tmp_path))
+    cfg.emg.reorder_window_seconds = 0.0  # Measure GATT control latency independently.
+    runtime = P2EmgRuntime(cfg, commands, statuses,
                            source=source, emg_data_queue=data, heartbeat_interval_sec=.05)
     thread = threading.Thread(target=runtime.run_forever)
     thread.start()
@@ -65,7 +67,7 @@ def test_gatt_heartbeat_does_not_block_samples_ping_or_stop(tmp_path, terminal):
         take_event(statuses, Event.SESSION_STARTED)
         assert transport.entered.wait(1)
         assert not transport.release.is_set()
-        packets = MockEmgSource()
+        packets = MockEmgSource(sample_rate_hz=source.sample_rate_hz)
         transport.push_fad3_packet(packets.build_next_fad3_packet())
         # Reader must still deliver notifications while cmd4 is waiting.
         assert data.get(timeout=.5).raw_batch.sample_count == 10
@@ -92,7 +94,8 @@ def test_periodic_telemetry_is_bounded_but_terminal_audit_is_complete(tmp_path):
                            source=source)
     source.link_diagnostics.fad2_responses.extend(["x" * 100] * 10_000)
     source.link_diagnostics.last_error = "x" * 1_000_000
-    source.diagnostics.clock_epochs.extend([{"clock_epoch_id": n} for n in range(10_000)])
+    runtime._reorder.diagnostics.clock_epochs.extend(
+        [{"epoch_id": n} for n in range(10_000)])
     runtime.maybe_emit_heartbeat(time.monotonic() + 1)
     heartbeat = statuses.get_nowait().payload
     assert len(json.dumps(heartbeat)) < 10_000
@@ -253,7 +256,7 @@ def test_reconnect_drains_old_epoch_before_background_reset():
         start_to_subscribe_delay_s=0,
         ble_config=BleDeviceConfig(reconnect_backoff_base_ms=1, reconnect_backoff_max_ms=1),
     )
-    packets = MockEmgSource()
+    packets = MockEmgSource(sample_rate_hz=source.sample_rate_hz)
     source.connect()
     source.start_stream()
     source.enable_background_control()
@@ -287,7 +290,7 @@ def test_background_missing_heartbeat_ack_does_not_drop_notifications():
     source.start_stream()
     transport.auto_ack_fad2 = False
     source.enable_background_control()
-    packets = MockEmgSource()
+    packets = MockEmgSource(sample_rate_hz=source.sample_rate_hz)
     try:
         for n in range(2):
             source._maybe_send_time_sync_heartbeat(source._last_heartbeat_mono_ns + 20_000_000)

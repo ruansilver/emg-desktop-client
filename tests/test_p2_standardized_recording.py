@@ -40,7 +40,10 @@ def command(runtime, kind, payload=None):
 
 
 def runtime_for(config=None, **kwargs):
-    return P2EmgRuntime(config or AppConfig(), queue.Queue(), queue.Queue(),
+    config = config or AppConfig()
+    # These tests exercise the post-reorder micro-window/filter contract.
+    config.emg = replace(config.emg, reorder_window_seconds=0.0, tick_unit="us")
+    return P2EmgRuntime(config, queue.Queue(), queue.Queue(),
                         emg_data_queue=queue.Queue(), realtime_mock_pacing=False, **kwargs)
 
 
@@ -199,12 +202,14 @@ def test_merged_arrival_timestamps_drive_rate_bits_and_passthrough_gap_reset():
     host = np.repeat(np.r_[np.arange(0, 500, 20), np.arange(500, 1600, 100)], 20) * 1_000_000
     t = np.arange(len(host))
     t[600:] += 15
-    runtime._process_raw_batch(raw(t, 0, 0, arrivals=host))
+    runtime._accept_raw(raw(t, 0, 0, arrivals=host))
     stopped = command(runtime, ControlCommandType.STOP_SESSION)
     metrics = stopped.payload["resampling_quality"]
     assert metrics["instant_rate_hz"] == 200
     standard = runtime._emg_data_queue.get_nowait().standardized_batch
     assert not np.any(standard.sample_status[:500] & BIT_RATE_DEGRADED)
+    # Recovered device samples stay full-rate despite delayed host notifications.
+    assert not np.any(standard.sample_status[:600] & BIT_RATE_DEGRADED)
     assert np.all(standard.sample_status[-20:] & BIT_RATE_DEGRADED)
     assert np.all(standard.sample_status[600:602] & BIT_FILTER_WARMUP)
     assert not np.any(standard.sample_status[602:] & BIT_FILTER_WARMUP)
@@ -242,7 +247,7 @@ def test_two_clocks_rate_distributions_and_filter_delay_follow_session_boundarie
     host = times * 2_000_000
     for seq in range(0, len(times), 21):
         part = slice(seq, seq + 21)
-        runtime._process_raw_batch(raw(times[part], 1, seq, arrivals=host[part]))
+        runtime._accept_raw(raw(times[part], 1, seq, arrivals=host[part]))
     event = command(runtime, ControlCommandType.UPDATE_CONFIG, {"bandpass_order": 2})
     assert event.event_type == StatusEventType.CONFIG_UPDATED
     audit = command(runtime, ControlCommandType.SHUTDOWN).payload["resampling_quality"]
@@ -269,6 +274,7 @@ def test_live_host_window_expires_during_silence_without_adding_audit_observatio
     cleanup.callback(runtime._waveform.close)
     start = command(runtime, ControlCommandType.START_SESSION, {"session_id": "radio"})
     assert start.payload["resampling_quality"]["instant_rate_hz"] is None
+    runtime._session_start_mono = origin
 
     def tick(offset, kind):
         assert runtime.maybe_emit_heartbeat(origin + offset)
@@ -284,7 +290,7 @@ def test_live_host_window_expires_during_silence_without_adding_audit_observatio
     # Two delayed radio notifications; missing device ticks include a short and a large gap.
     times = np.r_[np.arange(50), np.arange(54, 104), np.arange(126, 226)]
     hosts = np.repeat(np.array([1_000_520, 1_000_770], dtype=np.int64) * 1_000_000, 100)
-    runtime._process_raw_batch(raw(times, 0, 0, arrivals=hosts))
+    runtime._accept_raw(raw(times, 0, 0, arrivals=hosts))
     live = tick(.9, StatusEventType.EMG_QUALITY)
     assert live["instant_rate_hz"] == 400
     assert live["sample_status_ratios"]["direct_interpolated"] > 0

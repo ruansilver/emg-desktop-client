@@ -34,20 +34,41 @@ class EmgRecordingStream:
             self.rate.target_sample_rate_hz, emg.rate_window_seconds,
         )
         self.quality = ResamplingQualityAccumulator()
+        self._rate_epoch: int | None = None
+        self._rate_last_s: float | None = None
+        self._gap_last_s: float | None = None
+        self.gap_metrics = {"tick_jump_count": 0, "estimated_missing_samples": 0,
+                            "max_gap_ms": 0.0}
 
     def push(self, raw: EmgBatch) -> EmgResampledBatch | None:
-        # A micro-batch may contain several notifications. Arrival times belong to
-        # the source, including during offline replay and after the radio has stopped.
-        arrivals = raw.t_host_mono_ns
-        if arrivals[0] == arrivals[-1]:
-            degraded = self.rate.observe(int(arrivals[0]) / 1e9, raw.sample_count)
-        else:
-            boundaries = np.flatnonzero(arrivals[1:] != arrivals[:-1]) + 1
-            degraded = np.empty(raw.sample_count, dtype=np.bool_)
-            start = 0
-            for stop in [*boundaries.tolist(), raw.sample_count]:
-                degraded[start:stop] = self.rate.observe(int(arrivals[start]) / 1e9, stop - start)
-                start = stop
+        # Quality is measured on the recovered device timeline, never on the
+        # original receive times (which can regress after successful backfill).
+        times = raw.t_stream_s
+        epoch_changed = self._rate_epoch != raw.clock_epoch_id
+        if epoch_changed:
+            self.rate.begin_epoch()
+            self._rate_last_s = None
+            self._gap_last_s = None
+            self._rate_epoch = raw.clock_epoch_id
+        degraded = np.empty(raw.sample_count, dtype=np.bool_)
+        period = 1 / self.resampler.hardware_sample_rate_hz
+        for index, stamp in enumerate(times):
+            stamp = float(stamp)
+            if raw.tick_unit == "ms" and period < .001 and self._rate_last_s is not None:
+                # Coarse ticks share buckets; measure each legal row at its nominal
+                # sub-ms position, including buckets split across micro-batches.
+                stamp = min(max(stamp, self._rate_last_s + period),
+                            float(np.nextafter(stamp + .001, -np.inf)))
+            degraded[index] = self.rate.observe(stamp, 1)
+            self._rate_last_s = stamp
+        dt = np.diff(times, prepend=times[0] if self._gap_last_s is None else self._gap_last_s)
+        self._gap_last_s = float(times[-1])
+        self.gap_metrics["max_gap_ms"] = max(
+            self.gap_metrics["max_gap_ms"], float(np.max(dt)) * 1000)
+        gaps = dt[dt > max(.002, 2.5 * period) + 1e-10]
+        self.gap_metrics["tick_jump_count"] += len(gaps)
+        self.gap_metrics["estimated_missing_samples"] += int(
+            np.maximum(0, np.rint(gaps / period).astype(np.int64) - 1).sum())
         output = self.resampler.push(raw, rate_degraded=degraded)
         self.device_rates.observe(raw.t_stream_s, raw.clock_epoch_id)
         return output

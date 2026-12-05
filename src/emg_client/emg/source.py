@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from dataclasses import dataclass
 
 from emg_client.emg.contracts import (
     BleConstants,
@@ -13,6 +14,13 @@ from emg_client.emg.contracts import (
     validate_sample_rate_hz,
 )
 from emg_client.platform_adapters.base import BleAdapter, normalize_ble_device_id
+from emg_client.platform_adapters.clock import host_monotonic_ns
+
+
+@dataclass(frozen=True)
+class StreamSessionBoundary:
+    discarded: EmgBatch | None
+    clock_epoch_id: int | None
 
 
 class EmgDeviceSource(ABC):
@@ -91,9 +99,17 @@ class EmgDeviceSource(ABC):
     def disconnect(self) -> None:
         """Disconnect and release device resources."""
 
-    def reset_stream_session_boundary(self) -> None:
-        """Discard pre-session buffered packets and reset parser/diagnostics for a new session."""
+    @property
+    def clock_epoch_id(self) -> int | None:
         return None
+
+    def clock_mono_ns(self) -> int:
+        """Current time in the same domain as decoded arrival timestamps."""
+        return host_monotonic_ns()
+
+    def reset_stream_session_boundary(self) -> StreamSessionBoundary:
+        """Reset the parser; return discarded preview rows for the cutover frontier only."""
+        return StreamSessionBoundary(None, self.clock_epoch_id)
 
     def __enter__(self) -> EmgDeviceSource:
         if not self._connected:

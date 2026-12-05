@@ -126,7 +126,7 @@ def test_acceptance_records_terminal_snapshot_and_accounts_tail_before_raising(t
         else:
             drain = runner.source.drain_buffered_batch
 
-            def fail_once():
+            def fail_once(*args, **kwargs):
                 runner.source.drain_buffered_batch = drain
                 raise OSError("Injected tail read failure")
 

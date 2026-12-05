@@ -626,6 +626,19 @@ class SlidingRateMonitor:
         self._low_windows = 0
         self._low_events = 0
         self._previous_low = False
+        self._completed_elapsed = 0.0
+        self._completed_monitored = 0.0
+
+    def begin_epoch(self) -> None:
+        """Start an independent device clock window, retaining completed audit totals."""
+        if self._last is not None and self._started is not None:
+            elapsed = self._last - self._started
+            self._completed_elapsed += elapsed
+            self._completed_monitored += max(0.0, elapsed - self.window_seconds)
+        self._arrivals.clear()
+        self._samples = 0
+        self._started = self._last = self.rate_hz = None
+        self.rate_degraded = self._previous_low = False
 
     def observe(self, arrival_host_s: float, sample_count: int) -> bool:
         """Add arrivals at a monotonic host time and return the current degradation flag."""
@@ -677,7 +690,8 @@ class SlidingRateMonitor:
         elapsed = 0.0
         if self._last is not None and self._started is not None:
             elapsed = self._last - self._started
-        monitored = max(0.0, elapsed - self.window_seconds)
+        monitored = self._completed_monitored + max(0.0, elapsed - self.window_seconds)
+        elapsed += self._completed_elapsed
         distribution = self._counts.distribution()
         return {
             "rate_window_seconds": self.window_seconds,

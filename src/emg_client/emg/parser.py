@@ -184,6 +184,10 @@ class EmgPacketParser:
         return self._diagnostics
 
     @property
+    def clock_epoch_id(self) -> int:
+        return self._clock_epoch_id
+
+    @property
     def next_seq_num(self) -> int:
         return self._next_seq_num
 

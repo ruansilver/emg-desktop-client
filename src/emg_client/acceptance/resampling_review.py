@@ -27,6 +27,7 @@ from emg_client.storage.bundle_writer import (
     EMG_STATUS_FILENAME,
     EMG_TIMING_COLUMNS,
 )
+from emg_client.storage.final_alignment import ANCHOR_COLUMNS
 from emg_client.storage.quality_intervals import QUALITY_INTERVAL_COLUMNS
 
 _WAVE_TOLERANCE_S = 1.1e-6
@@ -127,7 +128,7 @@ def _raw_timing(bundle: ZipFile, descriptor: dict, quality: dict,
             if previous is not None:
                 last_seq, last_host, last_epoch, last_s = previous
                 sequence_valid = seq > last_seq if legacy_status else seq == last_seq + 1
-                _check(sequence_valid and host >= last_host and epoch >= last_epoch
+                _check(sequence_valid and epoch >= last_epoch
                        and seconds >= last_s, f"Invalid raw timing sequence at row {index}")
             if epoch not in epochs:
                 epochs[epoch] = _Epoch(index, seconds, seconds)
@@ -312,10 +313,64 @@ def _intervals(bundle: ZipFile, descriptor: dict, audit: dict, counts: dict, rat
                "Dropout duration disagrees with quality.json")
 
 
+def _alignment_anchors(bundle: ZipFile, descriptors: dict, quality: dict) -> None:
+    audit = quality["cross_stream_alignment"]
+    _check(audit["valid"] is True and audit["anchor_regressions"] == 0,
+           "Invalid final alignment or regressing frontier anchors")
+    previous = None
+    last_seq = None
+    count = 0
+    with (_csv_rows(bundle, "alignment_anchors.csv", ANCHOR_COLUMNS) as rows,
+          _csv_rows(bundle, "emg_timing.csv", EMG_TIMING_COLUMNS) as timing):
+        raw = next(timing, None)
+        for host, stamp, seq in rows:
+            host, stamp = int(host), float(stamp)
+            _check(host >= 0 and math.isfinite(stamp) and (
+                previous is None or (host > previous[0] and stamp >= previous[1])),
+                "Frontier alignment anchor regressed or is nonfinite")
+            if seq:
+                seq = int(seq)
+                _check(seq >= 0 and (last_seq is None or seq > last_seq),
+                       "Frontier anchor sequence regressed")
+                while raw is not None and int(raw[0]) < seq:
+                    raw = next(timing, None)
+                _check(raw is not None and int(raw[0]) == seq and int(raw[1]) == host
+                       and math.isclose(float(raw[6]), stamp, rel_tol=0, abs_tol=1.1e-9),
+                       "Frontier anchor does not match its raw timing row")
+                last_seq = seq
+            previous = host, stamp
+            count += 1
+    _check(count == descriptors["alignment_anchors.csv"]["rows"] == audit["anchors"]
+           == audit["sidecar_rows"]["alignment_anchors.csv"], "Anchor row counts disagree")
+
+
+def _reorder_audit(manifest: dict, quality: dict, counts: dict,
+                   expected_emg: EmgConfig | None) -> None:
+    audit = quality.get("reorder_quality")
+    # Pre-1.1.3 bundles have neither declaration; retain their existing contract.
+    if not audit and "reorder_window_seconds" not in manifest and "reorder_mode" not in manifest:
+        return
+    _check(isinstance(audit, dict), "Missing reorder quality audit")
+    window = audit["reorder_window_seconds"]
+    mode = audit["reorder_mode"]
+    _check(type(window) in (int, float) and math.isfinite(window) and 0 <= window <= 5
+           and mode in ("active", "zero_delay_dedup", "bypassed_coarse_ms_high_rate")
+           and manifest["reorder_window_seconds"] == window and manifest["reorder_mode"] == mode,
+           "Reorder manifest and quality configuration disagree")
+    if expected_emg is not None:
+        _check(window == expected_emg.reorder_window_seconds and mode == expected_emg.reorder_mode,
+               "Reorder configuration differs from settings")
+    _check(audit["pending_samples"] == 0
+           and audit["emitted_samples"] == audit["unique_samples_accepted"]
+           == counts["emg_raw.csv"],
+           "Reorder pool was not drained or raw row totals disagree")
+
+
 def inspect_dual_stream(bundle: ZipFile, manifest: dict, quality: dict, counts: dict,
                         expected_emg: EmgConfig | None) -> tuple[dict, dict]:
     checks = dict.fromkeys(("dual_stream_rates", "raw_timing_aligned",
-                           "standardized_status_grid", "quality_intervals_aligned"), False)
+                           "standardized_status_grid", "quality_intervals_aligned",
+                           "frontier_alignment_valid", "reorder_audit_valid"), False)
     errors: dict[str, str] = {}
     stage = "dual_stream_rates"
     try:
@@ -336,6 +391,12 @@ def inspect_dual_stream(bundle: ZipFile, manifest: dict, quality: dict, counts: 
         stage = "quality_intervals_aligned"
         _intervals(bundle, descriptors[EMG_INTERVALS_FILENAME], audit, counts,
                    rates, raw, standard, coarse_ticks, flag_spans)
+        checks[stage] = True
+        stage = "frontier_alignment_valid"
+        _alignment_anchors(bundle, descriptors, quality)
+        checks[stage] = True
+        stage = "reorder_audit_valid"
+        _reorder_audit(manifest, quality, counts, expected_emg)
         checks[stage] = True
     except (KeyError, TypeError, ValueError, csv.Error) as exc:
         errors[stage] = str(exc)

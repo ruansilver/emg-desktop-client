@@ -43,7 +43,9 @@ def runtime_at(tmp_path):
     )
     source.connect()
     statuses = queue.Queue()
-    runtime = P2EmgRuntime(AppConfig(data_root_dir=str(tmp_path)), queue.Queue(), statuses,
+    cfg = AppConfig(data_root_dir=str(tmp_path))
+    cfg.emg.reorder_window_seconds = 0.0  # This fixture tests immediate rejection/retry.
+    runtime = P2EmgRuntime(cfg, queue.Queue(), statuses,
                            source=source, emg_data_queue=queue.Queue())
     return runtime, source, transport, statuses
 

@@ -209,6 +209,8 @@ class BundleManifest:
     hardware_sample_rate_hz: int | None = None
     time_grid_semantics: str | None = None
     resampling: dict[str, Any] | None = None
+    reorder_window_seconds: float | None = None
+    reorder_mode: str | None = None
     notes: str | None = None
     experiment_name: str | None = None
 
@@ -233,6 +235,9 @@ class BundleManifest:
         if self.hardware_sample_rate_hz is not None:
             payload.update(hardware_sample_rate_hz=self.hardware_sample_rate_hz,
                            time_grid_semantics=self.time_grid_semantics, resampling=self.resampling)
+        if self.reorder_window_seconds is not None:
+            payload.update(reorder_window_seconds=self.reorder_window_seconds,
+                           reorder_mode=self.reorder_mode)
         if self.subject_id is not None:
             payload["subject_id"] = self.subject_id
         if self.notes is not None:
@@ -269,6 +274,7 @@ class QualityReport:
     time_anchor_count: int = 0
     offline_backfill_applied: bool = False
     resampling_quality: dict[str, Any] = field(default_factory=dict)
+    reorder_quality: dict[str, Any] = field(default_factory=dict)
     emg_quality_metrics: dict[str, Any] = field(default_factory=dict)
     filter_epochs: list[dict[str, Any]] = field(default_factory=list)
     vision_diagnostics: dict[str, Any] = field(default_factory=dict)
@@ -392,6 +398,8 @@ class SessionBundleWriter:
             EmgResamplerConfig(enabled=False, target_sample_rate_hz=sample_rate_hz)
         )
         self._sample_rate_hz = emg_config.effective_sample_rate_hz if emg_config else sample_rate_hz
+        self._reorder_config = ((emg_config.reorder_window_seconds, emg_config.reorder_mode)
+                                if emg_config is not None else None)
         self._explicit_config = emg_config is not None
         self._rate_window_seconds = emg_config.rate_window_seconds if emg_config else 0.5
         self._frequency_filter_enabled = False
@@ -720,18 +728,22 @@ class SessionBundleWriter:
         self._last_emg_ts = float(t_dev[-1])
         self._last_emg_host_ns = int(t_host[-1])
 
-        # Keep every notification/sample host anchor on disk; the bounded live buffer is
-        # only a provisional preview. Duplicate hosts resolve to the lowest sample sequence.
+        # Backfilled rows retain their true receive time in emg_timing.csv, but
+        # only fresh frontier rows may anchor vision/event clock conversion.
+        eligible = (np.arange(n) if batch.anchor_eligible is None
+                    else np.flatnonzero(batch.anchor_eligible))
+        if not eligible.size:
+            return
+        hosts = t_host[eligible]
         assert self._alignment is not None
         self._alignment.anchors(
             (int(t_host[i]), float(t_dev[i]), batch.seq_start + int(i))
-            for i in chain((0,), self._anchor_changes(t_host))
+            for i in (eligible[j] for j in chain((0,), self._anchor_changes(hosts)))
         )
-
-        # Record provisional live anchors.
-        self._time_aligner.record_anchor(int(t_host[0]), float(t_dev[0]))
-        if n > 1 and int(t_host[-1]) != int(t_host[0]):
-            self._time_aligner.record_anchor(int(t_host[-1]), float(t_dev[-1]))
+        first, last = int(eligible[0]), int(eligible[-1])
+        self._time_aligner.record_anchor(int(t_host[first]), float(t_dev[first]))
+        if t_host[last] != t_host[first]:
+            self._time_aligner.record_anchor(int(t_host[last]), float(t_dev[last]))
 
     @staticmethod
     def _anchor_changes(hosts: np.ndarray) -> Iterable[int]:
@@ -1195,6 +1207,7 @@ class SessionBundleWriter:
         *,
         emg_quality_metrics: dict[str, Any] | None = None,
         resampling_quality: dict[str, Any] | None = None,
+        reorder_quality: dict[str, Any] | None = None,
         filter_epochs: list[dict[str, Any]] | None = None,
         vision_diagnostics: dict[str, Any] | None = None,
         queue_accounting: dict[str, dict[str, Any]] | None = None,
@@ -1209,6 +1222,16 @@ class SessionBundleWriter:
         self._ensure_started()
         if self._emg_write_incomplete:
             raise OSError("An incomplete EMG write requires session recovery")
+        if reorder_quality is not None:
+            if (reorder_quality.get("pending_samples") != 0
+                    or reorder_quality.get("emitted_samples") != self._emg_raw_rows_written
+                    + self._pending_raw_rows
+                    or reorder_quality.get("unique_samples_accepted")
+                    != reorder_quality.get("emitted_samples")
+                    or (self._reorder_config is not None and self._reorder_config != (
+                        reorder_quality.get("reorder_window_seconds"),
+                        reorder_quality.get("reorder_mode")))):
+                raise ValueError("Terminal EMG reorder audit disagrees with captured stream")
         self._close_staging_streams()
         if self._alignment is not None:
             self._final_alignment_quality = self._alignment.finalize(self._partial_dir, self._mode)
@@ -1268,6 +1291,7 @@ class SessionBundleWriter:
             emg_quality_metrics=resolved_emg_metrics,
             filter_epochs=filter_epochs,
             resampling_quality=audit,
+            reorder_quality=dict(reorder_quality or {}),
             vision_diagnostics=dict(vision_diagnostics) if vision_diagnostics else {},
             queue_accounting=dict(queue_accounting) if queue_accounting else {},
             video_recording=video_dict,
@@ -1394,6 +1418,8 @@ class SessionBundleWriter:
             time_grid_semantics=("piecewise_uniform_across_clock_epochs" if parameters["enabled"]
                                  else "raw_arrival_timestamps"),
             resampling=parameters,
+            reorder_window_seconds=(reorder_quality or {}).get("reorder_window_seconds"),
+            reorder_mode=(reorder_quality or {}).get("reorder_mode"),
             notes=self._notes if self._notes is not None else default_notes,
         )
         manifest_dict = self._pack_zip(manifest)

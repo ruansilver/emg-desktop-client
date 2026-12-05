@@ -8,7 +8,7 @@ from __future__ import annotations
 import heapq
 import math
 from collections import deque
-from dataclasses import asdict, dataclass, field
+from dataclasses import dataclass, field
 
 import numpy as np
 
@@ -46,7 +46,8 @@ class ReorderPushResult:
 
 
 class EmgReorderBuffer:
-    def __init__(self, config: EmgConfig, *, session_start_tick_floor: int | None = None) -> None:
+    def __init__(self, config: EmgConfig, *, session_start_tick_floor: int | None = None,
+                 session_start_clock_epoch_id: int | None = None) -> None:
         config.validate()
         if session_start_tick_floor is not None and (
             type(session_start_tick_floor) is not int or session_start_tick_floor < 0
@@ -76,7 +77,7 @@ class EmgReorderBuffer:
         self._recent_order: deque[int] = deque()
         self.diagnostics = EmgReorderDiagnostics(self.window_seconds, self.mode, self.capacity)
         self._floor = session_start_tick_floor
-        self._floor_epoch: int | None = None
+        self._floor_epoch: int | None = session_start_clock_epoch_id
         self._epoch: int | None = None
         self._identity: tuple[str, str] | None = None
         self._next_seq = 0
@@ -93,10 +94,19 @@ class EmgReorderBuffer:
     @property
     def max_seen_tick(self) -> int | None:
         """Unwrapped frontier suitable for the next session's start floor."""
-        return self._max_seen
+        if self._max_seen is not None:
+            return self._max_seen
+        return self._floor if self._epoch is None or self._epoch == self._floor_epoch else None
 
-    def diagnostics_snapshot(self) -> dict:
-        result = asdict(self.diagnostics)
+    @property
+    def clock_epoch_id(self) -> int | None:
+        return self._epoch if self._epoch is not None else self._floor_epoch
+
+    def diagnostics_snapshot(self, *, full_audit: bool = True) -> dict:
+        result = {key: getattr(self.diagnostics, key) for key in
+                  self.diagnostics.__dataclass_fields__ if key != "clock_epochs"}
+        if full_audit:
+            result["clock_epochs"] = [dict(epoch) for epoch in self.diagnostics.clock_epochs]
         result["pending_samples"] = self.pending_samples
         result["dedup_supported"] = self.mode != "bypassed_coarse_ms_high_rate"
         result["limited_reason"] = (
@@ -240,7 +250,7 @@ class EmgReorderBuffer:
         if self._epoch != batch.clock_epoch_id:
             ready.extend(self.flush_all())
             self._clear_epoch()
-            if self._epoch is None:
+            if self._epoch is None and self._floor_epoch is None:
                 self._floor_epoch = batch.clock_epoch_id
             self._epoch = batch.clock_epoch_id
             if self._floor_epoch == self._epoch and self._floor is not None:

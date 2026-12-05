@@ -178,7 +178,8 @@ def inspect_bundle(
         names = set(files)
         dual_stream = has_dual_stream_contract(manifest, quality, names)
         alignment = quality.get("cross_stream_alignment", {})
-        alignment_valid = alignment.get("valid", not dual_stream)
+        alignment_valid = (alignment.get("valid", not dual_stream) is True
+                           and alignment.get("anchor_regressions", 0) == 0)
         required = {"manifest.json", "quality.json", "emg.csv", "emg_raw.csv"}
         if "emg_timing.csv" in files:
             required.add("emg_timing.csv")

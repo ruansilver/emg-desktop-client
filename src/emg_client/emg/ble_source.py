@@ -26,8 +26,7 @@ from emg_client.emg.contracts import (
     validate_sample_rate_hz,
 )
 from emg_client.emg.parser import EmgPacketParser, SegmentInput, encode_fad3_packet
-from emg_client.emg.source import EmgDeviceSource
-from emg_client.emg.source_timeline import SourcePacketParser
+from emg_client.emg.source import EmgDeviceSource, StreamSessionBoundary
 from emg_client.platform_adapters.base import (
     BleAdapter,
     HostPlatform,
@@ -1041,7 +1040,7 @@ class BleakEmgSource(EmgDeviceSource):
         max_reconnect_attempts: int = 5,
         config_to_start_delay_s: float | None = None,
         start_to_subscribe_delay_s: float | None = None,
-        max_packets_per_read: int = 32,
+        max_packets_per_read: int = 256,
         notification_queue_size: int = 16384,
         source_kind: EmgSourceKind = "ble",
         event_callback: Callable[[str, int, dict[str, Any]], None] | None = None,
@@ -1119,7 +1118,7 @@ class BleakEmgSource(EmgDeviceSource):
         self._sleep_fn = sleep_fn
         self._uses_custom_sleep = sleep_fn is not time.sleep
 
-        self._parser = SourcePacketParser(
+        self._parser = EmgPacketParser(
             source_kind=self._source_kind,
             device_id=self._device_id,
             sample_rate_hz=self._sample_rate_hz,
@@ -1417,8 +1416,9 @@ class BleakEmgSource(EmgDeviceSource):
                 self._expected_ack = None
 
     def _on_fad3_notification(self, payload: bytes) -> None:
-        now_ns = self._clock_fn()
         with self._notification_lock:
+            # Timestamp and enqueue share the lock used by the empty-queue watermark check.
+            now_ns = self._clock_fn()
             self._link_diagnostics.fad3_notification_count += 1
             self._link_diagnostics.max_notification_bytes = max(
                 self._link_diagnostics.max_notification_bytes, len(payload)
@@ -1709,32 +1709,42 @@ class BleakEmgSource(EmgDeviceSource):
                 self._ble_config, sampling_rate=resolved_rate, tick_unit=tick_unit,
             )
             with self._parser_lock:
-                self._parser = SourcePacketParser(
+                self._parser = EmgPacketParser(
                     source_kind=self._source_kind,
                     device_id=self._device_id,
                     sample_rate_hz=self._sample_rate_hz,
                     tick_unit=tick_unit,
                 )
 
-    def reset_stream_session_boundary(self) -> None:
+    @property
+    def clock_epoch_id(self) -> int:
+        return self._parser.clock_epoch_id
+
+    def clock_mono_ns(self) -> int:
+        return self._clock_fn()
+
+    def reset_stream_session_boundary(self) -> StreamSessionBoundary:
         """Atomically drop pre-session preview packets and reset parser/diagnostics."""
         if self._background_control and threading.current_thread() is not self._control_thread:
             self.settle_control()
-        discarded = 0
+        packets = []
         now_ns = self._clock_fn()
         with self._notification_lock:
             while True:
                 try:
-                    self._packet_queue.get_nowait()
+                    packets.append(self._packet_queue.get_nowait())
                     self._link_diagnostics.notification_discarded_count += 1
-                    discarded += 1
                 except queue.Empty:
                     break
-            with self._parser_lock:
-                self._parser.reset()
             self._stream_start_mono_ns = now_ns
             self._last_packet_mono_ns = now_ns
-        self._record_event("session_boundary_from_preview", discarded_packets=discarded)
+        # Decode outside the notification lock: callbacks stay free to enqueue.
+        with self._parser_lock:
+            boundary = self._parser.parse_packets_to_batch(packets)
+            epoch = self._parser.clock_epoch_id
+            self._parser.reset()
+        self._record_event("session_boundary_from_preview", discarded_packets=len(packets))
+        return StreamSessionBoundary(boundary, epoch)
 
     def disconnect(self) -> None:
         """Gracefully stop active streaming (if any) and close the BLE GATT connection."""
@@ -2037,7 +2047,9 @@ class BleakEmgSource(EmgDeviceSource):
             self._streaming = True
         return False
 
-    def _drain_pending_packets(self, timeout_s: float) -> list[tuple[int, bytes]]:
+    def _drain_pending_packets(
+        self, timeout_s: float, max_packets: int | None = None,
+    ) -> list[tuple[int, bytes]]:
         packets: list[tuple[int, bytes]] = []
         try:
             first_item = self._packet_queue.get_nowait()
@@ -2058,7 +2070,9 @@ class BleakEmgSource(EmgDeviceSource):
             else:
                 return []
 
-        while len(packets) < self._max_packets_per_read:
+        limit = self._max_packets_per_read if max_packets is None else min(
+            self._max_packets_per_read, max_packets)
+        while len(packets) < limit:
             try:
                 packets.append(self._packet_queue.get_nowait())
             except queue.Empty:
@@ -2067,9 +2081,9 @@ class BleakEmgSource(EmgDeviceSource):
             self._link_diagnostics.notification_dequeued_count += len(packets)
         return packets
 
-    def drain_buffered_batch(self) -> EmgBatch | None:
+    def drain_buffered_batch(self, max_packets: int | None = None) -> EmgBatch | None:
         """Decode queued notifications after cmd=5, without sending heartbeats or reconnecting."""
-        return self._decode_packets(self._drain_pending_packets(0.0))
+        return self._decode_packets(self._drain_pending_packets(0.0, max_packets))
 
     def _decode_packets(self, packets: list[tuple[int, bytes]]) -> EmgBatch | None:
         if self._packet_observer is not None:

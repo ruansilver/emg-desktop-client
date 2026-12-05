@@ -408,11 +408,14 @@ def test_numpy_boolean_sample_mask_stays_ineligible():
     assert EmgBatch.from_samples([sample]).anchor_eligible.tolist() == [False]
 
 
-def test_source_adapter_preserves_frontier_anchor_across_late_rows_and_reconnect():
-    from emg_client.emg.source_timeline import SourcePacketParser
-    parser = SourcePacketParser(tick_unit="us")
+def test_reorder_preserves_frontier_anchor_across_late_rows_and_reconnect():
+    parser = EmgPacketParser(tick_unit="us")
+    engine = EmgReorderBuffer(config(0))
     def parse(tick, host):
-        return parser.parse_packet_to_batch(encode_fad3_packet([(tick, [32768] * 16)]), host)
+        decoded = parser.parse_packet_to_batch(
+            encode_fad3_packet([(tick, [32768] * 16)]), host)
+        result = engine.push(decoded, host).batches
+        return result[0] if result else None
     first = parse(10_000_000, 1_000_000_000)
     parse(1_000_000, 1_001_000_000)
     parser.begin_clock_epoch("reconnect")

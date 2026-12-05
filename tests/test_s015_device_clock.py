@@ -44,7 +44,12 @@ def test_reconnect_after_device_reboot_accepts_lower_tick_without_resetting_coun
     assert after.seq_start == before.seq_end
     assert source.diagnostics.valid_samples == 4
     assert source.diagnostics.regression_tick_count == 0
-    assert after.t_stream_s[0] > before.t_stream_s[-1]
+    # Source time is pure wire data; only the reorder output owns epoch mapping.
+    engine = EmgReorderBuffer(EmgConfig(sample_rate_hz=source.sample_rate_hz, tick_unit="ms",
+                                      reorder_window_seconds=0.0))
+    old = engine.push(before, int(before.t_host_mono_ns[-1])).batches
+    new = engine.push(after, int(after.t_host_mono_ns[-1])).batches
+    assert new[0].t_stream_s[0] > old[-1].t_stream_s[-1]
     assert after.tick_raw.tolist() == [1000, 1001]
     assert after.clock_epoch_id > before.clock_epoch_id
     source.disconnect()

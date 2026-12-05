@@ -107,6 +107,7 @@ def _make_ble_runtime(
     cfg = AppConfig(
         data_root_dir=str(tmp_path),
         emg=EmgConfig(
+            reorder_window_seconds=0.0,  # S019 tests the immediate preview lifecycle.
             source_kind="ble",
             target_device_id="AA:BB:CC:DD:EE:01",
             sample_rate_hz=sample_rate_hz,
@@ -157,6 +158,7 @@ def test_p2_mock_preview_publishes_shm_without_touching_storage_or_accounting(tm
     data_q: queue.Queue = queue.Queue()
     status_q: queue.Queue = queue.Queue()
     cfg = AppConfig(data_root_dir=str(tmp_path))
+    cfg.emg.reorder_window_seconds = 0.0
     runtime = P2EmgRuntime(
         cfg,
         queue.Queue(),

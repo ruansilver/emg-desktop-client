@@ -21,8 +21,7 @@ from emg_client.emg.parser import (
     Fad3Segment,
     encode_fad3_packet,
 )
-from emg_client.emg.source import EmgDeviceSource
-from emg_client.emg.source_timeline import SourcePacketParser
+from emg_client.emg.source import EmgDeviceSource, StreamSessionBoundary
 from emg_client.platform_adapters.base import BleAdapter
 from emg_client.platform_adapters.clock import host_monotonic_ns
 
@@ -107,7 +106,7 @@ class MockEmgSource(EmgDeviceSource):
         self._sleep_fn = sleep_fn
         self._rng = np.random.default_rng(self._waveform_config.random_seed)
 
-        self._parser = SourcePacketParser(
+        self._parser = EmgPacketParser(
             source_kind="mock",
             device_id=self._device_id,
             sample_rate_hz=self._sample_rate_hz,
@@ -181,8 +180,19 @@ class MockEmgSource(EmgDeviceSource):
         self._streaming = False
         self._connected = False
 
-    def reset_stream_session_boundary(self) -> None:
+    @property
+    def clock_epoch_id(self) -> int:
+        return self._parser.clock_epoch_id
+
+    def clock_mono_ns(self) -> int:
+        if self._realtime_pacing:
+            return self._clock_fn()
+        return self._stream_start_mono_ns + (
+            self._paced_samples * 1_000_000_000 // self.sample_rate_hz)
+
+    def reset_stream_session_boundary(self) -> StreamSessionBoundary:
         """Reset parser state and re-anchor pacing when cutting over from preview to a session."""
+        epoch = self._parser.clock_epoch_id
         self._parser.reset()
         self._delayed_packets.clear()
         self._pending_overlaps.clear()
@@ -191,6 +201,7 @@ class MockEmgSource(EmgDeviceSource):
         if self._streaming:
             self._stream_start_mono_ns = self._clock_fn()
             self._paced_samples = 0
+        return StreamSessionBoundary(None, epoch)
 
     # ------------------------------------------------------------------
     # Programmable fault injection hooks

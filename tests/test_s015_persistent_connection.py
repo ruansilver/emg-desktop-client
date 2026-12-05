@@ -324,7 +324,11 @@ def test_active_session_retries_after_phase2_failure_exhausts_one_recovery_cycle
         runtime.acquire_and_process_once(0)
         assert source.link_diagnostics.reconnect_success_count == 1
         transport.push_fad3_packet(MockEmgSource(tick_unit="us").build_next_fad3_packet())
-        assert runtime.acquire_and_process_once(0).sample_count == 10
+        assert runtime.acquire_and_process_once(0) is None
+        assert runtime._reorder.pending_samples == 10
+        runtime.handle_command(ControlCommand(ControlCommandType.STOP_SESSION,
+                                              ProcessRole.P2_EMG, "flush"))
+        assert runtime.sample_accounting.enqueued == 10
     finally:
         transport.write_fad1 = write
         transport.auto_ack_fad2 = True

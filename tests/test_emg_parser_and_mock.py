@@ -353,7 +353,9 @@ def test_mock_emg_source_fault_injection_hooks() -> None:
         b_jump = source.read_batch()
         assert b_jump is not None
         assert b_jump.sample_count == 4
-        assert source.diagnostics.max_gap_ms >= 20.0
-        assert source.diagnostics.tick_jump_count >= 1
-        assert source.diagnostics.estimated_missing_samples >= 35
+        # The wire source preserves the jump; recovered-stream auditing belongs to P2.
+        assert float(b_jump.t_device_s[0] - b_reg.t_device_s[-1]) >= .020
+        assert source.diagnostics.max_gap_ms == 0
+        assert source.diagnostics.tick_jump_count == 0
+        assert source.diagnostics.estimated_missing_samples == 0
         assert source.quality_metrics.has_tick_anomalies is True

@@ -344,11 +344,19 @@ class P4StorageRuntime:
             # The writer updates both the shared live aligner and its on-disk anchor spool.
             return self._writer.write_emg_batch(batch)
         if raw is not None and raw_count:
-            self._time_aligner.record_anchor(int(raw.t_host_mono_ns[0]), float(raw.t_stream_s[0]))
-            if raw.t_host_mono_ns[-1] != raw.t_host_mono_ns[0]:
+            indices = (range(raw_count) if raw.anchor_eligible is None else
+                       (i for i, eligible in enumerate(raw.anchor_eligible) if eligible))
+            first = last = None
+            for index in indices:
+                if first is None:
+                    first = index
+                last = index
+            if first is not None:
                 self._time_aligner.record_anchor(
-                    int(raw.t_host_mono_ns[-1]), float(raw.t_stream_s[-1]),
-                )
+                    int(raw.t_host_mono_ns[first]), float(raw.t_stream_s[first]))
+                if raw.t_host_mono_ns[last] != raw.t_host_mono_ns[first]:
+                    self._time_aligner.record_anchor(
+                        int(raw.t_host_mono_ns[last]), float(raw.t_stream_s[last]))
         return 0
 
     def ingest_vision_item(self, item: Any) -> bool:
@@ -606,6 +614,10 @@ class P4StorageRuntime:
                 payload.get("resampling_quality"), dict
             ):
                 raise ValueError("Missing terminal EMG resampling audit")
+            if self._require_resampling_audit and not isinstance(
+                payload.get("reorder_quality"), dict
+            ):
+                raise ValueError("Missing terminal EMG reorder audit")
             result_dir = payload.get("backfill_results_dir")
             recording = payload.get("video_recording") or {}
             backfill = payload.get("offline_backfill") or {}
@@ -651,6 +663,7 @@ class P4StorageRuntime:
             summary = self._writer.finalize(
                 emg_quality_metrics=payload.get("emg_quality_metrics"),
                 resampling_quality=payload.get("resampling_quality"),
+                reorder_quality=payload.get("reorder_quality"),
                 filter_epochs=payload.get("filter_epochs"),
                 vision_diagnostics=payload.get("vision_diagnostics"),
                 queue_accounting=self._build_queue_accounting_snapshot(),
