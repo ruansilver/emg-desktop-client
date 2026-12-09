@@ -12,6 +12,7 @@ from emg_client.config.models import (
     MIN_TARGET_SAMPLE_RATE_HZ,
     EmgConfig,
 )
+from emg_client.emg.contracts import BleConstants
 from emg_client.emg.mock_source import DEFAULT_MOCK_DEVICE_ID
 from emg_client.gui.components import (
     ActionBanner,
@@ -45,6 +46,12 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.connection_ready = False
         self._maintaining = False
         self._previewing = False
+        self._wire_protocol: str | None = None
+        self._effective_tick_unit: str | None = None
+        self._reorder_mode: str | None = None
+        self._packet_seq_quality: dict = {}
+        self._mtu_diagnostics: dict = {}
+        self._diagnostic_connected = False
         self._ble_devices: list[tuple[str, str]] = []
         self.scan_dialog = BleScanDialog(self)
         self.scan_dialog.scan_requested.connect(self.scan_requested)
@@ -90,6 +97,10 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.reorder_hint.setWordWrap(True)
         self.reorder_limit_hint = ActionBanner()
         self.reorder_limit_hint.dismiss_button.hide()
+        self.protocol_rate_hint = ActionBanner()
+        self.protocol_rate_hint.dismiss_button.hide()
+        self.mtu_hint = ActionBanner()
+        self.mtu_hint.dismiss_button.hide()
         self.upsampling_hint = QLabel(
             "上采样仅增加记录点数，有效带宽仍受硬件限制。"
             "可在「高级采样与链路诊断」中设置。"
@@ -132,6 +143,8 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.body_layout.addWidget(self.reorder_window)
         self.body_layout.addWidget(self.reorder_hint)
         self.body_layout.addWidget(self.reorder_limit_hint)
+        self.body_layout.addWidget(self.protocol_rate_hint)
+        self.body_layout.addWidget(self.mtu_hint)
         self.body_layout.addWidget(self.connect_button)
 
         self.link_summary = QLabel("连接后自动预览并保活，停止采集保持长连接。")
@@ -147,7 +160,14 @@ class BleDevicePanel(CollapsibleSectionCard):
         diag_form = QFormLayout()
         diag_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         diag_form.setSpacing(6)
-        diag_form.addRow("时间戳单位", self.tick_unit)
+        diag_form.addRow("旧协议时间戳单位", self.tick_unit)
+        self.tick_unit.setToolTip("仅用于 0x02；0x03 / 0x04 自动使用微秒，不改写此配置。")
+        self.protocol_status = QLabel("待识别")
+        self.protocol_status.setWordWrap(True)
+        diag_form.addRow("线缆协议", self.protocol_status)
+        self.mtu_status = QLabel("待连接")
+        self.mtu_status.setWordWrap(True)
+        diag_form.addRow("链路 MTU", self.mtu_status)
         self.diagnostics_section.body_layout.addLayout(diag_form)
         self.diagnostics_section.body_layout.addWidget(self.allow_static_upsampling)
         self.link_status = QLabel("尚未建立连接。")
@@ -159,6 +179,28 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.reorder_status.setProperty("role", "caption")
         self.reorder_status.setWordWrap(True)
         self.diagnostics_section.body_layout.addWidget(self.reorder_status)
+        self.protocol_metrics: dict[str, StatusPill] = {}
+        protocol_form = QFormLayout()
+        protocol_form.setSpacing(6)
+        for key, caption in (
+            ("confirmed_missing_packets", "整包遗漏数"),
+            ("duplicate_packets_count", "重复整包"),
+            ("recovered_out_of_order_packets", "窗内补回整包"),
+            ("wrap24_rollover_count", "24 位回绕次数"),
+            ("estimated_missing_samples", "估计缺样数"),
+        ):
+            metric = StatusPill("待识别" if key != "estimated_missing_samples" else "—")
+            metric.setWordWrap(True)
+            metric.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
+            self.protocol_metrics[key] = metric
+            protocol_form.addRow(caption, metric)
+        self.protocol_metrics["confirmed_missing_packets"].setToolTip(
+            "仅 0x03 支持：重排窗口关闭或停采排空后确认；待结算缺口不计入。"
+        )
+        self.protocol_metrics["estimated_missing_samples"].setToolTip(
+            "按重排后的有序设备时间差估计，单位为采样组，不能等同于整包遗漏。"
+        )
+        self.diagnostics_section.body_layout.addLayout(protocol_form)
         self.reorder_metrics: dict[str, StatusPill] = {}
         for title, rows in (
             ("正常重叠与回填", (
@@ -215,6 +257,7 @@ class BleDevicePanel(CollapsibleSectionCard):
             allow_static_upsampling=self.allow_static_upsampling.isChecked(),
             target_sample_rate_hz=int(self.target_sample_rate.value()),
         )
+        self._reorder_mode = None
         self._refresh_enabled()
         self.sampling_changed.emit()
         self.changed.emit()
@@ -230,6 +273,7 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.changed.emit()
 
     def _reset_link_display(self) -> None:
+        self._reset_protocol_display()
         self.connect_button.setText("连接")
         if self.connect_button.property("role") != "accent":
             self.connect_button.setProperty("role", "accent")
@@ -246,6 +290,19 @@ class BleDevicePanel(CollapsibleSectionCard):
         for metric in self.reorder_metrics.values():
             metric.set_status("—")
 
+    def _reset_protocol_display(self) -> None:
+        self._wire_protocol = None
+        self._effective_tick_unit = None
+        self._reorder_mode = None
+        self._packet_seq_quality.clear()
+        self._mtu_diagnostics.clear()
+        self._diagnostic_connected = False
+        self.protocol_status.setText("待识别")
+        self.mtu_status.setText("待连接")
+        for key, metric in self.protocol_metrics.items():
+            metric.set_status("—" if key == "estimated_missing_samples" else "待识别")
+        self._refresh_protocol_hints()
+
     def _source_changed(self) -> None:
         self.config.source_kind = self.source.currentData()
         self.config.target_device_id = None
@@ -261,6 +318,8 @@ class BleDevicePanel(CollapsibleSectionCard):
 
     def _tick_unit_changed(self) -> None:
         self.config.tick_unit = self.tick_unit.currentData()
+        self._effective_tick_unit = None
+        self._reorder_mode = None
         self._refresh_enabled()
         self.sampling_changed.emit()
         self.changed.emit()
@@ -411,17 +470,61 @@ class BleDevicePanel(CollapsibleSectionCard):
                 or bool(self.config.target_device_id)
             )
         )
+        self._refresh_protocol_hints()
+
+    def _refresh_protocol_hints(self) -> None:
+        compact = self._wire_protocol in (
+            BleConstants.WIRE_PROTOCOL_V3, BleConstants.WIRE_PROTOCOL_V4,
+        )
+        unit = "us" if compact else self._effective_tick_unit or self.config.tick_unit
+        limited = (
+            self._reorder_mode == "bypassed_coarse_ms_high_rate"
+            if self._reorder_mode is not None
+            else unit == "ms" and self.config.sample_rate_hz > 1000
+        )
         self.reorder_limit_hint.set_message(
             "毫秒精度无法区分同毫秒多帧，已自动旁路重叠去重与延迟回填。"
             "请切换至微秒（µs），或将硬件采样率降至 ≤ 1000 Hz。"
-            if self.config.tick_unit == "ms" and self.config.sample_rate_hz > 1000 else "",
+            if limited else "",
             tone="warning",
         )
+        self.protocol_rate_hint.set_message(
+            ("当前协议" if compact else "若设备使用 0x03 / 0x04，")
+            + "固定 7 组的 2B 时间差上限为 65,535 µs（约 92 Hz 以上适用）。"
+            "当前硬件采样率低于 100 Hz，存在时间差溢出风险；非法包将丢弃并计入线缆错包。"
+            if self.config.sample_rate_hz < 100 and (compact or self._wire_protocol is None)
+            else "", tone="warning",
+        )
+        link = self._mtu_diagnostics
+        required, mtu = link.get("required_att_mtu"), link.get("negotiated_mtu")
+        connected_ble = self._diagnostic_connected and self.config.source_kind == "ble"
+        sufficient = link.get("mtu_sufficient")
+        if not connected_ble:
+            self.mtu_status.setText(
+                "不适用（Mock）" if self.config.source_kind == "mock" else "待连接",
+            )
+        elif not required:
+            detail = "等待协议需求" if self._wire_protocol is None else "按实际通知长度"
+            self.mtu_status.setText(f"协商 {mtu or '未知'}\n{detail}")
+        else:
+            state = "满足" if sufficient is True else "不足" if sufficient is False else "尚未确认"
+            self.mtu_status.setText(f"协商 {mtu or '未知'}\n需要 ≥ {required} · {state}")
+        self.mtu_hint.set_message(
+            f"当前协议需要 ATT MTU ≥ {required}，已协商 {mtu}，不足以容纳完整通知。"
+            "请检查设备与蓝牙链路的 MTU 协商。"
+            if connected_ble and required and mtu and sufficient is False else "", tone="warning",
+        )
 
-    def update_status(self, payload: dict, *, include_quality: bool = True) -> None:
+    def update_status(
+        self, payload: dict, *, include_quality: bool = True, reset_quality: bool = True,
+    ) -> None:
         if payload.get("source_kind", self.config.source_kind) != self.config.source_kind:
             return
         self._connected = bool(payload.get("is_connected"))
+        if not self._connected and reset_quality:
+            self._reset_protocol_display()
+        if reset_quality:
+            self._diagnostic_connected = self._connected
         link = payload.get("ble_link_diagnostics", {})
         self._maintaining = bool(payload.get("connection_requested", self._connected))
         self.connection_ready = self._connected and bool(link.get("phase1_ready", True))
@@ -488,7 +591,7 @@ class BleDevicePanel(CollapsibleSectionCard):
             self.link_status.setText(
                 self.link_summary.text() if self._connected else "尚未建立连接。"
             )
-        if include_quality:
+        if include_quality and self._connected:
             self.update_quality(payload)
         if not streaming:
             self.rate.set_value("—")
@@ -516,6 +619,7 @@ class BleDevicePanel(CollapsibleSectionCard):
             drops = accounting["drop_overflow"]
             self.drops.set_value(str(drops), "warning" if drops else "neutral")
         reorder = payload.get("reorder_quality") or {}
+        self._update_protocol_quality(payload, reorder)
         for key, badge in self.reorder_metrics.items():
             if key not in reorder:
                 continue
@@ -537,3 +641,63 @@ class BleDevicePanel(CollapsibleSectionCard):
                 f"缓冲 {reorder.get('pending_samples', 0)} / "
                 f"{reorder.get('buffer_capacity_samples', 0)} 帧"
             )
+        self._refresh_protocol_hints()
+
+    def _update_protocol_quality(self, payload: dict, reorder: dict) -> None:
+        # Only called with accepted telemetry. Never infer a protocol from an ungated
+        # heartbeat's link snapshot or persist the auto-detected unit into config.
+        if "wire_protocol" in reorder and reorder["wire_protocol"] != self._wire_protocol:
+            self._reset_protocol_display()
+            self._wire_protocol = reorder["wire_protocol"]
+        if "effective_tick_unit" in reorder:
+            self._effective_tick_unit = reorder["effective_tick_unit"]
+        if "reorder_mode" in reorder:
+            self._reorder_mode = reorder["reorder_mode"]
+        protocol = self._wire_protocol
+        self.protocol_status.setText({
+            BleConstants.WIRE_PROTOCOL_V2: "0x02（旧格式）",
+            BleConstants.WIRE_PROTOCOL_V3:
+                f"0x03（{BleConstants.FAD3_V3_PACKET_BYTES} B）· 已自动锁定 µs",
+            BleConstants.WIRE_PROTOCOL_V4:
+                f"0x04（{BleConstants.FAD3_V4_PACKET_BYTES} B）· 已自动锁定 µs",
+        }.get(protocol, "待识别"))
+        self._packet_seq_quality.update(reorder.get("packet_seq_quality") or {})
+        packet = self._packet_seq_quality
+        for key in ("confirmed_missing_packets", "duplicate_packets_count",
+                    "recovered_out_of_order_packets"):
+            value = packet.get(key)
+            if protocol != BleConstants.WIRE_PROTOCOL_V3:
+                text, tone = ("不适用" if protocol else "待识别"), "neutral"
+            elif packet.get("tracking_complete") is False:
+                text, tone = "跟踪不完整", "warning"
+            elif value is None:
+                text, tone = "待统计", "neutral"
+            else:
+                text = str(value)
+                tone = "warning" if key == "confirmed_missing_packets" and value else "neutral"
+            self.protocol_metrics[key].set_status(text, tone)
+        self.protocol_metrics["confirmed_missing_packets"].setToolTip(
+            "跟踪不完整，无法精确统计；跟踪溢出次数："
+            f"{packet.get('tracking_overflow_count', 0)}"
+            if (protocol == BleConstants.WIRE_PROTOCOL_V3
+                and packet.get("tracking_complete") is False)
+            else "仅 0x03 支持：重排窗口关闭或停采排空后确认；待结算缺口不计入。"
+        )
+        wrap = self.protocol_metrics["wrap24_rollover_count"]
+        if protocol != BleConstants.WIRE_PROTOCOL_V4:
+            wrap.set_status("不适用" if protocol else "待识别")
+        elif "wrap24_rollover_count" in reorder:
+            wrap.set_status(str(reorder["wrap24_rollover_count"]))
+        quality = payload.get("quality_metrics") or {}
+        if "estimated_missing_samples" in quality:
+            missing = quality["estimated_missing_samples"]
+            self.protocol_metrics["estimated_missing_samples"].set_status(
+                str(missing), "warning" if missing else "neutral",
+            )
+        link = payload.get("ble_link_diagnostics") or {}
+        if "is_connected" in payload:
+            self._diagnostic_connected = bool(payload["is_connected"])
+        # An explicit None means unknown on the new link; an absent field is sparse.
+        for key in ("required_att_mtu", "negotiated_mtu", "mtu_sufficient"):
+            if key in link:
+                self._mtu_diagnostics[key] = link[key]

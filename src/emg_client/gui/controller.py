@@ -913,10 +913,10 @@ class WorkbenchController(QObject):
     def handle_status(self, status: StatusEvent) -> None:
         self.status_received.emit(status)
         role, event, payload = status.source_role, status.event_type, status.payload
+        quality_accepted = False
         if role == Role.P2_EMG and any(
             key in payload for key in ("resampling_quality", "reorder_quality", "quality_metrics")
         ):
-            quality_accepted = False
             if (
                 self._state in ("starting", "active", "stopping")
                 and payload.get("session_active")
@@ -1053,7 +1053,18 @@ class WorkbenchController(QObject):
         if role == Role.P2_EMG and "filter_epochs" in payload:
             self._filter_epochs = payload["filter_epochs"]
         if role == Role.P2_EMG and "is_connected" in payload:
-            self.window.ble_panel.update_status(payload, include_quality=False)
+            # Link status can arrive while an old session/preview refresh is still
+            # draining. Those messages must not clear accepted protocol diagnostics.
+            reset_quality = quality_accepted or (
+                self._state == "idle" and not payload.get("session_active")
+                and not self._emg_sampling_timer.isActive()
+                and self._emg_preview_request in (None, status.correlation_id)
+                and payload.get("source_kind", self.config.emg.source_kind)
+                == self.config.emg.source_kind
+            )
+            self.window.ble_panel.update_status(
+                payload, include_quality=False, reset_quality=reset_quality,
+            )
             drops = payload.get("sample_accounting", {}).get("drop_overflow", 0)
             self.window.drop_badge.set_value(str(drops), "warning" if drops else "neutral")
             self.window.drop_badge.setVisible(bool(drops))
