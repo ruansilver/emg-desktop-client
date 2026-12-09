@@ -14,12 +14,12 @@
 
 ## 下载
 
-当前版本 **v1.1.3**。应用包已包含运行环境和手部模型，解压后即可启动，无需单独安装 Python。
+当前版本 **v1.1.4**。应用包已包含运行环境和手部模型，解压后即可启动，无需单独安装 Python。
 
 | 平台 | 应用包 | 启动方式 |
 | --- | --- | --- |
-| **Windows · x64** | [下载 Windows ZIP](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.1.3/emg-desktop-client-1.1.3-windows-x64.zip) | 解压完整目录，运行 `EMGDesktop/EMGDesktop.exe` |
-| **macOS · Apple Silicon** | [下载 Mac ARM64 ZIP](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.1.3/emg-desktop-client-1.1.3-darwin-arm64.zip) | 解压后打开 `EMGDesktop.app` |
+| **Windows · x64** | [下载 Windows ZIP](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.1.4/emg-desktop-client-1.1.4-windows-x64.zip) | 解压完整目录，运行 `EMGDesktop/EMGDesktop.exe` |
+| **macOS · Apple Silicon** | [下载 Mac ARM64 ZIP](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.1.4/emg-desktop-client-1.1.4-darwin-arm64.zip) | 解压后打开 `EMGDesktop.app` |
 
 Mac 面向 M4 等 Apple Silicon 设备，需要 macOS 13 或更高版本。Linux 当前使用源码运行。
 
@@ -30,6 +30,7 @@ Mac 面向 M4 等 Apple Silicon 设备，需要 macOS 13 或更高版本。Linux
 | 功能 | 使用体验 |
 | --- | --- |
 | **实时肌电** | 开始采集前即可预览 16 通道波形，支持通道对比与独立放大窗口 |
+| **腕带协议识别** | 自动识别旧版 `0x02`、`0x03` 和 `0x04` 数据包，展示实际协议与有效时间单位 |
 | **重叠与晚到处理** | 自动跳过重复样本，在可调时间窗内补齐晚到数据；预览与记录共用设置 |
 | **信号处理** | 配置带通、陷波、全波整流和 RMS，保留原始采集数据 |
 | **手部追踪** | 摄像头实时预览、21 点手部关键点及可选原始视频记录 |
@@ -58,7 +59,7 @@ Mac 面向 M4 等 Apple Silicon 设备，需要 macOS 13 或更高版本。Linux
 
 **高级采样与链路诊断** 分别展示正常重叠、窗内回填和异常丢弃。`0x02` 使用毫秒时间戳且硬件采样率高于 1000 Hz 时，应用会提示去重与回填受限；可切换至微秒时间戳或调低采样率。
 
-开发中的 **1.1.4 多协议诊断** 会显示自动识别的 `0x02`、`0x03`（249 B）或 `0x04`（240 B）。新协议自动使用微秒，保留用户的旧协议时间戳配置。`0x03` 的「整包遗漏数」在重排窗口结束或停采排空后确认；`0x02` / `0x04` 显示「不适用」，跟踪溢出时显示「跟踪不完整」，不会将未知值当成零。重复包、窗内补回、24 位回绕与按有序时间差估计的缺样另行展示。
+**多协议诊断** 显示自动识别的 `0x02`、`0x03`（249 B）或 `0x04`（240 B）。新协议自动使用微秒，保留用户的旧协议时间戳配置。`0x03` 的「整包遗漏数」在重排窗口结束或停采排空后确认；`0x02` / `0x04` 显示「不适用」，跟踪溢出时显示「跟踪不完整」，不会将未知值当成零。重复包、窗内补回、24 位回绕与按有序时间差估计的缺样另行展示。`0x04` 自动展开 24 位时间戳；宿主时钟观测到距上一前沿包静默达到 8.0 秒时切入新段，保留时间断点。
 
 硬件采样率低于 100 Hz 时，新协议会提示固定 7 组、2B 时间差上限 65,535 µs 的溢出风险；尚未识别协议时给出条件提示。已连接 BLE 的 MTU 低于协议要求时会显示警告（`0x03` 需要至少 252，`0x04` 至少 243）；未知 MTU 显示「尚未确认」。以上提示不阻止选择 50–4000 Hz 档位。
 
@@ -74,7 +75,9 @@ Mac 面向 M4 等 Apple Silicon 设备，需要 macOS 13 或更高版本。Linux
 
 Windows 与 Mac 应用包已通过启动自检、进程通信和模型推理检查。Mac 构建在 ARM64 云端环境验证，M4 真机的蓝牙与相机采集仍待验收。
 
-Windows 应用尚未签名，Mac 采用 ad-hoc 签名且尚未完成 Apple 公证，首次打开时可能出现系统安全提示。每个版本的验证范围随发布记录提供。[查看 v1.1.3 说明](https://github.com/ruansilver/emg-desktop-client/releases/tag/v1.1.3)
+Windows 应用尚未签名，Mac 采用 ad-hoc 签名且尚未完成 Apple 公证，首次打开时可能出现系统安全提示。每个版本的验证范围随发布记录提供。[查看 v1.1.4 说明](https://github.com/ruansilver/emg-desktop-client/releases/tag/v1.1.4)
+
+升级前请停止采集并保留原应用目录、配置与实验数据，再将新版本解压到独立目录。若需回退，可从 [v1.1.3 发布页](https://github.com/ruansilver/emg-desktop-client/releases/tag/v1.1.3) 下载旧包；该版本仅支持 `0x02`，仅发送 `0x03` / `0x04` 的腕带不能用它继续采集。新协议的固件样包核验、目标机采集及 500 Hz 30 分钟真机验收仍待现场完成。
 
 ## 问题反馈
 

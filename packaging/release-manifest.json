@@ -1,15 +1,16 @@
 {
   "application": "emg-desktop-client",
-  "version": "1.1.3",
+  "version": "1.1.4",
   "delivery_kind": "native_windows_x64_and_macos_arm64",
-  "acceptance_as_of": "2026-12-05",
+  "acceptance_as_of": "2026-12-09",
   "acceptance_status": "see_per_artifact_validation",
   "changes": [
-    "Overlapping EMG samples are deduplicated by device epoch and unwrapped tick without overwriting the first sample",
-    "Preview and recording share a configurable 0–5 s reorder/backfill window (default 1 s); 0 s retains lightweight deduplication",
-    "Stop drains received samples immediately; recording excludes pre-session preview samples",
-    "Unique arrival rate and ordered output rate are separated, and late backfills cannot shift camera/event alignment anchors",
-    "GUI separates normal overlap/backfill counts from errors and reports the millisecond high-rate bypass"
+    "Automatically detects legacy 0x02, 249-byte 0x03 and 240-byte 0x04 FAD3 packets; the first valid packet locks the protocol within each source epoch",
+    "0x03 and 0x04 use microseconds automatically without changing the saved legacy tick-unit setting",
+    "0x04 expands its 24-bit timer and starts a new epoch after at least 8.0 s without a frontier packet; timing CSV retains seven columns with expanded uint64 ticks",
+    "0x03 confirms missing whole packets after the reorder window closes; 0x04 reports whole-packet loss as not applicable and estimates missing samples from ordered timing",
+    "GUI displays protocol, effective unit, packet tracking completeness, low-rate offset overflow risk and known or unknown ATT MTU sufficiency",
+    "Retains configurable 0–5 s overlap deduplication and backfill, immediate stop draining, session boundaries and frontier-only alignment anchors"
   ],
   "python": "3.12",
   "entrypoint": "emg_client.__main__:main",
@@ -24,7 +25,7 @@
   "platforms": {
     "ubuntu": {
       "adapter": "v4l2/bluez",
-      "validation": "Full offline regression uses Mock/synthetic sources; earlier physical-camera observations are historical; see release notes and S024 evidence for this candidate"
+      "validation": "Full offline regression uses Mock/synthetic sources; earlier physical-camera observations are historical; see release notes and S028 evidence for this candidate"
     },
     "windows": {
       "adapter": "msmf/winrt",
@@ -50,7 +51,9 @@
     "macOS installation, permissions, BLE, camera and Keychain",
     "60–120 Hz actual camera recording",
     "GPU delegate execution on target hardware",
-    "Real BLE overlap/backfill behavior and firmware 32/64-bit microsecond timer width and rollover"
+    "Real BLE overlap/backfill behavior and legacy firmware 32/64-bit microsecond timer width and rollover",
+    "Firmware 0x03/0x04 raw packets, byte order, ADC conversion, counter start/stop behavior and tail-packet rules",
+    "0x02/0x03/0x04 target-device preview, recording and platform replay; 0x04 500 Hz 30-minute physical-device run"
   ],
   "quality_policy": "Objective sample quality masks; no automatic Pass/Warn/Reject grading",
   "stop_policy": "Missing cmd5 ACK is observational and does not block local stop/save"
