@@ -8,11 +8,12 @@ import math
 from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import pairwise
 from zipfile import ZipFile
 
 from emg_client.config.models import EmgConfig
+from emg_client.emg.contracts import BleConstants
 from emg_client.emg.quality_status import (
     BIT_AFTER_EPOCH_BREAK,
     BIT_DROPOUT_FILL,
@@ -51,6 +52,7 @@ class _Epoch:
     start_row: int
     first_s: float
     last_s: float
+    coarse_ticks: bool = False
 
 
 @contextmanager
@@ -101,12 +103,17 @@ def _manifest_rates(manifest: dict, audit: dict, descriptors: dict, counts: dict
 
 
 def _raw_timing(bundle: ZipFile, descriptor: dict, quality: dict,
-                counts: dict, expected_emg: EmgConfig | None) -> tuple[dict[int, _Epoch], bool]:
+                counts: dict, expected_emg: EmgConfig | None) -> dict[int, _Epoch]:
     epochs: dict[int, _Epoch] = {}
     previous = None
     audit_unit = quality.get("emg_quality_metrics", {}).get("tick_unit")
-    expected_unit = expected_emg.tick_unit if expected_emg is not None else audit_unit
+    compact = (BleConstants.WIRE_PROTOCOL_V3, BleConstants.WIRE_PROTOCOL_V4)
+    protocol = quality.get("wire_protocol")
+    expected_unit = ("us" if protocol in compact else
+                     expected_emg.tick_unit if expected_emg is not None else audit_unit)
     _check(audit_unit is None or audit_unit == expected_unit, "Tick unit differs from settings")
+    epoch_audit = {item["epoch_id"]: item for item in
+                   quality.get("reorder_quality", {}).get("clock_epochs", [])}
     legacy_status = quality["resampling_quality"]["sample_status_source"] == "legacy_default_zero"
     unit = None
     with (
@@ -122,21 +129,28 @@ def _raw_timing(bundle: ZipFile, descriptor: dict, quality: dict,
                    and math.isclose(seconds, float(raw[0]), rel_tol=0, abs_tol=5.1e-7)
                    and all(math.isfinite(float(value)) for value in raw[1:]),
                    f"Raw waveform/timing mismatch at row {index}")
-            _check(tick_unit in ("ms", "us") and tick_unit == (expected_unit or unit or tick_unit),
+            epoch_protocol = epoch_audit.get(epoch, {}).get("wire_protocol", protocol)
+            row_unit = ("us" if epoch_protocol in compact else
+                        expected_emg.tick_unit if expected_emg is not None else
+                        epoch_audit.get(epoch, {}).get("tick_unit", expected_unit))
+            _check(tick < 1 << 64 and tick_unit in ("ms", "us")
+                   and tick_unit == (row_unit or unit or tick_unit),
                    f"Inconsistent tick unit at raw row {index}")
             unit = tick_unit
             if previous is not None:
-                last_seq, last_host, last_epoch, last_s = previous
+                last_seq, last_host, last_epoch, last_s, last_tick = previous
                 sequence_valid = seq > last_seq if legacy_status else seq == last_seq + 1
                 _check(sequence_valid and epoch >= last_epoch
                        and seconds >= last_s, f"Invalid raw timing sequence at row {index}")
+                if epoch == last_epoch and epoch_protocol in compact:
+                    _check(tick > last_tick, f"Nonmonotonic unwrapped tick at row {index}")
             if epoch not in epochs:
-                epochs[epoch] = _Epoch(index, seconds, seconds)
+                epochs[epoch] = _Epoch(index, seconds, seconds, tick_unit == "ms")
             epochs[epoch].last_s = seconds
-            previous = seq, host, epoch, seconds
+            previous = seq, host, epoch, seconds, tick
     _check(descriptor["rows"] == counts["emg_raw.csv"] == counts["emg_timing.csv"],
            "Raw timing row count disagrees with waveform or manifest")
-    return epochs, unit == "ms"
+    return epochs
 
 
 def _record_flag_span(spans: _FlagSpans, epoch: int, kind: str, start: int, stop: int) -> None:
@@ -243,17 +257,18 @@ def _grid_interval_rows(
 
 
 def _intervals(bundle: ZipFile, descriptor: dict, audit: dict, counts: dict, rates: tuple,
-               raw: dict[int, _Epoch], standard: dict[int, _Epoch], coarse_ticks: bool,
+               raw: dict[int, _Epoch], standard: dict[int, _Epoch],
                flag_spans: _FlagSpans) -> None:
     _, output, enabled = rates
     period = 1 / output
     # For legacy millisecond ticks the grid engine can expand coincident end ticks.
-    raw_tolerance = _WAVE_TOLERANCE_S + (0.001 if enabled and coarse_ticks else 0)
+    def raw_tolerance(epoch: int) -> float:
+        return _WAVE_TOLERANCE_S + (0.001 if enabled and raw[epoch].coarse_ticks else 0)
     _check(raw.keys() == standard.keys(), "Raw and standardized clock epochs disagree")
     for epoch, span in standard.items():
         original = raw[epoch]
         _check(abs(span.first_s - original.first_s) <= _WAVE_TOLERANCE_S
-               and span.last_s <= original.last_s + raw_tolerance
+               and span.last_s <= original.last_s + raw_tolerance(epoch)
                and original.last_s - span.last_s <= period + _WAVE_TOLERANCE_S,
                f"Standardized span disagrees with raw clock epoch {epoch}")
     legacy_status = audit["sample_status_source"] == "legacy_default_zero"
@@ -275,14 +290,14 @@ def _intervals(bundle: ZipFile, descriptor: dict, audit: dict, counts: dict, rat
             if kind == "epoch_break":
                 boundary = next(transitions, None)
                 _check(boundary is not None and boundary[1] == epoch and fill == "none"
-                       and abs(start - raw[boundary[0]].last_s) <= raw_tolerance
+                       and abs(start - raw[boundary[0]].last_s) <= raw_tolerance(boundary[0])
                        and abs(end - raw[epoch].first_s) <= _WAVE_TOLERANCE_S,
                        f"Epoch interval does not match raw timing at row {i}")
             elif kind == "dropout_gap":
                 dropout_duration_s += end - start
                 span = raw[epoch]
                 _check(start < end and fill == ("zero_fill" if enabled else "none")
-                       and span.first_s <= start and end <= span.last_s + raw_tolerance,
+                       and span.first_s <= start and end <= span.last_s + raw_tolerance(epoch),
                        f"Dropout interval is outside its raw epoch at row {i}")
             else:
                 span = standard[epoch]
@@ -358,12 +373,33 @@ def _reorder_audit(manifest: dict, quality: dict, counts: dict,
            and manifest["reorder_window_seconds"] == window and manifest["reorder_mode"] == mode,
            "Reorder manifest and quality configuration disagree")
     if expected_emg is not None:
+        if manifest.get("wire_protocol") in (BleConstants.WIRE_PROTOCOL_V3,
+                                            BleConstants.WIRE_PROTOCOL_V4):
+            expected_emg = replace(expected_emg, tick_unit="us")
         _check(window == expected_emg.reorder_window_seconds and mode == expected_emg.reorder_mode,
                "Reorder configuration differs from settings")
     _check(audit["pending_samples"] == 0
            and audit["emitted_samples"] == audit["unique_samples_accepted"]
            == counts["emg_raw.csv"],
            "Reorder pool was not drained or raw row totals disagree")
+    protocol = manifest.get("wire_protocol")
+    if protocol is not None:
+        _check(protocol in (BleConstants.WIRE_PROTOCOL_V2, BleConstants.WIRE_PROTOCOL_V3,
+                            BleConstants.WIRE_PROTOCOL_V4), "Unknown wire protocol")
+        _check(protocol == quality.get("wire_protocol") == audit.get("wire_protocol"),
+               "Wire protocol declarations disagree")
+        _check(manifest.get("effective_tick_unit") == quality.get("effective_tick_unit")
+               == audit.get("effective_tick_unit"), "Effective tick unit declarations disagree")
+        packet = quality.get("packet_seq_quality")
+        _check(isinstance(packet, dict) and packet == audit.get("packet_seq_quality"),
+               "Packet sequence audits disagree")
+        supported = protocol == BleConstants.WIRE_PROTOCOL_V3
+        _check(packet.get("supported") is supported, "Packet sequence applicability disagrees")
+        missing = packet.get("confirmed_missing_packets")
+        if not supported or not packet.get("tracking_complete"):
+            _check(missing is None, "Unsupported/incomplete packet audit claims exact loss")
+        else:
+            _check(type(missing) is int and missing >= 0, "Invalid confirmed packet loss")
 
 
 def inspect_dual_stream(bundle: ZipFile, manifest: dict, quality: dict, counts: dict,
@@ -379,7 +415,7 @@ def inspect_dual_stream(bundle: ZipFile, manifest: dict, quality: dict, counts: 
         rates = _manifest_rates(manifest, audit, descriptors, counts, expected_emg)
         checks[stage] = True
         stage = "raw_timing_aligned"
-        raw, coarse_ticks = _raw_timing(
+        raw = _raw_timing(
             bundle, descriptors["emg_timing.csv"], quality, counts, expected_emg,
         )
         checks[stage] = True
@@ -390,7 +426,7 @@ def inspect_dual_stream(bundle: ZipFile, manifest: dict, quality: dict, counts: 
         checks[stage] = True
         stage = "quality_intervals_aligned"
         _intervals(bundle, descriptors[EMG_INTERVALS_FILENAME], audit, counts,
-                   rates, raw, standard, coarse_ticks, flag_spans)
+                   rates, raw, standard, flag_spans)
         checks[stage] = True
         stage = "frontier_alignment_valid"
         _alignment_anchors(bundle, descriptors, quality)

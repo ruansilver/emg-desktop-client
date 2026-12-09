@@ -270,6 +270,9 @@ class P2EmgRuntime:
         metrics["valid_samples"] = reorder_quality["emitted_samples"]
         metrics["effective_hz"] = quality["effective_arrival_hz_mean"] or 0.0
         metrics["clock_epochs"] = reorder_quality.get("clock_epochs", [])
+        # A reconnect can reset the parser before any new packet is captured.
+        # Terminal metadata must describe the output we actually recorded.
+        metrics["tick_unit"] = reorder_quality["effective_tick_unit"]
         metrics["clock_epoch_count"] = len(self._reorder.diagnostics.clock_epochs)
         include_live = (
             (self._session_active or self.preview_active) if live_rate is None else bool(live_rate)
@@ -292,6 +295,10 @@ class P2EmgRuntime:
             "is_streaming": self._source.is_streaming,
             "quality_metrics": metrics,
             "reorder_quality": reorder_quality,
+            "wire_protocol": reorder_quality["wire_protocol"],
+            "effective_tick_unit": reorder_quality["effective_tick_unit"],
+            "packet_seq_quality": reorder_quality["packet_seq_quality"],
+            "wrap24_rollover_count": reorder_quality["wrap24_rollover_count"],
             "data_accounting": asdict(self.data_accounting),
             "sample_accounting": asdict(self.sample_accounting),
             "standardized_rows": self.standardized_accounting.enqueued,
@@ -471,6 +478,7 @@ class P2EmgRuntime:
             part = replace(batch, seq_start=batch.seq_start + start, **{
                 key: getattr(batch, key)[start:stop] for key in (
                     "t_host_mono_ns", "t_device_s", "raw_uv", "tick_ms", "tick_raw", "t_stream_s")},
+                packet_seq=None if batch.packet_seq is None else batch.packet_seq[start:stop],
                 anchor_eligible=None, _trusted=True)
             result = self._reorder.push(part, int(part.t_host_mono_ns[-1]))
             self._ingress_rate.observe(result.arrival_host_ns / 1e9, result.accepted_unique_count)
@@ -693,7 +701,7 @@ class P2EmgRuntime:
                 self._source.source_kind,
                 self._source.device_id,
                 self._source.sample_rate_hz,
-                self._source.diagnostics.tick_unit,
+                self._source.configured_tick_unit,
             ) == (
                 config.source_kind,
                 self._normalized_device_id(config),
@@ -708,8 +716,7 @@ class P2EmgRuntime:
         target_pipeline: EmgPipelineConfig | None = None,
         reset_waveform: bool = False,
     ) -> None:
-        capture = replace(self._config.emg, sample_rate_hz=self._source.sample_rate_hz,
-                          tick_unit=self._source.diagnostics.tick_unit)
+        capture = replace(self._config.emg, sample_rate_hz=self._source.sample_rate_hz)
         capture.validate()
         self._config.emg = replace(capture)
         target = (
@@ -725,9 +732,9 @@ class P2EmgRuntime:
             capture, self._source.sample_rate_hz, self._pipeline,
         )
         floor = (self._reorder.max_seen_tick if self._reorder_source is self._source
-                 and self._reorder.clock_epoch_id == self._source.clock_epoch_id
+                 and self._reorder.source_epoch_id == self._source.clock_epoch_id
                  and self._reorder.sample_rate_hz == capture.sample_rate_hz
-                 and self._reorder.tick_unit == capture.tick_unit else None)
+                 and self._reorder.tick_unit == self._source.diagnostics.tick_unit else None)
         self._reset_reorder(capture, floor)
         self._preview_start_mono = self._source.clock_mono_ns() / 1e9
         self._last_live_quality_mono = time.monotonic()
@@ -756,8 +763,7 @@ class P2EmgRuntime:
 
         self._configure_source(config)
         self._connect_source()
-        capture = replace(self._config.emg, sample_rate_hz=self._source.sample_rate_hz,
-                          tick_unit=self._source.diagnostics.tick_unit)
+        capture = replace(self._config.emg, sample_rate_hz=self._source.sample_rate_hz)
         capture.validate()
         self._config.emg = replace(capture)
         target = EmgPipelineConfig.from_emg_config(capture, effective_rate=True)
@@ -785,7 +791,7 @@ class P2EmgRuntime:
             and isinstance(current, BleakEmgSource)
             and current.is_connected
             and (current.source_kind, current.device_id) == (config.source_kind, target_id)
-            and (current.sample_rate_hz, current.diagnostics.tick_unit)
+            and (current.sample_rate_hz, current.configured_tick_unit)
             != (config.sample_rate_hz, config.tick_unit)
         ):
             # Reconfigure BLE sampling rate / tick unit in place via cmd=5 without GATT teardown.
@@ -794,7 +800,7 @@ class P2EmgRuntime:
             )
             return
         if controller_changed or (current.source_kind, current.device_id, current.sample_rate_hz,
-            current.diagnostics.tick_unit) != (
+            current.configured_tick_unit) != (
             config.source_kind, target_id, config.sample_rate_hz, config.tick_unit
         ):
             transport = None
@@ -1193,11 +1199,10 @@ class P2EmgRuntime:
                     boundary = self._source.reset_stream_session_boundary()
                     if boundary.discarded is not None:
                         self._accept_raw(boundary.discarded, record_to_storage=False)
-                    floor = (self._reorder.max_seen_tick if self._reorder.clock_epoch_id
+                    floor = (self._reorder.max_seen_tick if self._reorder.source_epoch_id
                              == boundary.clock_epoch_id else None)
                     self._micro_batcher.clear()
-                    capture = replace(requested_emg, sample_rate_hz=self._source.sample_rate_hz,
-                                      tick_unit=self._source.diagnostics.tick_unit)
+                    capture = replace(requested_emg, sample_rate_hz=self._source.sample_rate_hz)
                     capture.validate()
                     self._config.emg = replace(capture)
                     target = (
@@ -1220,8 +1225,7 @@ class P2EmgRuntime:
                     if "config" in cmd.payload:
                         self._configure_source(requested_emg)
                     self._connect_source()
-                    capture = replace(self._config.emg, sample_rate_hz=self._source.sample_rate_hz,
-                          tick_unit=self._source.diagnostics.tick_unit)
+                    capture = replace(self._config.emg, sample_rate_hz=self._source.sample_rate_hz)
                     capture.validate()
                     self._config.emg = replace(capture)
                     target = self._pipeline.config.with_sample_rate(

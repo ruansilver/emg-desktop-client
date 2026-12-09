@@ -211,6 +211,8 @@ class BundleManifest:
     resampling: dict[str, Any] | None = None
     reorder_window_seconds: float | None = None
     reorder_mode: str | None = None
+    wire_protocol: str | None = None
+    effective_tick_unit: str | None = None
     notes: str | None = None
     experiment_name: str | None = None
 
@@ -238,6 +240,9 @@ class BundleManifest:
         if self.reorder_window_seconds is not None:
             payload.update(reorder_window_seconds=self.reorder_window_seconds,
                            reorder_mode=self.reorder_mode)
+        if self.wire_protocol is not None:
+            payload.update(wire_protocol=self.wire_protocol,
+                           effective_tick_unit=self.effective_tick_unit)
         if self.subject_id is not None:
             payload["subject_id"] = self.subject_id
         if self.notes is not None:
@@ -275,6 +280,9 @@ class QualityReport:
     offline_backfill_applied: bool = False
     resampling_quality: dict[str, Any] = field(default_factory=dict)
     reorder_quality: dict[str, Any] = field(default_factory=dict)
+    wire_protocol: str | None = None
+    effective_tick_unit: str | None = None
+    packet_seq_quality: dict[str, Any] = field(default_factory=dict)
     emg_quality_metrics: dict[str, Any] = field(default_factory=dict)
     filter_epochs: list[dict[str, Any]] = field(default_factory=list)
     vision_diagnostics: dict[str, Any] = field(default_factory=dict)
@@ -398,8 +406,9 @@ class SessionBundleWriter:
             EmgResamplerConfig(enabled=False, target_sample_rate_hz=sample_rate_hz)
         )
         self._sample_rate_hz = emg_config.effective_sample_rate_hz if emg_config else sample_rate_hz
-        self._reorder_config = ((emg_config.reorder_window_seconds, emg_config.reorder_mode)
-                                if emg_config is not None else None)
+        self._reorder_config = replace(emg_config) if emg_config is not None else None
+        self._wire_protocol: str | None = None
+        self._effective_tick_unit: str | None = None
         self._explicit_config = emg_config is not None
         self._rate_window_seconds = emg_config.rate_window_seconds if emg_config else 0.5
         self._frequency_filter_enabled = False
@@ -704,6 +713,13 @@ class SessionBundleWriter:
 
     def _record_raw_anchors(self, batch: EmgBatch) -> None:
         n = batch.sample_count
+        if (self._last_raw_epoch == batch.clock_epoch_id
+                and self._effective_tick_unit is not None
+                and (self._wire_protocol, self._effective_tick_unit)
+                != (batch.wire_protocol, batch.tick_unit)):
+            raise ValueError("EMG protocol or tick unit changed within a captured epoch")
+        self._wire_protocol = batch.wire_protocol
+        self._effective_tick_unit = batch.tick_unit
         self._source_kind = batch.source_kind
         self._device_id = batch.device_id
         self._emg_batches_written += 1
@@ -1223,15 +1239,34 @@ class SessionBundleWriter:
         if self._emg_write_incomplete:
             raise OSError("An incomplete EMG write requires session recovery")
         if reorder_quality is not None:
+            expected = self._reorder_config
+            if expected is not None and self._effective_tick_unit is not None:
+                expected = replace(expected, tick_unit=self._effective_tick_unit)
             if (reorder_quality.get("pending_samples") != 0
                     or reorder_quality.get("emitted_samples") != self._emg_raw_rows_written
                     + self._pending_raw_rows
                     or reorder_quality.get("unique_samples_accepted")
                     != reorder_quality.get("emitted_samples")
-                    or (self._reorder_config is not None and self._reorder_config != (
+                    or (expected is not None and (
+                        expected.reorder_window_seconds, expected.reorder_mode) != (
                         reorder_quality.get("reorder_window_seconds"),
                         reorder_quality.get("reorder_mode")))):
                 raise ValueError("Terminal EMG reorder audit disagrees with captured stream")
+            if self._wire_protocol is not None and (
+                reorder_quality.get("wire_protocol") != self._wire_protocol
+                or reorder_quality.get("effective_tick_unit") != self._effective_tick_unit
+            ):
+                raise ValueError("Terminal EMG protocol audit disagrees with captured stream")
+            if self._wire_protocol is not None:
+                packet = reorder_quality.get("packet_seq_quality")
+                supported = self._wire_protocol == BleConstants.WIRE_PROTOCOL_V3
+                if not isinstance(packet, dict) or packet.get("supported") is not supported:
+                    raise ValueError("Terminal EMG packet sequence applicability disagrees")
+                missing = packet.get("confirmed_missing_packets")
+                precise = supported and packet.get("tracking_complete") is True
+                if ((precise and (type(missing) is not int or missing < 0))
+                        or (not precise and missing is not None)):
+                    raise ValueError("Terminal EMG packet sequence precision disagrees")
         self._close_staging_streams()
         if self._alignment is not None:
             self._final_alignment_quality = self._alignment.finalize(self._partial_dir, self._mode)
@@ -1292,6 +1327,9 @@ class SessionBundleWriter:
             filter_epochs=filter_epochs,
             resampling_quality=audit,
             reorder_quality=dict(reorder_quality or {}),
+            wire_protocol=self._wire_protocol,
+            effective_tick_unit=self._effective_tick_unit,
+            packet_seq_quality=dict((reorder_quality or {}).get("packet_seq_quality", {})),
             vision_diagnostics=dict(vision_diagnostics) if vision_diagnostics else {},
             queue_accounting=dict(queue_accounting) if queue_accounting else {},
             video_recording=video_dict,
@@ -1420,6 +1458,8 @@ class SessionBundleWriter:
             resampling=parameters,
             reorder_window_seconds=(reorder_quality or {}).get("reorder_window_seconds"),
             reorder_mode=(reorder_quality or {}).get("reorder_mode"),
+            wire_protocol=self._wire_protocol,
+            effective_tick_unit=self._effective_tick_unit,
             notes=self._notes if self._notes is not None else default_notes,
         )
         manifest_dict = self._pack_zip(manifest)

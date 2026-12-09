@@ -8,7 +8,7 @@ from __future__ import annotations
 import heapq
 import math
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -137,6 +137,7 @@ class EmgReorderBuffer:
         ):
             raise ValueError("session_start_tick_floor must be a nonnegative unwrapped integer")
         self.sample_rate_hz = config.sample_rate_hz
+        self._config = config
         self.tick_unit = config.tick_unit
         self.window_seconds = float(config.reorder_window_seconds)
         self.mode = config.reorder_mode
@@ -193,6 +194,11 @@ class EmgReorderBuffer:
     def clock_epoch_id(self) -> int | None:
         return self._epoch if self._epoch is not None else self._floor_epoch
 
+    @property
+    def source_epoch_id(self) -> int | None:
+        """Source identity for cutover floors, independent of silence-induced epochs."""
+        return self._source_epoch if self._source_epoch is not None else self._floor_epoch
+
     def diagnostics_snapshot(self, *, full_audit: bool = True) -> dict:
         result = {key: getattr(self.diagnostics, key) for key in
                   self.diagnostics.__dataclass_fields__ if key != "clock_epochs"}
@@ -200,6 +206,7 @@ class EmgReorderBuffer:
             result["clock_epochs"] = [dict(epoch) for epoch in self.diagnostics.clock_epochs]
         result["pending_samples"] = self.pending_samples
         result["wire_protocol"] = self._wire_protocol
+        result["effective_tick_unit"] = self.tick_unit
         result["packet_seq_quality"] = self.packet_seq_quality()
         result["packet_seq_supported"] = self._packet_seq_supported
         result["confirmed_missing_packets"] = (
@@ -313,6 +320,7 @@ class EmgReorderBuffer:
             self.diagnostics.clock_epochs.append({
                 "epoch_id": self._epoch, "source_epoch_id": self._source_epoch,
                 "reason": self._epoch_reason, "wire_protocol": self._wire_protocol,
+                "reorder_mode": self.mode,
                 "seq_start": self._next_seq,
                 "first_tick_raw": int(ticks[0]), "tick_unit": self.tick_unit,
                 "first_host_mono_ns": first_host, "frontier_unwrapped_tick": first_tick,
@@ -381,9 +389,7 @@ class EmgReorderBuffer:
         Otherwise real_now would close the window ahead of already received rows.
         """
         identity = (batch.source_kind, batch.device_id)
-        if batch.tick_unit != self.tick_unit or (
-            self._identity is not None and self._identity != identity
-        ):
+        if self._identity is not None and self._identity != identity:
             raise ValueError("Reorder buffer cannot mix sources, devices or tick units")
         self._identity = identity
         self._arrival_host = max(self._arrival_host, int(now_host_ns))
@@ -396,10 +402,21 @@ class EmgReorderBuffer:
             return ReorderPushResult(self.pop_due(now_host_ns), 0, self._arrival_host)
         if self._source_epoch != batch.clock_epoch_id:
             ready.extend(self.flush_all())
+            # Drain using the old scale before a reconnect changes protocol units.
+            # Keep the sequence, host anchoring and cumulative audit across epochs.
+            self.tick_unit = batch.tick_unit
+            self.mode = replace(self._config, tick_unit=batch.tick_unit).reorder_mode
+            self.diagnostics.reorder_mode = self.mode
+            self._tps = 1_000_000 if self.tick_unit == "us" else 1000
+            self._window_ticks = math.ceil(self.window_seconds * self._tps)
+            self._future_margin_ticks = math.ceil(max(5., 2 * self.window_seconds) * self._tps)
+            self._wrap_guard = 30 * self._tps
             self._begin_epoch(batch.clock_epoch_id, batch.wire_protocol,
                               "initial" if self._epoch is None else "source_epoch_changed")
         elif batch.wire_protocol != self._wire_protocol:
             raise ValueError("Reorder buffer cannot mix wire protocols in one source epoch")
+        if batch.tick_unit != self.tick_unit:
+            raise ValueError("Reorder buffer cannot mix tick units within a source epoch")
         compact = batch.wire_protocol in (BleConstants.WIRE_PROTOCOL_V3,
                                            BleConstants.WIRE_PROTOCOL_V4)
         if compact and batch.sample_count % 7:

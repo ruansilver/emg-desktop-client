@@ -92,6 +92,7 @@ class MockEmgSource(EmgDeviceSource):
         self._compact = wire_protocol != BleConstants.WIRE_PROTOCOL_V2
         self._start_tick_us = start_tick_us
         self._next_packet_seq = start_packet_seq
+        configured_tick_unit = tick_unit
         if self._compact:
             segments_per_packet = BleConstants.FAD3_COMPACT_SAMPLES_PER_PACKET
             tick_unit = "us"
@@ -131,7 +132,7 @@ class MockEmgSource(EmgDeviceSource):
             source_kind="mock",
             device_id=self._device_id,
             sample_rate_hz=self._sample_rate_hz,
-            tick_unit=tick_unit,
+            tick_unit=configured_tick_unit,
         )
 
         self._stream_start_mono_ns: int = 0
@@ -176,6 +177,10 @@ class MockEmgSource(EmgDeviceSource):
         return self._parser.diagnostics
 
     @property
+    def configured_tick_unit(self) -> str:
+        return self._parser.configured_tick_unit
+
+    @property
     def total_encoded_packets(self) -> int:
         return self._total_encoded_packets
 
@@ -218,7 +223,7 @@ class MockEmgSource(EmgDeviceSource):
     def reset_stream_session_boundary(self) -> StreamSessionBoundary:
         """Reset parser state and re-anchor pacing when cutting over from preview to a session."""
         epoch = self._parser.clock_epoch_id
-        self._parser.reset()
+        self._parser.reset(preserve_protocol=True)
         self._delayed_packets.clear()
         self._pending_overlaps.clear()
         self._pending_delays.clear()

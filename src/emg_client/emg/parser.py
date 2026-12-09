@@ -267,6 +267,10 @@ class EmgPacketParser:
         return self._diagnostics
 
     @property
+    def configured_tick_unit(self) -> str:
+        return self._configured_tick_unit
+
+    @property
     def clock_epoch_id(self) -> int:
         return self._clock_epoch_id
 
@@ -274,13 +278,21 @@ class EmgPacketParser:
     def next_seq_num(self) -> int:
         return self._next_seq_num
 
-    def reset(self) -> None:
+    def reset(self, *, preserve_protocol: bool = False) -> None:
+        protocol = self._locked_protocol if preserve_protocol else None
+        epoch, epoch_open = self._clock_epoch_id, self._epoch_open
         self._diagnostics.reset()
         self._next_seq_num = 0
         self._clock_epoch_id = 0
         self._epoch_reason = "initial"
         self._epoch_open = False
         self._unlock_protocol()
+        if protocol is not None:
+            # A preview/recording boundary does not restart the wire stream.
+            self._lock_protocol(protocol)
+            self._clock_epoch_id = epoch
+            # Keep reconnect identity even if no new packet arrives after cutover.
+            self._epoch_open = epoch_open
 
     def begin_clock_epoch(self, reason: str) -> None:
         if self._epoch_open:
@@ -332,7 +344,7 @@ class EmgPacketParser:
                 diag.max_host_gap_ms = max(diag.max_host_gap_ms,
                                           (host - diag.last_host_mono_ns) / 1_000_000.0)
             diag.last_host_mono_ns = host
-        if not self._epoch_open:
+        if not diag.clock_epochs or diag.clock_epochs[-1]["epoch_id"] != self._clock_epoch_id:
             diag.clock_epochs.append({
                 "epoch_id": self._clock_epoch_id, "reason": self._epoch_reason,
                 "seq_start": self._next_seq_num, "first_tick_raw": first_tick,

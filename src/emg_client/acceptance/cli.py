@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import os
 import re
@@ -43,9 +44,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--device-id", help="Exact MAC/CoreBluetooth UUID; connect on first detection"
     )
     parser.add_argument("--device-name", default="wristband2")
-    parser.add_argument("--sample-rate", type=int, choices=(1000, 2000), default=2000)
+    parser.add_argument("--sample-rate", type=int, default=2000)
     parser.add_argument("--tick-unit", choices=("ms", "us"), default="ms",
-                        help="FAD3 wire timestamp unit; new CQUT BCI firmware uses us")
+                        help="Legacy 0x02 timestamp unit; 0x03/0x04 automatically use us")
+    parser.add_argument("--mock-wire-protocol", choices=("0x02", "0x03", "0x04"), default="0x02",
+                        help="Synthetic FAD3 protocol for --mode mock --suite link")
     parser.add_argument("--scan-seconds", type=positive_seconds, default=30)
     parser.add_argument("--scan-adapter", help="Linux BLE controller for all suites, e.g. hci0")
     parser.add_argument(
@@ -95,12 +98,29 @@ def build_parser() -> argparse.ArgumentParser:
         type=Path,
         help="Validate recorded ZIPs and read the upload ledger; no device I/O",
     )
+    parser.add_argument("--replay-fad3", type=Path,
+                        help="Read-only replay of fad3-packets.bin; no device I/O")
+    parser.add_argument("--replay-epoch-start", type=int, action="append", default=[],
+                        help="Zero-based packet index of a known source restart; repeatable")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.replay_fad3:
+        from emg_client.acceptance.fad3_replay import replay_fad3_capture
+        from emg_client.config.models import EmgConfig
+
+        try:
+            result = replay_fad3_capture(
+                args.replay_fad3, EmgConfig(sample_rate_hz=args.sample_rate,
+                                          tick_unit=args.tick_unit),
+                epoch_start_packets=tuple(args.replay_epoch_start))
+        except (OSError, ValueError) as exc:
+            parser.error(str(exc))
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+        return 0
     linux_host = detect_host_platform() == HostPlatform.LINUX
     if args.review_run:
         path = args.review_run.expanduser().resolve()
@@ -130,6 +150,10 @@ def main(argv: list[str] | None = None) -> int:
         if args.suite == "product" and not args.close_after_product:
             parser.error("product --hci-monitor requires --close-after-product to bound capture")
         args.scan_adapter = args.scan_adapter or "hci0"
+    if not 50 <= args.sample_rate <= 4000:
+        parser.error("--sample-rate must be in 50..4000 Hz")
+    if args.mock_wire_protocol != "0x02" and (args.mode != "mock" or args.suite != "link"):
+        parser.error("--mock-wire-protocol requires --mode mock --suite link")
     options = LinkOptions(
         **{name: getattr(args, name) for name in LinkOptions.__dataclass_fields__}
     )

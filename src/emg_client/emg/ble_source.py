@@ -1234,7 +1234,15 @@ class BleakEmgSource(EmgDeviceSource):
 
     def link_snapshot(self, *, full_audit: bool = True) -> dict[str, Any]:
         with self._notification_lock:
-            return self._link_diagnostics.to_dict(full_audit=full_audit)
+            snapshot = self._link_diagnostics.to_dict(full_audit=full_audit)
+        protocol = self.diagnostics.active_wire_protocol
+        minimum = {BleConstants.WIRE_PROTOCOL_V3: BleConstants.FAD3_V3_MIN_ATT_MTU,
+                   BleConstants.WIRE_PROTOCOL_V4: BleConstants.FAD3_V4_MIN_ATT_MTU}.get(protocol)
+        mtu = snapshot.get("negotiated_mtu")
+        snapshot.update(wire_protocol=protocol, required_att_mtu=minimum,
+                        mtu_sufficient=(mtu >= minimum if mtu is not None
+                                        and minimum is not None else None))
+        return snapshot
 
     @property
     def source_kind(self) -> EmgSourceKind:
@@ -1243,6 +1251,10 @@ class BleakEmgSource(EmgDeviceSource):
     @property
     def ble_config(self) -> BleDeviceConfig:
         return self._ble_config
+
+    @property
+    def configured_tick_unit(self) -> str:
+        return self._ble_config.tick_unit
 
     @property
     def transport(self) -> BleGattTransport:
@@ -1742,7 +1754,7 @@ class BleakEmgSource(EmgDeviceSource):
         with self._parser_lock:
             boundary = self._parser.parse_packets_to_batch(packets)
             epoch = self._parser.clock_epoch_id
-            self._parser.reset()
+            self._parser.reset(preserve_protocol=True)
         self._record_event("session_boundary_from_preview", discarded_packets=len(packets))
         return StreamSessionBoundary(boundary, epoch)
 

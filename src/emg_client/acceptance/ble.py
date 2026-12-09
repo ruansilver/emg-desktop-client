@@ -54,6 +54,7 @@ class LinkOptions:
     skip_disconnect: bool = False
     scan_adapter: str | None = None
     tick_unit: str = "ms"
+    mock_wire_protocol: str = "0x02"
 
 
 class VirtualClock:
@@ -193,11 +194,15 @@ class LinkAcceptance:
         self.data_queue: queue.Queue = queue.Queue(maxsize=256)
         self.status_queue: queue.Queue = queue.Queue()
         self.mock_packets = MockEmgSource(
-            sample_rate_hz=options.sample_rate, tick_unit=options.tick_unit
+            sample_rate_hz=options.sample_rate, tick_unit=options.tick_unit,
+            wire_protocol={"0x02": BleConstants.WIRE_PROTOCOL_V2,
+                           "0x03": BleConstants.WIRE_PROTOCOL_V3,
+                           "0x04": BleConstants.WIRE_PROTOCOL_V4}[options.mock_wire_protocol],
         )
         self.emit_mock_packets = True
         self._raw_packets_file = None
         self._raw_packets_count = 0
+        self._raw_capture_epoch: int | None = None
         self._recovery_window_active = False
 
     @contextmanager
@@ -256,6 +261,11 @@ class LinkAcceptance:
 
     def _record_packet(self, received_ns: int, payload: bytes) -> None:
         assert self._raw_packets_file is not None
+        if self.source is not None and self._raw_capture_epoch != self.source.clock_epoch_id:
+            self._raw_capture_epoch = self.source.clock_epoch_id
+            self.evidence.report["raw_fad3_capture"]["source_epoch_starts"].append({
+                "packet_index": self._raw_packets_count,
+                "source_epoch_id": self._raw_capture_epoch})
         self._raw_packets_file.write(struct.pack("<QI", received_ns, len(payload)))
         self._raw_packets_file.write(payload)
         self._raw_packets_count += 1
@@ -265,7 +275,7 @@ class LinkAcceptance:
             return {}
         result = {
             "stream": asdict(self.source.diagnostics),
-            "link": self.source.link_diagnostics.to_dict(),
+            "link": self.source.link_snapshot(),
             "notifications": self.source.notification_accounting(),
         }
         if self.runtime:
@@ -354,10 +364,12 @@ class LinkAcceptance:
     def read(self, samples: WindowSamples) -> None:
         assert self.source is not None and self.runtime is not None
         if self.clock:
-            self.sleep(0.01)
+            count = (max(1, self.options.sample_rate // 100)
+                     if self.options.mock_wire_protocol == "0x02" else
+                     BleConstants.FAD3_COMPACT_SAMPLES_PER_PACKET)
+            self.sleep(count / self.options.sample_rate)
             if self.emit_mock_packets and self.transport.is_connected():
                 assert isinstance(self.transport, SimulatedBleGattTransport)
-                count = self.options.sample_rate // 100
                 self.transport.push_fad3_packet(self.mock_packets.build_next_fad3_packet(count))
         self.runtime.acquire_and_process_once(read_timeout_s=0.01)
         self.drain(samples)
@@ -712,6 +724,7 @@ class LinkAcceptance:
                 "format": ("EMGFAD3 version 1; repeated uint64 LE host_ns, "
                            "uint32 LE length, bytes"),
                 "tick_unit": self.options.tick_unit,
+                "source_epoch_starts": [],
                 "scope": "dequeued notifications before parsing, including malformed packets",
             }
             kwargs: dict[str, Any] = {}

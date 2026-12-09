@@ -73,6 +73,11 @@ class EmgDeviceSource(ABC):
         """Snapshot current stream diagnostics with explicit source_kind and device_id."""
         return self.quality_snapshot()
 
+    @property
+    def configured_tick_unit(self) -> str:
+        """Requested legacy unit, independent of protocol auto-detection."""
+        return self.diagnostics.tick_unit
+
     def quality_snapshot(self, *, full_audit: bool = True) -> EmgQualityMetrics:
         return self.diagnostics.to_quality_metrics(
             source_kind=self.source_kind, device_id=self._device_id,
