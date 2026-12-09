@@ -127,7 +127,7 @@ def test_fad3_parser_anomaly_auditing_and_crash_resilience() -> None:
     assert diag.invalid_header_count == 1
 
     # 2. Invalid header byte
-    bad_hdr = encode_fad3_packet([(1000, [32768] * 16)], header=0x03)
+    bad_hdr = encode_fad3_packet([(1000, [32768] * 16)], header=0xFF)
     assert parser.parse_packet(bad_hdr) == []
     assert diag.invalid_header_count == 2
 

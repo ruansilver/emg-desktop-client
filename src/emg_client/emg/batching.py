@@ -20,9 +20,12 @@ class EmgMicroBatcher:
 
     @staticmethod
     def _compatible(first: EmgBatch, second: EmgBatch) -> bool:
-        return ((first.source_kind, first.device_id, first.clock_epoch_id, first.tick_unit,
-                 first.seq_end) == (second.source_kind, second.device_id, second.clock_epoch_id,
-                                    second.tick_unit, second.seq_start))
+        return (
+            (first.source_kind, first.device_id, first.clock_epoch_id, first.tick_unit,
+             first.wire_protocol, first.packet_seq is None, first.seq_end)
+            == (second.source_kind, second.device_id, second.clock_epoch_id, second.tick_unit,
+                second.wire_protocol, second.packet_seq is None, second.seq_start)
+        )
 
     def remaining(self, now: float) -> float:
         return max(0.0, self.window_seconds - (now - self._started))
@@ -72,6 +75,9 @@ class EmgMicroBatcher:
     def concatenate(batches: list[EmgBatch]) -> EmgBatch:
         """Join compatible consecutive output, preserving uint64 ticks and anchor masks."""
         first = batches[0]
+        if any(not EmgMicroBatcher._compatible(a, b)
+               for a, b in zip(batches, batches[1:], strict=False)):
+            raise ValueError("Cannot concatenate incompatible EMG batches")
         if len(batches) == 1:
             result = first
         else:
@@ -82,5 +88,7 @@ class EmgMicroBatcher:
                               seq_start=first.seq_start, tick_unit=first.tick_unit,
                               clock_epoch_id=first.clock_epoch_id,
                               anchor_eligible=EmgBatch.concatenate_anchors(batches),
+                              wire_protocol=first.wire_protocol,
+                              packet_seq=EmgBatch.concatenate_packet_seqs(batches),
                               **arrays, _trusted=True)
         return result

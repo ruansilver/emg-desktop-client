@@ -20,7 +20,23 @@ VALID_SOURCE_KINDS: tuple[EmgSourceKind, ...] = ("mock", "ble")
 class BleConstants:
     """BLE protocol constants aligned bit-for-bit with Android BleConstants.kt."""
 
-    PACKET_HEADER: int = 0x02
+    PACKET_HEADER_V2: int = 0x02
+    PACKET_HEADER_V3: int = 0x03
+    PACKET_HEADER_V4: int = 0x04
+    PACKET_HEADER: int = PACKET_HEADER_V2
+    WIRE_PROTOCOL_V2: str = "fad3_v2_0x02"
+    WIRE_PROTOCOL_V3: str = "fad3_v3_0x03"
+    WIRE_PROTOCOL_V4: str = "fad3_v4_0x04"
+    FAD3_V3_PACKET_BYTES: int = 249
+    FAD3_V4_PACKET_BYTES: int = 240
+    FAD3_COMPACT_SAMPLES_PER_PACKET: int = 7
+    FAD3_COMPACT_DELTA_COUNT: int = 6
+    FAD3_V3_ENDIAN: str = ">"
+    FAD3_V4_ENDIAN: str = ">"
+    FAD3_V4_MOD24: int = 1 << 24
+    FAD3_V4_EPOCH_BREAK_SILENCE_S: float = 8.0
+    FAD3_V3_MIN_ATT_MTU: int = 252
+    FAD3_V4_MIN_ATT_MTU: int = 243
     EMG_CHANNEL_COUNT: int = 16
     EMG_RAW_MIDPOINT: int = 32768
     EMG_UV_SCALE: float = 0.195
@@ -189,6 +205,12 @@ class BleGattCommandBuilder:
         return json.dumps(payload, separators=(",", ":")).encode("utf-8")
 
 
+def _validate_wire_protocol(protocol: str | None) -> None:
+    if protocol not in (None, BleConstants.WIRE_PROTOCOL_V2, BleConstants.WIRE_PROTOCOL_V3,
+                        BleConstants.WIRE_PROTOCOL_V4):
+        raise ValueError("Unknown EMG wire_protocol")
+
+
 @dataclass(slots=True)
 class EmgSample:
     """Single 16-channel EMG sample bound to (t_host_mono_ns, t_device_s) and source_kind."""
@@ -205,6 +227,8 @@ class EmgSample:
     clock_epoch_id: int = 0
     t_stream_s: float | None = None
     anchor_eligible: bool | None = None
+    packet_seq: int | None = None
+    wire_protocol: str | None = None
 
     def __post_init__(self) -> None:
         if self.source_kind not in VALID_SOURCE_KINDS:
@@ -216,6 +240,13 @@ class EmgSample:
         if (self.anchor_eligible is not None
                 and not isinstance(self.anchor_eligible, (bool, np.bool_))):
             raise ValueError("anchor_eligible must be boolean or None")
+        _validate_wire_protocol(self.wire_protocol)
+        if self.packet_seq is not None and (
+            not isinstance(self.packet_seq, (int, np.integer))
+            or isinstance(self.packet_seq, (bool, np.bool_))
+            or not 0 <= self.packet_seq < (1 << 32)
+        ):
+            raise ValueError("packet_seq must be uint32 or None")
         arr = np.asarray(self.channels_uv, dtype=np.float64)
         if arr.shape != (BleConstants.EMG_CHANNEL_COUNT,):
             raise ValueError(
@@ -247,6 +278,8 @@ class EmgBatch:
     clock_epoch_id: int = 0
     t_stream_s: np.ndarray | None = None
     anchor_eligible: np.ndarray | None = None
+    packet_seq: np.ndarray | None = None
+    wire_protocol: str | None = None
 
     # Internal producers have already checked identity, dtype and array shapes.
     _trusted: InitVar[bool] = field(default=False, kw_only=True)
@@ -305,6 +338,12 @@ class EmgBatch:
                     or self.anchor_eligible.dtype != np.bool_):
                 raise ValueError("anchor_eligible must be a boolean mask of shape (N,)")
 
+        _validate_wire_protocol(self.wire_protocol)
+        if self.packet_seq is not None:
+            self.packet_seq = np.asarray(self.packet_seq)
+            if self.packet_seq.shape != (n_samples,) or self.packet_seq.dtype != np.uint32:
+                raise ValueError("packet_seq must be uint32 of shape (N,)")
+
         if self.filtered_uv is not None:
             self.filtered_uv = np.asarray(self.filtered_uv, dtype=np.float64)
             if self.filtered_uv.shape != (n_samples, BleConstants.EMG_CHANNEL_COUNT):
@@ -338,6 +377,8 @@ class EmgBatch:
                 channels_uv=self.raw_uv[idx].copy(),
                 tick_raw=int(self.tick_raw[idx]), tick_unit=self.tick_unit,
                 clock_epoch_id=self.clock_epoch_id, t_stream_s=float(self.t_stream_s[idx]),
+                packet_seq=None if self.packet_seq is None else int(self.packet_seq[idx]),
+                wire_protocol=self.wire_protocol,
                 anchor_eligible=(None if self.anchor_eligible is None
                                  else bool(self.anchor_eligible[idx])),
             )
@@ -367,9 +408,11 @@ class EmgBatch:
                 tick_ms=np.empty((0,), dtype=np.int64),
             )
         first = samples[0]
-        if any((s.tick_unit, s.clock_epoch_id) != (first.tick_unit, first.clock_epoch_id)
+        if any((s.tick_unit, s.clock_epoch_id, s.wire_protocol, s.packet_seq is None)
+               != (first.tick_unit, first.clock_epoch_id,
+                   first.wire_protocol, first.packet_seq is None)
                for s in samples):
-            raise ValueError("An EMG batch cannot mix clock units or epochs")
+            raise ValueError("An EMG batch cannot mix clock units, epochs or wire metadata")
         resolved_kind = source_kind if source_kind is not None else first.source_kind
         resolved_device = device_id if device_id is not None else first.device_id
         resolved_seq = seq_start if seq_start is not None else first.seq_num
@@ -383,12 +426,24 @@ class EmgBatch:
             tick_ms=np.array([s.tick_ms for s in samples], dtype=np.float64),
             tick_raw=np.array([s.tick_raw for s in samples], dtype=np.uint64),
             tick_unit=first.tick_unit, clock_epoch_id=first.clock_epoch_id,
+            wire_protocol=first.wire_protocol,
+            packet_seq=(None if first.packet_seq is None else
+                        np.array([s.packet_seq for s in samples], dtype=np.uint32)),
             t_stream_s=np.array([s.t_stream_s for s in samples], dtype=np.float64),
             anchor_eligible=(None if all(s.anchor_eligible is None for s in samples)
                              else np.array([
                                  True if s.anchor_eligible is None else bool(s.anchor_eligible)
                                  for s in samples])),
         )
+
+    @staticmethod
+    def concatenate_packet_seqs(batches: Sequence[EmgBatch]) -> np.ndarray | None:
+        first = batches[0]
+        if any((b.wire_protocol, b.packet_seq is None) !=
+               (first.wire_protocol, first.packet_seq is None) for b in batches):
+            raise ValueError("Cannot concatenate different wire metadata")
+        return (None if first.packet_seq is None else
+                np.concatenate([b.packet_seq for b in batches]))
 
     @staticmethod
     def concatenate_anchors(batches: Sequence[EmgBatch]) -> np.ndarray | None:
@@ -491,6 +546,13 @@ class EmgQualityMetrics:
     last_tick_raw: int | None = None
     clock_epoch_count: int = 0
     clock_epochs: tuple[dict, ...] = ()
+    active_wire_protocol: str | None = None
+    v2_packets: int = 0
+    v3_packets: int = 0
+    v4_packets: int = 0
+    protocol_mismatch_count: int = 0
+    invalid_delta_count: int = 0
+
 
     @property
     def is_mock(self) -> bool:
@@ -532,6 +594,13 @@ class EmgStreamDiagnostics:
     last_tick_raw: int | None = None
     clock_epoch_count: int = 0
     clock_epochs: list[dict] = field(default_factory=list)
+    active_wire_protocol: str | None = None
+    v2_packets: int = 0
+    v3_packets: int = 0
+    v4_packets: int = 0
+    protocol_mismatch_count: int = 0
+    invalid_delta_count: int = 0
+
 
     def reset(self) -> None:
         self.total_packets = 0
@@ -559,6 +628,9 @@ class EmgStreamDiagnostics:
         self.last_tick_raw = None
         self.clock_epoch_count = 0
         self.clock_epochs.clear()
+        self.active_wire_protocol = None
+        self.v2_packets = self.v3_packets = self.v4_packets = 0
+        self.protocol_mismatch_count = self.invalid_delta_count = 0
 
     def update_effective_hz(self) -> float:
         """Recompute real-time effective arrival rate (Hz) from host or device tick span."""
@@ -599,6 +671,10 @@ class EmgStreamDiagnostics:
             device_id=normalize_ble_device_id(device_id),
             nominal_sample_rate_hz=self.nominal_sample_rate_hz,
             effective_hz=self.effective_hz,
+            active_wire_protocol=self.active_wire_protocol,
+            v2_packets=self.v2_packets, v3_packets=self.v3_packets, v4_packets=self.v4_packets,
+            protocol_mismatch_count=self.protocol_mismatch_count,
+            invalid_delta_count=self.invalid_delta_count,
             total_packets=self.total_packets,
             valid_packets=self.valid_packets,
             malformed_packets=self.malformed_packets,

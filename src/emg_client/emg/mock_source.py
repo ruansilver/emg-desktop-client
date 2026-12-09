@@ -20,6 +20,8 @@ from emg_client.emg.parser import (
     EmgPacketParser,
     Fad3Segment,
     encode_fad3_packet,
+    encode_fad3_v3_packet,
+    encode_fad3_v4_packet,
 )
 from emg_client.emg.source import EmgDeviceSource, StreamSessionBoundary
 from emg_client.platform_adapters.base import BleAdapter
@@ -63,6 +65,9 @@ class MockEmgSource(EmgDeviceSource):
         clock_fn: Callable[[], int] = host_monotonic_ns,
         sleep_fn: Callable[[float], None] = time.sleep,
         tick_unit: str = "ms",
+        wire_protocol: str = BleConstants.WIRE_PROTOCOL_V2,
+        start_tick_us: int | None = None,
+        start_packet_seq: int = 0,
     ) -> None:
         super().__init__(
             device_id=device_id,
@@ -74,6 +79,22 @@ class MockEmgSource(EmgDeviceSource):
                 f"segments_per_packet must be in 1..{BleConstants.MAX_SEGMENT_CHANNELS}, "
                 f"got {segments_per_packet}"
             )
+        if wire_protocol not in (BleConstants.WIRE_PROTOCOL_V2, BleConstants.WIRE_PROTOCOL_V3,
+                                 BleConstants.WIRE_PROTOCOL_V4):
+            raise ValueError("Unknown wire_protocol")
+        if start_tick_us is not None and (start_tick_us < 0 or (
+            start_tick_us == 0 and wire_protocol != BleConstants.WIRE_PROTOCOL_V4
+        )):
+            raise ValueError("Only 0x04 supports a zero start_tick_us")
+        if not 0 <= start_packet_seq < (1 << 32):
+            raise ValueError("start_packet_seq must be uint32")
+        self.wire_protocol = wire_protocol
+        self._compact = wire_protocol != BleConstants.WIRE_PROTOCOL_V2
+        self._start_tick_us = start_tick_us
+        self._next_packet_seq = start_packet_seq
+        if self._compact:
+            segments_per_packet = BleConstants.FAD3_COMPACT_SAMPLES_PER_PACKET
+            tick_unit = "us"
         if start_tick_ms <= 0:
             raise ValueError(f"start_tick_ms must be > 0, got {start_tick_ms}")
 
@@ -133,6 +154,10 @@ class MockEmgSource(EmgDeviceSource):
         self._pending_future_ticks: list[int] = []
         self._delayed_packets: list[tuple[int, int, bytes]] = []
         self._delivery_order = 0
+        self._pending_drop_packets = 0
+        self._pending_retransmissions: list[bytes] = []
+        self._pending_deltas: list[tuple[int, ...]] = []
+        self._pending_mixed_protocols: list[str] = []
 
     @property
     def source_kind(self) -> EmgSourceKind:
@@ -198,6 +223,8 @@ class MockEmgSource(EmgDeviceSource):
         self._pending_overlaps.clear()
         self._pending_delays.clear()
         self._pending_future_ticks.clear()
+        self._pending_retransmissions.clear()
+        self._pending_drop_packets = 0
         if self._streaming:
             self._stream_start_mono_ns = self._clock_fn()
             self._paced_samples = 0
@@ -206,6 +233,33 @@ class MockEmgSource(EmgDeviceSource):
     # ------------------------------------------------------------------
     # Programmable fault injection hooks
     # ------------------------------------------------------------------
+
+    def inject_packet_drop(self, *, count: int = 1) -> None:
+        """Drop whole future notifications while advancing both device tick and sequence."""
+        if count < 1:
+            raise ValueError("count must be positive")
+        self._pending_drop_packets += count
+
+    def inject_packet_seq_jump(self, *, skip_packets: int = 1) -> None:
+        if self.wire_protocol != BleConstants.WIRE_PROTOCOL_V3 or skip_packets < 1:
+            raise ValueError("packet sequence jumps require 0x03 and a positive skip")
+        self._next_packet_seq = (self._next_packet_seq + skip_packets) % (1 << 32)
+
+    def inject_packet_retransmission(self, *, count: int = 1) -> None:
+        if self._last_encoded_packet is None or count < 1:
+            raise ValueError("retransmission requires a preceding packet and positive count")
+        self._pending_retransmissions.extend([self._last_encoded_packet] * count)
+
+    def inject_invalid_deltas(self, deltas_us: tuple[int, ...] = (0, 0, 0, 0, 0, 0)) -> None:
+        if not self._compact or len(deltas_us) != 6:
+            raise ValueError("six compact deltas are required")
+        self._pending_deltas.append(tuple(int(d) & 65535 for d in deltas_us))
+
+    def inject_mixed_protocol(self, protocol: str) -> None:
+        if protocol not in (BleConstants.WIRE_PROTOCOL_V2, BleConstants.WIRE_PROTOCOL_V3,
+                            BleConstants.WIRE_PROTOCOL_V4) or protocol == self.wire_protocol:
+            raise ValueError("mixed protocol must name another supported protocol")
+        self._pending_mixed_protocols.append(protocol)
 
     def inject_stall(self, duration_s: float | None = None) -> None:
         """Simulate BLE notification stream stall (indefinite if duration_s is None)."""
@@ -227,8 +281,12 @@ class MockEmgSource(EmgDeviceSource):
 
     def inject_invalid_header(self, *, header_byte: int = 0xFF, count: int = 1) -> None:
         """Queue `count` FAD3 packets with a corrupted header byte (!= 0x02)."""
-        if (header_byte & 0xFF) == BleConstants.PACKET_HEADER:
-            raise ValueError("header_byte for fault injection must not equal 0x02")
+        active_header = {BleConstants.WIRE_PROTOCOL_V2: BleConstants.PACKET_HEADER_V2,
+                         BleConstants.WIRE_PROTOCOL_V3: BleConstants.PACKET_HEADER_V3,
+                         BleConstants.WIRE_PROTOCOL_V4: BleConstants.PACKET_HEADER_V4}
+        active_header = active_header[self.wire_protocol]
+        if (header_byte & 0xFF) == active_header:
+            raise ValueError("header_byte must differ from the active protocol")
         if count <= 0:
             raise ValueError("count must be > 0")
         self._pending_invalid_headers.extend([header_byte & 0xFF] * count)
@@ -243,6 +301,8 @@ class MockEmgSource(EmgDeviceSource):
 
     def inject_channel_mismatch(self, *, channel_count: int = 8, count: int = 1) -> None:
         """Queue `count` FAD3 packets whose segments declare `channel_count != 16`."""
+        if self._compact:
+            raise ValueError("Compact frames do not contain a channel-count field")
         if channel_count == BleConstants.EMG_CHANNEL_COUNT:
             raise ValueError("channel_count for fault injection must not equal 16")
         if count <= 0:
@@ -304,7 +364,8 @@ class MockEmgSource(EmgDeviceSource):
             round(jump_seconds * 1000 * self._tick_multiplier)] * count)
 
     def _has_pending_delivery_fault(self) -> bool:
-        return bool(self._pending_delays or self._delayed_packets)
+        return bool(self._pending_delays or self._delayed_packets or self._pending_drop_packets
+                    or self._pending_retransmissions)
 
     def _has_pending_packet_fault(self) -> bool:
         return bool(
@@ -314,6 +375,8 @@ class MockEmgSource(EmgDeviceSource):
             or self._pending_non_positive_ticks
             or self._pending_tick_regressions
             or self._pending_future_ticks
+            or self._pending_deltas
+            or self._pending_mixed_protocols
         )
 
     def _is_stalled(self, now_ns: int) -> bool:
@@ -348,10 +411,14 @@ class MockEmgSource(EmgDeviceSource):
         return uv
 
     def _sample_index_to_tick_ms(self, sample_index: int) -> int:
-        return (self._start_tick_ms * self._tick_multiplier
+        origin = (self._start_tick_us if self._start_tick_us is not None
+                  else self._start_tick_ms * self._tick_multiplier)
+        return (origin
                 + (sample_index * 1000 * self._tick_multiplier) // self._sample_rate_hz)
 
     def build_next_fad3_packet(self, n_segments: int | None = None) -> bytes:
+        if self._pending_retransmissions:
+            return self._pending_retransmissions.pop(0)
         packet = self._build_next_fad3_packet(n_segments)
         if self._pending_overlaps:
             prefix = self._pending_overlaps.pop(0)
@@ -363,6 +430,8 @@ class MockEmgSource(EmgDeviceSource):
     def _build_next_fad3_packet(self, n_segments: int | None = None) -> bytes:
         """Build the next big-endian FAD3 packet (including any queued fault injection)."""
         seg_count = self._segments_per_packet if n_segments is None else int(n_segments)
+        if self._compact and seg_count != 7:
+            raise ValueError("Compact protocols require exactly seven samples per packet")
         indices = np.arange(
             self._device_sample_cursor,
             self._device_sample_cursor + seg_count,
@@ -378,6 +447,9 @@ class MockEmgSource(EmgDeviceSource):
         np.rint(uv_matrix, out=uv_matrix)
         np.clip(uv_matrix, 0, 65535, out=uv_matrix)
         raw_u16_matrix = uv_matrix.astype(np.uint16)
+
+        if self._compact or self._pending_mixed_protocols:
+            return self._build_compact_packet(indices, raw_u16_matrix)
 
         if seg_count > 0 and not self._has_pending_packet_fault():
             # Still exercise the real wire encoder/decoder, without per-sample
@@ -453,10 +525,58 @@ class MockEmgSource(EmgDeviceSource):
         self._total_encoded_segments += seg_count
         return packet
 
+    def _build_compact_packet(self, indices: np.ndarray, adc: np.ndarray) -> bytes:
+        protocol = (self._pending_mixed_protocols.pop(0) if self._pending_mixed_protocols
+                    else self.wire_protocol)
+        ticks = [self._sample_index_to_tick_ms(int(i)) for i in indices]
+        if self._pending_non_positive_ticks:
+            self._pending_non_positive_ticks.pop(0)
+            ticks = [t - ticks[0] for t in ticks]
+        if self._pending_future_ticks:
+            shift = self._pending_future_ticks.pop(0)
+            ticks = [t + shift for t in ticks]
+        if self._pending_tick_regressions:
+            shift = self._pending_tick_regressions.pop(0) * self._tick_multiplier
+            ticks = [max(0, t - shift) for t in ticks]
+        if protocol == BleConstants.WIRE_PROTOCOL_V2:
+            packet = encode_fad3_packet(list(zip(ticks, adc, strict=True)))
+        else:
+            # Encode a legal skeleton then mutate wire fields to reproduce firmware
+            # overflow/zero faults, rather than weakening the public encoder checks.
+            v3 = protocol == BleConstants.WIRE_PROTOCOL_V3
+            first = ticks[0]
+            safe_deltas = [1, 2, 3, 4, 5, 6]
+            if v3:
+                packet = encode_fad3_v3_packet(self._next_packet_seq, 1, safe_deltas, adc[:7])
+            else:
+                packet = encode_fad3_v4_packet(first % BleConstants.FAD3_V4_MOD24,
+                                               safe_deltas, adc[:7])
+            buffer = bytearray(packet)
+            endian = BleConstants.FAD3_V3_ENDIAN if v3 else BleConstants.FAD3_V4_ENDIAN
+            order = "big" if endian == ">" else "little"
+            if v3:
+                buffer[5:13] = (first & ((1 << 64) - 1)).to_bytes(8, order)
+            deltas = (self._pending_deltas.pop(0) if self._pending_deltas else
+                      tuple((t - first) & 65535 for t in ticks[1:7]))
+            offset = 13 if v3 else 4
+            buffer[offset:offset + 12] = b"".join(d.to_bytes(2, order) for d in deltas)
+            packet = bytes(buffer)
+        if self._pending_invalid_headers:
+            packet = bytes([self._pending_invalid_headers.pop(0)]) + packet[1:]
+        if self._pending_truncations:
+            packet = packet[:max(0, len(packet) - self._pending_truncations.pop(0))]
+        self._next_packet_seq = (self._next_packet_seq + 1) % (1 << 32)
+        self._last_encoded_packet = packet
+        self._total_encoded_packets += 1
+        self._total_encoded_segments += len(indices)
+        return packet
+
     def _emit_single_packet_batch(self, packet_due_ns: int) -> EmgBatch | None:
         raw_packet = self.build_next_fad3_packet(self._segments_per_packet)
         packets = []
-        if self._pending_delays:
+        if self._pending_drop_packets:
+            self._pending_drop_packets -= 1
+        elif self._pending_delays:
             delay = self._pending_delays.pop(0)
             self._delivery_order += 1
             heapq.heappush(self._delayed_packets, (
@@ -485,6 +605,8 @@ class MockEmgSource(EmgDeviceSource):
             tick_unit=first.tick_unit, clock_epoch_id=first.clock_epoch_id,
             t_stream_s=np.concatenate([b.t_stream_s for b in batches]),
             anchor_eligible=EmgBatch.concatenate_anchors(batches),
+            wire_protocol=first.wire_protocol,
+            packet_seq=EmgBatch.concatenate_packet_seqs(batches),
         )
 
     def read_batch(self, timeout_s: float = 0.05) -> EmgBatch | None:

@@ -26,6 +26,87 @@ _FULL_SEGMENT_16_STRUCT = struct.Struct(">QH16H")
 _SEGMENT_DTYPE = np.dtype([("tick", ">u8"), ("channels", ">u2"), ("adc", ">u2", (16,))])
 
 _UINT64_MASK = 0xFFFFFFFFFFFFFFFF
+_PROTOCOLS = {
+    BleConstants.PACKET_HEADER_V2: BleConstants.WIRE_PROTOCOL_V2,
+    BleConstants.PACKET_HEADER_V3: BleConstants.WIRE_PROTOCOL_V3,
+    BleConstants.PACKET_HEADER_V4: BleConstants.WIRE_PROTOCOL_V4,
+}
+
+
+def _compact_dtype(header: int) -> np.dtype:
+    endian = (BleConstants.FAD3_V3_ENDIAN if header == BleConstants.PACKET_HEADER_V3
+              else BleConstants.FAD3_V4_ENDIAN)
+    prefix = ([("seq", endian + "u4"), ("first", endian + "u8")]
+              if header == BleConstants.PACKET_HEADER_V3 else [("first", "u1", (3,))])
+    return np.dtype([("header", "u1"), *prefix,
+                     ("deltas", endian + "u2", (6,)), ("adc", endian + "u2", (7, 16))])
+
+
+def _encode_compact(header: int, first: int, deltas: Sequence[int], adc: np.ndarray,
+                    packet_seq: int = 0) -> bytes:
+    deltas = [int(d) for d in deltas]
+    if len(deltas) != 6 or not all(0 < d <= 65535 for d in deltas) or any(
+        a >= b for a, b in zip(deltas, deltas[1:], strict=False)
+    ):
+        raise ValueError("Six strictly increasing uint16 deltas are required")
+    raw = np.asarray(adc)
+    if raw.shape != (7, 16) or raw.dtype.kind not in "ui" or np.any(raw > 65535):
+        raise ValueError("ADC must contain (7, 16) uint16 codes")
+    if np.any(raw < 0):
+        raise ValueError("ADC codes must be nonnegative")
+    v3 = header == BleConstants.PACKET_HEADER_V3
+    if not (0 <= first < (1 << (64 if v3 else 24))):
+        raise ValueError("First timestamp is outside the wire range")
+    if v3 and (first == 0 or first + deltas[-1] > _UINT64_MASK):
+        raise ValueError("First timestamp must be positive and deltas must not overflow uint64")
+    if not 0 <= packet_seq < (1 << 32):
+        raise ValueError("packet_seq must be uint32")
+    wire = np.zeros(1, dtype=_compact_dtype(header))
+    wire["header"] = header
+    if v3:
+        wire["seq"] = packet_seq
+        wire["first"] = first
+    else:
+        byteorder = "big" if BleConstants.FAD3_V4_ENDIAN == ">" else "little"
+        wire["first"] = list(first.to_bytes(3, byteorder))
+    wire["deltas"] = deltas
+    wire["adc"] = raw
+    return wire.tobytes()
+
+
+def _compact_times(first: int | None, deltas: Sequence[int] | None,
+                   ticks_us: Sequence[int] | None) -> tuple[int, Sequence[int]]:
+    if ticks_us is not None:
+        if first is not None or deltas is not None or len(ticks_us) != 7:
+            raise ValueError("Provide seven absolute ticks_us or first timestamp plus deltas")
+        ticks = [int(t) for t in ticks_us]
+        return ticks[0], [t - ticks[0] for t in ticks[1:]]
+    if first is None or deltas is None:
+        raise ValueError("Provide first timestamp and deltas")
+    return int(first), deltas
+
+
+def encode_fad3_v3_packet(packet_seq: int, first_tick_us: int | None = None,
+                          deltas_us: Sequence[int] | None = None,
+                          raw_adc_7x16: np.ndarray | None = None, *,
+                          ticks_us: Sequence[int] | None = None) -> bytes:
+    """Encode 0x03 using a first tick plus offsets, or seven absolute ticks_us."""
+    first, deltas = _compact_times(first_tick_us, deltas_us, ticks_us)
+    return _encode_compact(BleConstants.PACKET_HEADER_V3, first, deltas,
+                           raw_adc_7x16, packet_seq)
+
+
+def encode_fad3_v4_packet(first_tick_us_24: int | None = None,
+                          deltas_us: Sequence[int] | None = None,
+                          raw_adc_7x16: np.ndarray | None = None, *,
+                          ticks_us: Sequence[int] | None = None) -> bytes:
+    """Encode 0x04, reducing an absolute ticks_us origin to its low 24 wire bits."""
+    first, deltas = _compact_times(first_tick_us_24, deltas_us, ticks_us)
+    if ticks_us is not None:
+        if first < 0:
+            raise ValueError("Absolute ticks_us must be nonnegative")
+        first %= BleConstants.FAD3_V4_MOD24
+    return _encode_compact(BleConstants.PACKET_HEADER_V4, first, deltas, raw_adc_7x16)
 
 
 def raw_uint16_to_uv(raw: np.ndarray | Sequence[int]) -> np.ndarray:
@@ -156,16 +237,18 @@ class EmgPacketParser:
         self._source_kind = source_kind
         self._device_id = normalize_ble_device_id(device_id)
         self._sample_rate_hz = sample_rate_hz
+        self._configured_tick_unit = tick_unit
         self._tick_unit = tick_unit
         self._ticks_per_second = 1_000_000 if tick_unit == "us" else 1_000
         self._diagnostics = diagnostics if diagnostics is not None else EmgStreamDiagnostics()
         self._diagnostics.nominal_sample_rate_hz = sample_rate_hz
         self._diagnostics.tick_unit = tick_unit
-        # Kept as a constructor compatibility argument; zero is always invalid on wire.
+        # drop_invalid_tick_segments is retained for constructor compatibility.
         self._next_seq_num = 0
         self._clock_epoch_id = 0
         self._epoch_reason = "initial"
         self._epoch_open = False
+        self._locked_protocol: str | None = None
 
     @property
     def source_kind(self) -> EmgSourceKind:
@@ -197,16 +280,42 @@ class EmgPacketParser:
         self._clock_epoch_id = 0
         self._epoch_reason = "initial"
         self._epoch_open = False
+        self._unlock_protocol()
 
     def begin_clock_epoch(self, reason: str) -> None:
         if self._epoch_open:
             self._clock_epoch_id += 1
         self._epoch_open = False
         self._epoch_reason = reason
+        self._unlock_protocol()
+
+    def _unlock_protocol(self) -> None:
+        self._locked_protocol = None
+        self._diagnostics.active_wire_protocol = None
+        self._tick_unit = self._configured_tick_unit
+        self._ticks_per_second = 1_000_000 if self._tick_unit == "us" else 1000
+        self._diagnostics.tick_unit = self._tick_unit
+
+    def _lock_protocol(self, protocol: str) -> None:
+        self._locked_protocol = protocol
+        self._diagnostics.active_wire_protocol = protocol
+        self._tick_unit = (self._configured_tick_unit if protocol == BleConstants.WIRE_PROTOCOL_V2
+                           else "us")
+        self._ticks_per_second = 1_000_000 if self._tick_unit == "us" else 1000
+        self._diagnostics.tick_unit = self._tick_unit
 
     def _decoded(self, ticks: np.ndarray, raw_uv: np.ndarray,
-                 hosts: list[int], counts: list[int]) -> EmgBatch:
+                 hosts: list[int], counts: list[int], *,
+                 protocol: str = BleConstants.WIRE_PROTOCOL_V2,
+                 packet_seq: np.ndarray | None = None) -> EmgBatch:
         diag = self._diagnostics
+        # Legacy 0x02 keeps validated rows before a damaged suffix. Once those
+        # rows are emitted, their protocol must also be locked to prevent mixing.
+        self._lock_protocol(protocol)
+        counter = {BleConstants.WIRE_PROTOCOL_V2: "v2_packets",
+                   BleConstants.WIRE_PROTOCOL_V3: "v3_packets",
+                   BleConstants.WIRE_PROTOCOL_V4: "v4_packets"}[protocol]
+        setattr(diag, counter, getattr(diag, counter) + len(hosts))
         first_tick, last_tick = int(ticks[0]), int(ticks[-1])
         if diag.first_tick_raw is None:
             diag.first_tick_raw = first_tick
@@ -244,11 +353,23 @@ class EmgPacketParser:
             t_device_s=device, raw_uv=raw_uv,
             tick_ms=tick_float * 1000.0 / self._ticks_per_second,
             tick_raw=ticks, tick_unit=self._tick_unit, clock_epoch_id=self._clock_epoch_id,
+            wire_protocol=protocol, packet_seq=packet_seq,
             t_stream_s=device.copy(), _trusted=True,
         )
 
     def _fast_batch(self, packets: Sequence[tuple[int, bytes | bytearray | memoryview]],
                     ) -> EmgBatch | None:
+        if not packets:
+            return None
+        try:
+            header = memoryview(packets[0][1]).cast("B")[0]
+        except (TypeError, ValueError, IndexError):
+            return None
+        protocol = _PROTOCOLS.get(header)
+        if protocol is None or self._locked_protocol not in (None, protocol):
+            return None
+        if header != BleConstants.PACKET_HEADER_V2:
+            return self._compact_batch(packets, header)
         payloads, hosts, counts = [], [], []
         for host, packet in packets:
             try:
@@ -272,6 +393,71 @@ class EmgPacketParser:
         self._diagnostics.total_packets += len(packets)
         return self._decoded(ticks, raw_uv, hosts, counts)
 
+    def _compact_batch(self, packets: Sequence[tuple[int, bytes | bytearray | memoryview]],
+                       header: int) -> EmgBatch | None:
+        dtype = _compact_dtype(header)
+        views, hosts = [], []
+        for host, packet in packets:
+            try:
+                view = memoryview(packet).cast("B")
+            except (TypeError, ValueError):
+                return None
+            if len(view) != dtype.itemsize or view[0] != header:
+                return None
+            views.append(view)
+            hosts.append(int(host))
+        wire = np.frombuffer(views[0] if len(views) == 1 else b"".join(views), dtype=dtype)
+        deltas = wire["deltas"].astype(np.uint64)
+        if np.any(deltas[:, 0] == 0) or np.any(deltas[:, 1:] <= deltas[:, :-1]):
+            return None
+        v3 = header == BleConstants.PACKET_HEADER_V3
+        if v3:
+            first = wire["first"].astype(np.uint64)
+            if np.any(first == 0) or np.any(first > _UINT64_MASK - deltas[:, -1]):
+                return None
+            seq = np.repeat(wire["seq"].astype(np.uint32), 7)
+        else:
+            octets = wire["first"].astype(np.uint64)
+            if BleConstants.FAD3_V4_ENDIAN == "<":
+                octets = octets[:, ::-1]
+            first = (octets[:, 0] << 16) | (octets[:, 1] << 8) | octets[:, 2]
+            seq = None
+        ticks = np.empty((len(views), 7), dtype=np.uint64)
+        ticks[:, 0] = first
+        ticks[:, 1:] = first[:, None] + deltas
+        self._diagnostics.total_packets += len(packets)
+        return self._decoded(ticks.ravel(), raw_uint16_to_uv(wire["adc"].reshape(-1, 16)),
+                             hosts, [7] * len(hosts), protocol=_PROTOCOLS[header], packet_seq=seq)
+
+    def _parse_compact(self, view: memoryview, host: int) -> EmgBatch | None:
+        """Scalar reference/failure path with exactly one diagnostic per rejected frame."""
+        header = view[0]
+        v3 = header == BleConstants.PACKET_HEADER_V3
+        diag = self._diagnostics
+        expected = BleConstants.FAD3_V3_PACKET_BYTES if v3 else BleConstants.FAD3_V4_PACKET_BYTES
+        if len(view) != expected:
+            diag.truncated_segment_count += 1
+        else:
+            endian = BleConstants.FAD3_V3_ENDIAN if v3 else BleConstants.FAD3_V4_ENDIAN
+            if v3:
+                seq, first = struct.unpack_from(endian + "IQ", view, 1)
+            else:
+                first = int.from_bytes(view[1:4], "big" if endian == ">" else "little")
+            deltas = struct.unpack_from(endian + "6H", view, 13 if v3 else 4)
+            if v3 and first == 0:
+                diag.non_positive_tick_count += 1
+            elif (deltas[0] == 0 or any(a >= b for a, b in zip(deltas, deltas[1:], strict=False))
+                  or first + deltas[-1] > _UINT64_MASK):
+                diag.invalid_delta_count += 1
+            else:
+                adc = struct.unpack_from(endian + "112H", view, 25 if v3 else 16)
+                return self._decoded(np.array([first, *[first + d for d in deltas]], np.uint64),
+                                     raw_uint16_to_uv(np.array(adc).reshape(7, 16)), [host], [7],
+                                     protocol=_PROTOCOLS[header],
+                                     packet_seq=np.full(7, seq, np.uint32) if v3 else None)
+        diag.malformed_packets += 1
+        return None
+
     def _fast_packet(self, packet: bytes | bytearray | memoryview, host: int) -> EmgBatch | None:
         return self._fast_batch([(host, packet)])
 
@@ -286,11 +472,18 @@ class EmgPacketParser:
             diag.invalid_header_count += 1
             diag.malformed_packets += 1
             return None
-        if not view or view[0] != BleConstants.PACKET_HEADER:
+        if not view or view[0] not in _PROTOCOLS:
             diag.empty_packets += int(not view)
             diag.invalid_header_count += 1
             diag.malformed_packets += 1
             return None
+        protocol = _PROTOCOLS[view[0]]
+        if self._locked_protocol not in (None, protocol):
+            diag.protocol_mismatch_count += 1
+            diag.malformed_packets += 1
+            return None
+        if view[0] != BleConstants.PACKET_HEADER_V2:
+            return self._parse_compact(view, host)
         ticks, rows = [], []
         offset, malformed = 1, False
         if len(view) == 1:
@@ -356,4 +549,6 @@ class EmgPacketParser:
                         seq_start=first.seq_start, tick_unit=first.tick_unit,
                         clock_epoch_id=first.clock_epoch_id,
                         anchor_eligible=EmgBatch.concatenate_anchors(batches),
+                        wire_protocol=first.wire_protocol,
+                        packet_seq=EmgBatch.concatenate_packet_seqs(batches),
                         **arrays, _trusted=True)
