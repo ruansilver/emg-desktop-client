@@ -1259,7 +1259,7 @@ class SessionBundleWriter:
                 raise ValueError("Terminal EMG protocol audit disagrees with captured stream")
             if self._wire_protocol is not None:
                 packet = reorder_quality.get("packet_seq_quality")
-                supported = self._wire_protocol == BleConstants.WIRE_PROTOCOL_V3
+                supported = self._wire_protocol == BleConstants.WIRE_PROTOCOL_V5
                 if not isinstance(packet, dict) or packet.get("supported") is not supported:
                     raise ValueError("Terminal EMG packet sequence applicability disagrees")
                 missing = packet.get("confirmed_missing_packets")

@@ -21,10 +21,30 @@ class EmgMicroBatcher:
     @staticmethod
     def _compatible(first: EmgBatch, second: EmgBatch) -> bool:
         return (
-            (first.source_kind, first.device_id, first.clock_epoch_id, first.tick_unit,
-             first.wire_protocol, first.packet_seq is None, first.seq_end)
-            == (second.source_kind, second.device_id, second.clock_epoch_id, second.tick_unit,
-                second.wire_protocol, second.packet_seq is None, second.seq_start)
+            (
+                first.source_kind,
+                first.device_id,
+                first.clock_epoch_id,
+                first.stream_id,
+                first.tick_unit,
+                first.wire_protocol,
+                first.packet_seq is None,
+                first.slot_nums is None,
+                first.raw_adc is None,
+                first.seq_end,
+            )
+            == (
+                second.source_kind,
+                second.device_id,
+                second.clock_epoch_id,
+                second.stream_id,
+                second.tick_unit,
+                second.wire_protocol,
+                second.packet_seq is None,
+                second.slot_nums is None,
+                second.raw_adc is None,
+                second.seq_start,
+            )
         )
 
     def remaining(self, now: float) -> float:
@@ -84,11 +104,20 @@ class EmgMicroBatcher:
             arrays = {key: np.concatenate([getattr(b, key) for b in batches])
                       for key in ("t_host_mono_ns", "t_device_s", "raw_uv", "tick_ms",
                                   "tick_raw", "t_stream_s")}
-            result = EmgBatch(source_kind=first.source_kind, device_id=first.device_id,
-                              seq_start=first.seq_start, tick_unit=first.tick_unit,
-                              clock_epoch_id=first.clock_epoch_id,
-                              anchor_eligible=EmgBatch.concatenate_anchors(batches),
-                              wire_protocol=first.wire_protocol,
-                              packet_seq=EmgBatch.concatenate_packet_seqs(batches),
-                              **arrays, _trusted=True)
+            result = EmgBatch(
+                source_kind=first.source_kind,
+                device_id=first.device_id,
+                seq_start=first.seq_start,
+                tick_unit=first.tick_unit,
+                clock_epoch_id=first.clock_epoch_id,
+                anchor_eligible=EmgBatch.concatenate_anchors(batches),
+                wire_protocol=first.wire_protocol,
+                packet_seq=EmgBatch.concatenate_packet_seqs(batches),
+                stream_id=first.stream_id,
+                slot_nums=EmgBatch.concatenate_slot_nums(batches),
+                raw_adc=EmgBatch.concatenate_raw_adc(batches),
+                frame_flags=EmgBatch.concatenate_frame_flags(batches),
+                **arrays,
+                _trusted=True,
+            )
         return result

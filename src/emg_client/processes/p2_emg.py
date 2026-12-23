@@ -67,7 +67,7 @@ def build_emg_source_from_config(
     *,
     ble_adapter: BleAdapter | None = None,
     realtime_pacing: bool = True,
-    segments_per_packet: int = 10,
+    segments_per_packet: int = BleConstants.FAD3_DEFAULT_MAX_N,
     ble_transport: BleGattTransport | None = None,
 ) -> EmgDeviceSource:
     """Instantiate MockEmgSource or BleakEmgSource from top-level EmgConfig."""
@@ -80,11 +80,11 @@ def build_emg_source_from_config(
             segments_per_packet=segments_per_packet,
             realtime_pacing=realtime_pacing,
             ble_adapter=adapter,
-            tick_unit=emg_cfg.tick_unit,
+            tick_unit="us",
         )
     if emg_cfg.source_kind == "ble":
         device_id = emg_cfg.target_device_id or "AA:BB:CC:DD:EE:01"
-        ble_cfg = BleDeviceConfig(sampling_rate=emg_cfg.sample_rate_hz, tick_unit=emg_cfg.tick_unit)
+        ble_cfg = BleDeviceConfig(sampling_rate=emg_cfg.sample_rate_hz, tick_unit="us")
         return BleakEmgSource(
             device_id=device_id,
             sample_rate_hz=emg_cfg.sample_rate_hz,
@@ -119,7 +119,7 @@ class P2EmgRuntime:
         read_timeout_sec: float = 0.005,
         idle_cmd_timeout_sec: float = 0.02,
         realtime_mock_pacing: bool = True,
-        segments_per_packet: int = 10,
+        segments_per_packet: int = BleConstants.FAD3_DEFAULT_MAX_N,
         pid: int | None = None,
     ) -> None:
         self._config = config
@@ -298,7 +298,8 @@ class P2EmgRuntime:
             "wire_protocol": reorder_quality["wire_protocol"],
             "effective_tick_unit": reorder_quality["effective_tick_unit"],
             "packet_seq_quality": reorder_quality["packet_seq_quality"],
-            "wrap24_rollover_count": reorder_quality["wrap24_rollover_count"],
+            "slot_value_conflicts": reorder_quality["slot_value_conflicts"],
+            "confirmed_missing_slots": reorder_quality["confirmed_missing_slots"],
             "data_accounting": asdict(self.data_accounting),
             "sample_accounting": asdict(self.sample_accounting),
             "standardized_rows": self.standardized_accounting.enqueued,

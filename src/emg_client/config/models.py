@@ -111,7 +111,7 @@ class EmgConfig:
     channels: int = 16
     target_device_id: str | None = None
     bluez_adapter: str | None = None
-    tick_unit: str = "ms"
+    tick_unit: str = "us"
     bandpass_low_hz: float = 20.0
     bandpass_high_hz: float = 200.0
     bandpass_order: int = 4
@@ -126,7 +126,7 @@ class EmgConfig:
     resampler: EmgResamplerConfig = field(default_factory=EmgResamplerConfig)
     segment_reset_mode: str = "steady_init"
     rate_window_seconds: float = 0.5
-    reorder_window_seconds: float = 1.0
+    reorder_window_seconds: float = 0.15
     warmup_seconds: float | None = None
     comb_exclude_highcut_edge: bool = True
 
@@ -141,12 +141,10 @@ class EmgConfig:
 
     @property
     def reorder_dedup_supported(self) -> bool:
-        return self.tick_unit == "us" or self.sample_rate_hz <= 1000
+        return True
 
     @property
     def reorder_mode(self) -> str:
-        if not self.reorder_dedup_supported:
-            return "bypassed_coarse_ms_high_rate"
         return "active" if self.reorder_window_seconds > 0 else "zero_delay_dedup"
 
     @property
@@ -161,8 +159,8 @@ class EmgConfig:
             or not re.fullmatch(r"hci\d+", self.bluez_adapter)
         ):
             raise ConfigValidationError("emg.bluez_adapter must be null or an hciN name")
-        if self.tick_unit not in ("ms", "us"):
-            raise ConfigValidationError("emg.tick_unit must be ms or us")
+        if self.tick_unit != "us":
+            raise ConfigValidationError("emg.tick_unit must be 'us' for pure V5 protocol")
         if self.source_kind not in VALID_EMG_SOURCES:
             raise ConfigValidationError(
                 f"Invalid emg.source_kind={self.source_kind!r}; expected one of {VALID_EMG_SOURCES}"
@@ -179,8 +177,8 @@ class EmgConfig:
             raise ConfigValidationError(f"emg.channels must be 16, got {self.channels}")
         if (type(self.reorder_window_seconds) not in (int, float)
                 or not math.isfinite(self.reorder_window_seconds)
-                or not 0.0 <= self.reorder_window_seconds <= 5.0):
-            raise ConfigValidationError("emg.reorder_window_seconds must be finite in [0.0, 5.0]")
+                or not 0.0 <= self.reorder_window_seconds <= 0.5):
+            raise ConfigValidationError("emg.reorder_window_seconds must be finite in [0.0, 0.5]")
         self.resampler.validate(self.sample_rate_hz)
         if self.segment_reset_mode not in ("steady_init", "zero"):
             raise ConfigValidationError("Invalid emg.segment_reset_mode")

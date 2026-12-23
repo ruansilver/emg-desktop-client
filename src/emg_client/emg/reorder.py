@@ -1,21 +1,51 @@
-"""Bounded, epoch-local EMG deduplication and event-time resequencing.
+"""Pure V5 (0x05) gap-only bounded EMG resequencing (DEC-017) and independent MARK tail drain.
 
-Wire ticks and watermarks remain integers. Slab storage is never exposed to
-consumers; returned batches own their arrays and can outlive slot reuse.
+Zero 24-bit/32-bit wrap or coarse-ms bypass paths. Contiguous slots pass through with
+0 ms wait; only exposed missing-slot gaps wait up to `reorder_window_seconds` (default
+0.15 s, range [0.0, 0.5] s), anchored to the earliest callback `recv_host_ns` that exposed
+the gap and never extended by later packets. Confirmed gaps emit compact `SlotGapInterval`
+records without allocating memory proportional to gap length.
 """
+
 from __future__ import annotations
 
 import heapq
 import math
 from collections import deque
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 
 import numpy as np
 
 from emg_client.config.models import EmgConfig
-from emg_client.emg.contracts import BleConstants, EmgBatch
+from emg_client.emg.contracts import BleConstants, EmgBatch, SlotGapInterval
 
 _MOD32 = 1 << 32
+
+
+@dataclass(slots=True)
+class _BufferedSlot:
+    slot: int
+    tick_raw: int
+    recv_host_ns: int
+    raw_uv: np.ndarray
+    raw_adc: np.ndarray | None
+    packet_seq: int | None
+    frame_flags: int
+    anchor_eligible: bool
+
+
+@dataclass(slots=True)
+class MarkDrainState:
+    """Independent MARK(RECORD_END) tail-drain state decoupled from the 150 ms reorder window."""
+
+    active: bool = False
+    stream_id: int | None = None
+    start_slot: int | None = None
+    end_slot: int | None = None
+    deadline_ns: int | None = None
+    pending_device_samples: int = 0
+    completed: bool = False
+    timed_out: bool = False
 
 
 @dataclass(slots=True)
@@ -30,12 +60,12 @@ class EmgReorderDiagnostics:
     duplicate_skipped_count: int = 0
     pre_session_filtered_count: int = 0
     late_dropped_count: int = 0
+    wrong_stream_dropped_count: int = 0
+    slot_value_conflicts: int = 0
     buffer_overflow_evicted_count: int = 0
-    future_outlier_dropped_count: int = 0
+    confirmed_missing_slots: int = 0
+    settled_gap_count: int = 0
     max_backfill_lateness_ms: float = 0.0
-    wrap32_rollover_count: int = 0
-    wrap24_rollover_count: int = 0
-    wrap24_silence_epoch_breaks: int = 0
     emitted_samples: int = 0
     clock_epochs: list[dict] = field(default_factory=list)
 
@@ -45,15 +75,11 @@ class ReorderPushResult:
     batches: list[EmgBatch]
     accepted_unique_count: int
     arrival_host_ns: int
+    settled_gaps: tuple[SlotGapInterval, ...] = ()
 
 
 class PacketSeqTracker:
-    """Settle sequence gaps only once a received successor's window has closed.
-
-    Pending entries scale with the time window, never with the size of a sequence
-    jump. A bounded recent set recognizes retransmissions after commitment; arrivals
-    older than that history cannot reopen a confirmed gap.
-    """
+    """Bounded per-stream V5 packet_seq loss/reorder/duplicate tracker."""
 
     def __init__(self, history_capacity: int = 4096) -> None:
         self.history_capacity = history_capacity
@@ -75,7 +101,7 @@ class PacketSeqTracker:
     def pending_packets(self) -> int:
         return len(self._pending)
 
-    def observe(self, raw_seq: int, first_tick: int, *, window_closed: bool = False) -> None:
+    def observe(self, raw_seq: int, first_slot: int, *, window_closed: bool = False) -> None:
         if self.tracking_overflow_count:
             return
         if self._max_seq is None:
@@ -83,16 +109,18 @@ class PacketSeqTracker:
             self._max_seq = self._next_seq = self._first_seq = seq
             self.first_packet_seq = raw_seq
         else:
-            seq = self._max_seq + (raw_seq - self._max_seq % _MOD32 + _MOD32 // 2
-                                   ) % _MOD32 - _MOD32 // 2
+            seq = (
+                self._max_seq
+                + (raw_seq - self._max_seq % _MOD32 + _MOD32 // 2) % _MOD32
+                - _MOD32 // 2
+            )
         if seq in self._pending_seqs or seq in self._recent:
             self.duplicate_packets_count += 1
             return
+        assert self._first_seq is not None and self._next_seq is not None
         if seq < self._first_seq or seq < self._next_seq or window_closed:
             return
         if len(self._pending) >= self.history_capacity:
-            # A pathological sequence stream must not grow memory or manufacture
-            # exact loss claims after evidence has been discarded.
             self.tracking_overflow_count += 1
             self._pending.clear()
             self._pending_seqs.clear()
@@ -102,14 +130,16 @@ class PacketSeqTracker:
         if seq >= self._max_seq:
             self._max_seq = seq
             self.last_packet_seq = raw_seq
-        heapq.heappush(self._pending, (seq, first_tick))
+        heapq.heappush(self._pending, (seq, first_slot))
         self._pending_seqs.add(seq)
 
-    def settle(self, watermark: int | None = None, *, flush: bool = False) -> None:
-        while self._pending and (flush or (watermark is not None
-                                           and self._pending[0][1] <= watermark)):
+    def settle(self, next_expected_slot: int | None = None, *, flush: bool = False) -> None:
+        while self._pending and (
+            flush or (next_expected_slot is not None and self._pending[0][1] < next_expected_slot)
+        ):
             seq, _ = heapq.heappop(self._pending)
             self._pending_seqs.remove(seq)
+            assert self._next_seq is not None
             self.confirmed_missing_packets += max(0, seq - self._next_seq)
             self._next_seq = seq + 1
             self._recent.add(seq)
@@ -118,77 +148,238 @@ class PacketSeqTracker:
             self._recent.remove(self._recent_order.popleft())
 
     def snapshot(self) -> dict:
-        return {"supported": True,
-                "confirmed_missing_packets": (None if self.tracking_overflow_count else
-                                              self.confirmed_missing_packets),
-                "tracking_complete": not self.tracking_overflow_count,
-                "tracking_overflow_count": self.tracking_overflow_count,
-                "duplicate_packets_count": self.duplicate_packets_count,
-                "recovered_out_of_order_packets": self.recovered_out_of_order_packets,
-                "first_packet_seq": self.first_packet_seq, "last_packet_seq": self.last_packet_seq}
+        return {
+            "supported": True,
+            "confirmed_missing_packets": (
+                None if self.tracking_overflow_count else self.confirmed_missing_packets
+            ),
+            "tracking_complete": not self.tracking_overflow_count,
+            "tracking_overflow_count": self.tracking_overflow_count,
+            "duplicate_packets_count": self.duplicate_packets_count,
+            "recovered_out_of_order_packets": self.recovered_out_of_order_packets,
+            "first_packet_seq": self.first_packet_seq,
+            "last_packet_seq": self.last_packet_seq,
+        }
+
+
+def slice_batch_by_slot_range(
+    batch: EmgBatch,
+    *,
+    start_slot: int | None = None,
+    end_slot: int | None = None,
+) -> tuple[EmgBatch | None, EmgBatch | None]:
+    """Split a V5 EmgBatch cleanly by half-open slot range [start_slot, end_slot).
+
+    Returns (in_range_batch, after_end_batch). Slots < start_slot are excluded.
+    """
+    if batch.sample_count == 0 or batch.slot_nums is None:
+        return None, None
+    slots = batch.slot_nums
+    in_mask = np.ones(batch.sample_count, dtype=np.bool_)
+    if start_slot is not None:
+        in_mask &= slots >= start_slot
+    if end_slot is not None:
+        in_mask &= slots < end_slot
+    after_mask = (slots >= end_slot) if end_slot is not None else np.zeros(
+        batch.sample_count, dtype=np.bool_
+    )
+
+    def _take(mask: np.ndarray) -> EmgBatch | None:
+        idx = np.flatnonzero(mask)
+        if idx.size == 0:
+            return None
+        return EmgBatch(
+            source_kind=batch.source_kind,
+            device_id=batch.device_id,
+            seq_start=batch.seq_start + int(idx[0]),
+            t_host_mono_ns=batch.t_host_mono_ns[idx].copy(),
+            t_device_s=batch.t_device_s[idx].copy(),
+            raw_uv=batch.raw_uv[idx].copy(),
+            tick_ms=None if batch.tick_ms is None else batch.tick_ms[idx].copy(),
+            filtered_uv=None if batch.filtered_uv is None else batch.filtered_uv[idx].copy(),
+            tick_raw=None if batch.tick_raw is None else batch.tick_raw[idx].copy(),
+            tick_unit=batch.tick_unit,
+            clock_epoch_id=batch.clock_epoch_id,
+            t_stream_s=None if batch.t_stream_s is None else batch.t_stream_s[idx].copy(),
+            anchor_eligible=(
+                None if batch.anchor_eligible is None else batch.anchor_eligible[idx].copy()
+            ),
+            packet_seq=None if batch.packet_seq is None else batch.packet_seq[idx].copy(),
+            wire_protocol=batch.wire_protocol,
+            stream_id=batch.stream_id,
+            slot_nums=batch.slot_nums[idx].copy(),
+            raw_adc=None if batch.raw_adc is None else batch.raw_adc[idx].copy(),
+            frame_flags=None if batch.frame_flags is None else batch.frame_flags[idx].copy(),
+            _trusted=True,
+        )
+
+    return _take(in_mask), _take(after_mask)
+
+
+def _validate_reorder_window(window_seconds: float) -> float:
+    if (
+        isinstance(window_seconds, bool)
+        or not isinstance(window_seconds, (int, float))
+        or not math.isfinite(window_seconds)
+    ):
+        raise ValueError(f"reorder_window_seconds must be a finite number, got {window_seconds!r}")
+    val = float(window_seconds)
+    if not (BleConstants.REORDER_WINDOW_MIN_S <= val <= BleConstants.REORDER_WINDOW_MAX_S):
+        raise ValueError(
+            f"reorder_window_seconds must be in "
+            f"[{BleConstants.REORDER_WINDOW_MIN_S}, {BleConstants.REORDER_WINDOW_MAX_S}] s, "
+            f"got {val}"
+        )
+    return val
 
 
 class EmgReorderBuffer:
-    def __init__(self, config: EmgConfig, *, session_start_tick_floor: int | None = None,
-                 session_start_clock_epoch_id: int | None = None) -> None:
-        config.validate()
+    """DEC-017 gap-only V5 slot resequencer with 0 ms contiguous pass-through & MARK drain."""
+
+    def __init__(
+        self,
+        config: EmgConfig | None = None,
+        *,
+        sample_rate_hz: int | None = None,
+        reorder_window_seconds: float | None = None,
+        session_start_slot_floor: int | None = None,
+        session_start_tick_floor: int | None = None,
+        session_start_clock_epoch_id: int | None = None,
+        initial_expected_slot: int | None = None,
+        max_buffered_slots: int | None = None,
+    ) -> None:
+        if config is not None:
+            config.validate()
+            resolved_rate = config.sample_rate_hz if sample_rate_hz is None else int(sample_rate_hz)
+            resolved_window = (
+                config.reorder_window_seconds
+                if reorder_window_seconds is None
+                else reorder_window_seconds
+            )
+        else:
+            resolved_rate = (
+                BleConstants.DEFAULT_SAMPLE_RATE_HZ
+                if sample_rate_hz is None
+                else int(sample_rate_hz)
+            )
+            resolved_window = (
+                BleConstants.REORDER_WINDOW_DEFAULT_S
+                if reorder_window_seconds is None
+                else reorder_window_seconds
+            )
+
+        if session_start_slot_floor is not None and (
+            type(session_start_slot_floor) is not int or session_start_slot_floor < 0
+        ):
+            raise ValueError("session_start_slot_floor must be a nonnegative integer")
         if session_start_tick_floor is not None and (
             type(session_start_tick_floor) is not int or session_start_tick_floor < 0
         ):
-            raise ValueError("session_start_tick_floor must be a nonnegative unwrapped integer")
-        self.sample_rate_hz = config.sample_rate_hz
-        self._config = config
-        self.tick_unit = config.tick_unit
-        self.window_seconds = float(config.reorder_window_seconds)
-        self.mode = config.reorder_mode
-        self._tps = 1_000_000 if self.tick_unit == "us" else 1000
-        # ceil ensures a nonintegral configured tick never shortens the window.
-        self._window_ticks = math.ceil(self.window_seconds * self._tps)
-        self._future_margin_ticks = math.ceil(max(5.0, 2 * self.window_seconds) * self._tps)
-        self._wrap_guard = 30 * self._tps
-        expected = math.ceil(self.sample_rate_hz * max(self.window_seconds, 0.25))
-        self.capacity = max(256, math.ceil(expected * 2.5) + 128)
-        self.history_capacity = min(65536, max(4096, math.ceil(
-            self.sample_rate_hz * max(2.0, 2 * self.window_seconds))))
-        self._raw_uv = np.empty((self.capacity, 16), dtype=np.float64)
-        self._tick_raw = np.empty(self.capacity, dtype=np.uint64)
-        self._host_ns = np.empty(self.capacity, dtype=np.int64)
-        self._packet_seq = np.empty(self.capacity, dtype=np.uint32)
-        self._anchor_eligible = np.empty(self.capacity, dtype=np.bool_)
-        self._free_slots = deque(range(self.capacity))
-        self._active_slots: dict[int, int] = {}
-        self._heap: list[tuple[int, int]] = []
+            raise ValueError("session_start_tick_floor must be a nonnegative integer")
+        if initial_expected_slot is not None and (
+            type(initial_expected_slot) is not int or initial_expected_slot < 0
+        ):
+            raise ValueError("initial_expected_slot must be a nonnegative integer")
+
+        self.sample_rate_hz = resolved_rate
+        self.tick_unit = "us"
+        self.window_seconds = _validate_reorder_window(resolved_window)
+        self._window_ns = round(self.window_seconds * 1_000_000_000)
+        self.mode = "active" if self.window_seconds > 0.0 else "zero_delay_dedup"
+
+        default_cap = max(
+            1024, math.ceil(self.sample_rate_hz * max(self.window_seconds, 0.5) * 4.0)
+        )
+        self.capacity = (
+            default_cap if max_buffered_slots is None else max(16, int(max_buffered_slots))
+        )
+        self.history_capacity = min(
+            65536, max(4096, math.ceil(self.sample_rate_hz * max(2.0, 4.0 * self.window_seconds)))
+        )
+
+        self._buffered: dict[int, _BufferedSlot] = {}
+        self._slot_heap: list[int] = []
         self._recent_emitted: set[int] = set()
         self._recent_order: deque[int] = deque()
         self.diagnostics = EmgReorderDiagnostics(self.window_seconds, self.mode, self.capacity)
-        self._floor = session_start_tick_floor
-        self._floor_epoch: int | None = session_start_clock_epoch_id
+
+        self._slot_floor = session_start_slot_floor
+        self._tick_floor = session_start_tick_floor
+        self._floor_epoch = session_start_clock_epoch_id
+        self._configured_initial_slot = initial_expected_slot
+
+        self._identity: tuple[str, str] | None = None
         self._epoch: int | None = None
         self._source_epoch: int | None = None
-        self._wire_protocol: str | None = None
+        self._stream_id: int | None = None
+        self._retired_streams: set[tuple[int, int]] = set()
         self._epoch_reason = "initial"
+
         self._packet_tracker: PacketSeqTracker | None = None
-        self._packet_totals = {"confirmed_missing_packets": 0, "duplicate_packets_count": 0,
-                               "recovered_out_of_order_packets": 0, "tracking_overflow_count": 0}
-        self._packet_seq_supported = False
-        self._identity: tuple[str, str] | None = None
+        self._packet_totals = {
+            "confirmed_missing_packets": 0,
+            "duplicate_packets_count": 0,
+            "recovered_out_of_order_packets": 0,
+            "tracking_overflow_count": 0,
+        }
+
         self._next_seq = 0
         self._last_stream: float | None = None
         self._last_frontier_stream: float | None = None
         self._last_frontier_host: int | None = None
         self._arrival_host = 0
-        self._clear_epoch()
+        self._settled_gaps_history: list[SlotGapInterval] = []
+
+        self._mark_drain = MarkDrainState()
+        self._clear_stream_state()
+
+    def _clear_stream_state(self) -> None:
+        self._buffered.clear()
+        self._slot_heap.clear()
+        self._recent_emitted.clear()
+        self._recent_order.clear()
+        self._next_expected_slot: int | None = None
+        self._max_seen_slot: int | None = None
+        self._max_seen_tick: int | None = None
+        self._frontier_host: int | None = None
+        self._gap_exposed_host_ns: int | None = None
+        self._gap_deadline_ns: int | None = None
+        self._first_frontier: tuple[int, int] | None = None
+        self._origin_tick: int | None = None
+        self._origin_stream = 0.0
+        self._epoch_previous_tail = self._last_stream
 
     @property
     def pending_samples(self) -> int:
-        return len(self._heap)
+        return len(self._buffered)
+
+    @property
+    def next_expected_slot(self) -> int | None:
+        return self._next_expected_slot
+
+    @property
+    def active_stream_id(self) -> int | None:
+        return self._stream_id
+
+    @property
+    def gap_deadline_ns(self) -> int | None:
+        return self._gap_deadline_ns
+
+    @property
+    def gap_exposed_host_ns(self) -> int | None:
+        return self._gap_exposed_host_ns
 
     @property
     def max_seen_tick(self) -> int | None:
-        """Unwrapped frontier suitable for the next session's start floor."""
-        if self._max_seen is not None:
-            return self._max_seen
-        return self._floor if self._epoch is None or self._epoch == self._floor_epoch else None
+        if self._max_seen_tick is not None:
+            return self._max_seen_tick
+        return self._tick_floor if self._epoch is None or self._epoch == self._floor_epoch else None
+
+    @property
+    def max_seen_slot(self) -> int | None:
+        if self._max_seen_slot is not None:
+            return self._max_seen_slot
+        return self._slot_floor if self._epoch is None or self._epoch == self._floor_epoch else None
 
     @property
     def clock_epoch_id(self) -> int | None:
@@ -196,361 +387,744 @@ class EmgReorderBuffer:
 
     @property
     def source_epoch_id(self) -> int | None:
-        """Source identity for cutover floors, independent of silence-induced epochs."""
         return self._source_epoch if self._source_epoch is not None else self._floor_epoch
 
-    def diagnostics_snapshot(self, *, full_audit: bool = True) -> dict:
-        result = {key: getattr(self.diagnostics, key) for key in
-                  self.diagnostics.__dataclass_fields__ if key != "clock_epochs"}
-        if full_audit:
-            result["clock_epochs"] = [dict(epoch) for epoch in self.diagnostics.clock_epochs]
-        result["pending_samples"] = self.pending_samples
-        result["wire_protocol"] = self._wire_protocol
-        result["effective_tick_unit"] = self.tick_unit
-        result["packet_seq_quality"] = self.packet_seq_quality()
-        result["packet_seq_supported"] = self._packet_seq_supported
-        result["confirmed_missing_packets"] = (
-            result["packet_seq_quality"]["confirmed_missing_packets"])
-        result["dedup_supported"] = self.mode != "bypassed_coarse_ms_high_rate"
-        result["limited_reason"] = (
-            "millisecond ticks cannot distinguish multiple samples per millisecond"
-            if self.mode == "bypassed_coarse_ms_high_rate" else None)
-        return result
+    @property
+    def mark_drain_state(self) -> MarkDrainState:
+        return self._mark_drain
+
+    @property
+    def settled_gaps(self) -> tuple[SlotGapInterval, ...]:
+        return tuple(self._settled_gaps_history)
+
+    # ------------------------------------------------------------------
+    # Independent MARK(RECORD_START / RECORD_END) Tail Drain Control
+    # ------------------------------------------------------------------
+
+    def begin_mark_record_start(self, stream_id: int, start_slot: int) -> None:
+        """Record MARK(RECORD_START) boundary [start_slot, ...) for active stream."""
+        self._mark_drain = MarkDrainState(
+            active=False,
+            stream_id=int(stream_id),
+            start_slot=int(start_slot),
+            end_slot=None,
+            deadline_ns=None,
+            pending_device_samples=0,
+            completed=False,
+            timed_out=False,
+        )
+
+    def begin_mark_record_end(
+        self,
+        stream_id: int,
+        end_slot: int,
+        now_host_ns: int,
+        *,
+        pending_device_samples: int = 0,
+        drain_timeout_s: float = BleConstants.MARK_DRAIN_MAX_S,
+    ) -> int:
+        """Arm independent tail-drain deadline for MARK(RECORD_END), decoupled from 150 ms window.
+
+        Returns the computed `mark_drain_deadline_ns`.
+        """
+        clamped_s = max(0.0, min(float(drain_timeout_s), BleConstants.MARK_DRAIN_MAX_S))
+        deadline_ns = int(now_host_ns) + round(clamped_s * 1_000_000_000)
+        start_slot = (
+            self._mark_drain.start_slot if self._mark_drain.stream_id == int(stream_id) else None
+        )
+        already_reached = (
+            self._stream_id == int(stream_id)
+            and self._next_expected_slot is not None
+            and self._next_expected_slot >= int(end_slot)
+        )
+        self._mark_drain = MarkDrainState(
+            active=not already_reached,
+            stream_id=int(stream_id),
+            start_slot=start_slot,
+            end_slot=int(end_slot),
+            deadline_ns=deadline_ns,
+            pending_device_samples=max(0, int(pending_device_samples)),
+            completed=already_reached,
+            timed_out=False,
+        )
+        return deadline_ns
+
+    def complete_mark_drain_from_device_empty(
+        self, now_host_ns: int
+    ) -> tuple[list[EmgBatch], tuple[SlotGapInterval, ...]]:
+        """Settle remaining tail < S_end once device GET_STATS confirms 0 pending samples."""
+        if not self._mark_drain.active:
+            return [], ()
+        return self._finish_mark_drain(int(now_host_ns), timed_out=False)
+
+    def is_mark_drain_complete(self, now_host_ns: int | None = None) -> bool:
+        """Return True when MARK(RECORD_END) has drained to S_end or reached mark_drain_deadline."""
+        md = self._mark_drain
+        if not md.active:
+            return md.completed
+        if (
+            md.end_slot is not None
+            and self._stream_id == md.stream_id
+            and self._next_expected_slot is not None
+            and self._next_expected_slot >= md.end_slot
+        ):
+            md.active = False
+            md.completed = True
+            md.timed_out = False
+            return True
+        if now_host_ns is not None and md.deadline_ns is not None and now_host_ns >= md.deadline_ns:
+            return True
+        return False
+
+    def _effective_gap_deadline_ns(self) -> int | None:
+        if self._gap_deadline_ns is None:
+            return None
+        md = self._mark_drain
+        if (
+            md.active
+            and md.end_slot is not None
+            and md.deadline_ns is not None
+            and self._stream_id == md.stream_id
+            and self._next_expected_slot is not None
+            and self._next_expected_slot < md.end_slot
+        ):
+            # P0-7 fix: never truncate missing slots before S_end at the 150 ms reorder window.
+            return max(self._gap_deadline_ns, md.deadline_ns)
+        return self._gap_deadline_ns
+
+    def _check_mark_drain_reached(self) -> None:
+        md = self._mark_drain
+        if (
+            md.active
+            and md.end_slot is not None
+            and self._stream_id == md.stream_id
+            and self._next_expected_slot is not None
+            and self._next_expected_slot >= md.end_slot
+        ):
+            md.active = False
+            md.completed = True
+            md.timed_out = False
+
+    def _finish_mark_drain(
+        self, now_host_ns: int, *, timed_out: bool
+    ) -> tuple[list[EmgBatch], tuple[SlotGapInterval, ...]]:
+        md = self._mark_drain
+        ready: list[EmgBatch] = []
+        gaps: list[SlotGapInterval] = []
+        if not md.active or md.end_slot is None:
+            return ready, ()
+        target_end = md.end_slot
+        # Release any buffered slots < target_end in slot order, recording missing gaps compactly.
+        while self._slot_heap and self._slot_heap[0] < target_end:
+            first_buf = self._slot_heap[0]
+            if self._next_expected_slot is not None and first_buf > self._next_expected_slot:
+                gap = self._record_gap(
+                    self._next_expected_slot,
+                    first_buf,
+                    now_host_ns,
+                    reason="mark_drain_timeout" if timed_out else "mark_drain_device_empty",
+                )
+                gaps.append(gap)
+                self._next_expected_slot = first_buf
+            emitted = self._emit_contiguous_prefix()
+            if emitted is not None:
+                ready.append(emitted)
+        # If next_expected_slot is still < target_end, record trailing missing range up to S_end.
+        if self._next_expected_slot is not None and self._next_expected_slot < target_end:
+            gap = self._record_gap(
+                self._next_expected_slot,
+                target_end,
+                now_host_ns,
+                reason="mark_drain_timeout" if timed_out else "mark_drain_device_empty",
+            )
+            gaps.append(gap)
+            self._next_expected_slot = target_end
+        md.active = False
+        md.completed = True
+        md.timed_out = timed_out
+        # Release any contiguous preview samples starting at/after target_end immediately.
+        emitted = self._emit_contiguous_prefix()
+        if emitted is not None:
+            ready.append(emitted)
+        self._refresh_gap_timer()
+        return ready, tuple(gaps)
+
+    # ------------------------------------------------------------------
+    # Diagnostics & PacketSeq Snapshots
+    # ------------------------------------------------------------------
 
     def packet_seq_quality(self) -> dict:
-        current = (self._packet_tracker.snapshot() if self._packet_tracker else
-                   {"supported": False, "confirmed_missing_packets": None,
-                    "duplicate_packets_count": 0, "recovered_out_of_order_packets": 0,
-                    "first_packet_seq": None, "last_packet_seq": None,
-                    "tracking_complete": True, "tracking_overflow_count": 0})
-        current["supported"] = self._packet_seq_supported
-        if self._packet_seq_supported:
-            for name, total in self._packet_totals.items():
-                current[name] = total + (current[name] or 0)
-            if current["tracking_overflow_count"]:
-                current["confirmed_missing_packets"] = None
-                current["tracking_complete"] = False
+        current = (
+            self._packet_tracker.snapshot()
+            if self._packet_tracker
+            else {
+                "supported": True,
+                "confirmed_missing_packets": 0,
+                "duplicate_packets_count": 0,
+                "recovered_out_of_order_packets": 0,
+                "first_packet_seq": None,
+                "last_packet_seq": None,
+                "tracking_complete": True,
+                "tracking_overflow_count": 0,
+            }
+        )
+        for name, total in self._packet_totals.items():
+            current[name] = total + (current[name] or 0)
+        if current["tracking_overflow_count"]:
+            current["confirmed_missing_packets"] = None
+            current["tracking_complete"] = False
         return current
 
-    def _begin_epoch(self, source_epoch: int, protocol: str | None, reason: str) -> None:
+    def diagnostics_snapshot(self, *, full_audit: bool = True) -> dict:
+        result = {
+            key: getattr(self.diagnostics, key)
+            for key in self.diagnostics.__dataclass_fields__
+            if key != "clock_epochs"
+        }
+        if full_audit:
+            result["clock_epochs"] = [dict(epoch) for epoch in self.diagnostics.clock_epochs]
+            result["settled_gaps"] = [
+                {
+                    "stream_id": g.stream_id,
+                    "start_slot": g.start_slot,
+                    "end_slot": g.end_slot,
+                    "missing_count": g.missing_count,
+                    "settled_host_ns": g.settled_host_ns,
+                    "reason": g.reason,
+                }
+                for g in self._settled_gaps_history
+            ]
+        result["pending_samples"] = self.pending_samples
+        result["next_expected_slot"] = self._next_expected_slot
+        result["active_stream_id"] = self._stream_id
+        result["wire_protocol"] = BleConstants.WIRE_PROTOCOL_V5
+        result["effective_tick_unit"] = "us"
+        result["packet_seq_quality"] = self.packet_seq_quality()
+        result["packet_seq_supported"] = True
+        result["confirmed_missing_packets"] = result["packet_seq_quality"][
+            "confirmed_missing_packets"
+        ]
+        result["dedup_supported"] = True
+        result["limited_reason"] = None
+        result["unique_valid_slots_accepted"] = self.diagnostics.unique_samples_accepted
+        result["duplicate_slots_dropped"] = self.diagnostics.duplicate_skipped_count
+        result["late_slots_dropped"] = self.diagnostics.late_dropped_count
+        return result
+
+    # ------------------------------------------------------------------
+    # Internal Epoch, Gap Settlement, and Prefix Emission
+    # ------------------------------------------------------------------
+
+    def _begin_stream_epoch(self, source_epoch: int, stream_id: int, reason: str) -> None:
         if self._packet_tracker is not None:
             if self.diagnostics.clock_epochs:
                 self.diagnostics.clock_epochs[-1]["packet_seq_quality"] = (
-                    self._packet_tracker.snapshot())
+                    self._packet_tracker.snapshot()
+                )
             for name in self._packet_totals:
                 self._packet_totals[name] += getattr(self._packet_tracker, name)
-        self._clear_epoch()
+        if self._source_epoch is not None and self._stream_id is not None:
+            self._retired_streams.add((self._source_epoch, self._stream_id))
+        self._clear_stream_state()
         if self._epoch is None and self._floor_epoch is None:
             self._floor_epoch = source_epoch
         self._epoch = source_epoch if self._epoch is None else max(self._epoch + 1, source_epoch)
         self._source_epoch = source_epoch
-        self._wire_protocol = protocol
+        self._stream_id = stream_id
         self._epoch_reason = reason
-        self._packet_tracker = (PacketSeqTracker(self.history_capacity)
-                                if protocol == BleConstants.WIRE_PROTOCOL_V3 else None)
-        self._packet_seq_supported = self._packet_tracker is not None
-        if self._floor_epoch == self._epoch and self._floor is not None:
-            modulus = (BleConstants.FAD3_V4_MOD24 if protocol == BleConstants.WIRE_PROTOCOL_V4
-                       else _MOD32)
-            self._wrap_offset = self._floor // modulus * modulus
+        self._packet_tracker = PacketSeqTracker(self.history_capacity)
+        if self._configured_initial_slot is not None and len(self.diagnostics.clock_epochs) == 0:
+            self._next_expected_slot = self._configured_initial_slot
 
-    def _clear_epoch(self) -> None:
-        self._max_seen: int | None = None
-        self._frontier_host: int | None = None
-        self._last_emitted: int | None = None
-        self._watermark: int | None = None
-        self._first_frontier: tuple[int, int] | None = None
-        self._origin_tick: int | None = None
-        self._origin_stream = 0.0
-        self._epoch_previous_tail = self._last_stream
-        self._wrap_offset = 0
-        self._wide_timer = False
-        self._recent_emitted.clear()
-        self._recent_order.clear()
-
-    @staticmethod
-    def _slot_key(unwrapped_tick: int) -> int:
-        """Single key seam for a future firmware sample sequence field."""
-        return unwrapped_tick
-
-    def _unwrap(self, raw: int) -> int:
-        reference = self._max_seen
-        if reference is None and self._floor_epoch == self._epoch:
-            reference = self._floor
-        if self._wire_protocol == BleConstants.WIRE_PROTOCOL_V4:
-            if reference is None:
-                return raw
-            modulus = BleConstants.FAD3_V4_MOD24
-            return reference + (raw - reference % modulus + modulus // 2) % modulus - modulus // 2
-        if raw >= _MOD32 or self._wide_timer or reference is None:
-            return raw
-        offset = (reference // _MOD32) * _MOD32
-        low = reference % _MOD32
-        if low >= _MOD32 - self._wrap_guard and raw <= self._wrap_guard:
-            return offset + _MOD32 + raw
-        if offset and low <= self._wrap_guard and raw >= _MOD32 - self._wrap_guard:
-            return offset - _MOD32 + raw
-        return offset + raw
-
-    def _advance_watermark(self, now_host_ns: int) -> None:
-        if self._max_seen is None or self._frontier_host is None:
-            return
-        elapsed_ticks = max(0, now_host_ns - self._frontier_host) * self._tps // 1_000_000_000
-        candidate = self._max_seen + elapsed_ticks - self._window_ticks
-        if self.mode == "zero_delay_dedup":
-            candidate = self._max_seen
-        self._watermark = candidate if self._watermark is None else max(self._watermark, candidate)
-
-    def _remember(self, keys: list[int]) -> None:
-        for key in keys:
-            self._recent_emitted.add(key)
-            self._recent_order.append(key)
+    def _remember_emitted(self, slots: list[int]) -> None:
+        for slot in slots:
+            self._recent_emitted.add(slot)
+            self._recent_order.append(slot)
         while len(self._recent_order) > self.history_capacity:
             self._recent_emitted.remove(self._recent_order.popleft())
 
-    def _emit(self, keys: list[int], ticks: np.ndarray, hosts: np.ndarray,
-              uv: np.ndarray, anchors: np.ndarray,
-              packet_seq: np.ndarray | None = None) -> EmgBatch:
-        assert self._first_frontier is not None and self._identity is not None
-        assert self._origin_tick is not None
+    def _record_gap(
+        self, start_slot: int, end_slot: int, settled_host_ns: int, *, reason: str
+    ) -> SlotGapInterval:
+        gap = SlotGapInterval(
+            stream_id=self._stream_id or 0,
+            start_slot=start_slot,
+            end_slot=end_slot,
+            settled_host_ns=settled_host_ns,
+            reason=reason,
+        )
+        self._settled_gaps_history.append(gap)
+        self.diagnostics.confirmed_missing_slots += gap.missing_count
+        self.diagnostics.settled_gap_count += 1
+        return gap
+
+    def _emit_entries(self, entries: list[_BufferedSlot]) -> EmgBatch:
+        assert self._identity is not None
+        first_entry = entries[0]
+        if self._origin_tick is None:
+            self._first_frontier = (first_entry.tick_raw, first_entry.recv_host_ns)
+            self._origin_tick = first_entry.tick_raw
+            self._origin_stream = (
+                first_entry.tick_raw / 1_000_000.0
+                if first_entry.tick_raw < (1 << 53)
+                else 0.0
+            )
+            if (
+                self._last_frontier_stream is not None
+                and self._last_frontier_host is not None
+            ):
+                gap_s = max(
+                    1.0 / self.sample_rate_hz,
+                    (first_entry.recv_host_ns - self._last_frontier_host) / 1_000_000_000.0,
+                )
+                self._origin_stream = self._last_frontier_stream + gap_s
+            if self._epoch_previous_tail is not None:
+                self._origin_stream = max(
+                    self._origin_stream,
+                    self._epoch_previous_tail + 1.0 / self.sample_rate_hz,
+                )
+
         if not self.diagnostics.clock_epochs or (
             self.diagnostics.clock_epochs[-1]["epoch_id"] != self._epoch
         ):
-            first_tick, first_host = self._first_frontier
-            self.diagnostics.clock_epochs.append({
-                "epoch_id": self._epoch, "source_epoch_id": self._source_epoch,
-                "reason": self._epoch_reason, "wire_protocol": self._wire_protocol,
-                "reorder_mode": self.mode,
-                "seq_start": self._next_seq,
-                "first_tick_raw": int(ticks[0]), "tick_unit": self.tick_unit,
-                "first_host_mono_ns": first_host, "frontier_unwrapped_tick": first_tick,
-                "device_origin_tick": self._origin_tick, "stream_origin_s": self._origin_stream,
-                "stream_offset_s": self._origin_stream - self._origin_tick / self._tps,
-                "mapping": "integer tick delta from origin; frontier host gap between epochs",
-            })
-        stream = (np.asarray([key - self._origin_tick for key in keys], dtype=np.float64)
-                  / self._tps + self._origin_stream)
-        device = np.asarray(keys, dtype=np.float64) / self._tps
-        result = EmgBatch(
-            source_kind=self._identity[0], device_id=self._identity[1], seq_start=self._next_seq,
-            t_host_mono_ns=hosts, t_device_s=device, raw_uv=uv,
-            tick_raw=ticks, tick_ms=ticks.astype(np.float64) * 1000 / self._tps,
-            tick_unit=self.tick_unit, clock_epoch_id=self._epoch, t_stream_s=stream,
-            anchor_eligible=anchors, wire_protocol=self._wire_protocol,
-            packet_seq=packet_seq, _trusted=True,
+            assert self._first_frontier is not None
+            f_tick, f_host = self._first_frontier
+            self.diagnostics.clock_epochs.append(
+                {
+                    "epoch_id": self._epoch,
+                    "source_epoch_id": self._source_epoch,
+                    "stream_id": self._stream_id,
+                    "reason": self._epoch_reason,
+                    "wire_protocol": BleConstants.WIRE_PROTOCOL_V5,
+                    "reorder_mode": self.mode,
+                    "seq_start": self._next_seq,
+                    "first_slot": first_entry.slot,
+                    "first_tick_raw": first_entry.tick_raw,
+                    "tick_unit": "us",
+                    "first_host_mono_ns": f_host,
+                    "frontier_unwrapped_tick": f_tick,
+                    "device_origin_tick": self._origin_tick,
+                    "stream_origin_s": self._origin_stream,
+                    "stream_offset_s": self._origin_stream - self._origin_tick / 1_000_000.0,
+                    "mapping": "V5 64-bit device microsecond delta from stream origin",
+                }
+            )
+
+        n = len(entries)
+        slots_list = [e.slot for e in entries]
+        ticks_list = [e.tick_raw for e in entries]
+        ticks_u64 = np.array(ticks_list, dtype=np.uint64)
+        hosts_i64 = np.array([e.recv_host_ns for e in entries], dtype=np.int64)
+        raw_uv = np.vstack([e.raw_uv for e in entries]).astype(np.float64, copy=False)
+        anchors = np.array([e.anchor_eligible for e in entries], dtype=np.bool_)
+        slots_u32 = np.array(slots_list, dtype=np.uint32)
+        flags_u8 = np.array([e.frame_flags for e in entries], dtype=np.uint8)
+        has_pseq = entries[0].packet_seq is not None
+        pseq_u32 = (
+            np.array([e.packet_seq or 0 for e in entries], dtype=np.uint32)
+            if has_pseq
+            else None
         )
-        self._next_seq += len(keys)
-        self.diagnostics.emitted_samples += len(keys)
-        self._last_emitted = keys[-1]
-        self._last_stream = float(stream[-1])
+        has_adc = entries[0].raw_adc is not None
+        raw_adc = (
+            np.vstack([e.raw_adc for e in entries if e.raw_adc is not None]).astype(
+                np.uint16, copy=False
+            )
+            if has_adc
+            else None
+        )
+
+        stream_s = (
+            np.array([t - self._origin_tick for t in ticks_list], dtype=np.float64) / 1_000_000.0
+            + self._origin_stream
+        )
+        device_s = np.array(ticks_list, dtype=np.float64) / 1_000_000.0
+
+        assert self._epoch is not None
+        result = EmgBatch(
+            source_kind=self._identity[0],
+            device_id=self._identity[1],
+            seq_start=self._next_seq,
+            t_host_mono_ns=hosts_i64,
+            t_device_s=device_s,
+            raw_uv=raw_uv,
+            tick_ms=device_s * 1000.0,
+            tick_raw=ticks_u64,
+            tick_unit="us",
+            clock_epoch_id=self._epoch,
+            t_stream_s=stream_s,
+            anchor_eligible=anchors,
+            wire_protocol=BleConstants.WIRE_PROTOCOL_V5,
+            packet_seq=pseq_u32,
+            stream_id=self._stream_id,
+            slot_nums=slots_u32,
+            raw_adc=raw_adc,
+            frame_flags=flags_u8,
+            _trusted=True,
+        )
+        self._next_seq += n
+        self.diagnostics.emitted_samples += n
+        self._last_stream = float(stream_s[-1])
         eligible = np.flatnonzero(anchors)
         if eligible.size:
-            i = int(eligible[-1])
-            self._last_frontier_stream = float(stream[i])
-            self._last_frontier_host = int(hosts[i])
-        if self.mode != "bypassed_coarse_ms_high_rate":
-            self._remember(keys)
+            idx = int(eligible[-1])
+            self._last_frontier_stream = float(stream_s[idx])
+            self._last_frontier_host = int(hosts_i64[idx])
+        self._remember_emitted(slots_list)
         return result
 
-    def _drain(self, watermark: int | None = None, *, count: int | None = None) -> list[EmgBatch]:
-        keys, slots = [], []
-        while self._heap and (watermark is None or self._heap[0][0] <= watermark):
-            key, slot = heapq.heappop(self._heap)
-            keys.append(key)
-            slots.append(slot)
-            del self._active_slots[key]
-            if count is not None and len(keys) >= count:
+    def _emit_contiguous_prefix(self) -> EmgBatch | None:
+        if self._next_expected_slot is None:
+            return None
+        entries: list[_BufferedSlot] = []
+        while self._slot_heap and self._slot_heap[0] == self._next_expected_slot:
+            slot = heapq.heappop(self._slot_heap)
+            entry = self._buffered.pop(slot)
+            entries.append(entry)
+            self._next_expected_slot += 1
+        if not entries:
+            return None
+        if self._packet_tracker is not None:
+            self._packet_tracker.settle(self._next_expected_slot)
+        self._check_mark_drain_reached()
+        return self._emit_entries(entries)
+
+    def _refresh_gap_timer(self) -> None:
+        """Maintain gap deadline: clear if empty; arm once at earliest exposing recv_host_ns."""
+        if not self._slot_heap:
+            self._gap_exposed_host_ns = None
+            self._gap_deadline_ns = None
+            return
+        if self._gap_deadline_ns is None:
+            min_recv_ns = min(e.recv_host_ns for e in self._buffered.values())
+            self._gap_exposed_host_ns = min_recv_ns
+            self._gap_deadline_ns = min_recv_ns + self._window_ns
+
+    def _settle_expired_gaps(
+        self, ref_host_ns: int
+    ) -> tuple[list[EmgBatch], list[SlotGapInterval]]:
+        ready: list[EmgBatch] = []
+        gaps: list[SlotGapInterval] = []
+        while self._slot_heap and self._next_expected_slot is not None:
+            self._refresh_gap_timer()
+            eff_deadline = self._effective_gap_deadline_ns()
+            if eff_deadline is None or ref_host_ns < eff_deadline:
                 break
-        if not slots:
-            return []
-        indices = np.asarray(slots, dtype=np.intp)
-        batch = self._emit(keys, self._tick_raw[indices], self._host_ns[indices],
-                           self._raw_uv[indices], self._anchor_eligible[indices],
-                           self._packet_seq[indices] if self._packet_tracker else None)
-        self._free_slots.extend(slots)
-        return [batch]
+            first_buf = self._slot_heap[0]
+            if first_buf > self._next_expected_slot:
+                gap = self._record_gap(
+                    self._next_expected_slot,
+                    first_buf,
+                    ref_host_ns,
+                    reason="zero_window" if self._window_ns == 0 else "reorder_timeout",
+                )
+                gaps.append(gap)
+                self._next_expected_slot = first_buf
+            emitted = self._emit_contiguous_prefix()
+            if emitted is not None:
+                ready.append(emitted)
+            # Clear timer so any subsequent gap starts fresh from its own earliest exposing packet
+            self._gap_exposed_host_ns = None
+            self._gap_deadline_ns = None
+            self._refresh_gap_timer()
+        return ready, gaps
+
+    def _evict_for_capacity(
+        self, ref_host_ns: int
+    ) -> tuple[list[EmgBatch], list[SlotGapInterval]]:
+        ready: list[EmgBatch] = []
+        gaps: list[SlotGapInterval] = []
+        if not self._slot_heap or self._next_expected_slot is None:
+            return ready, gaps
+        self.diagnostics.buffer_overflow_evicted_count += 1
+        first_buf = self._slot_heap[0]
+        if first_buf > self._next_expected_slot:
+            gaps.append(
+                self._record_gap(
+                    self._next_expected_slot,
+                    first_buf,
+                    ref_host_ns,
+                    reason="buffer_capacity_eviction",
+                )
+            )
+            self._next_expected_slot = first_buf
+        emitted = self._emit_contiguous_prefix()
+        if emitted is not None:
+            ready.append(emitted)
+        self._gap_exposed_host_ns = None
+        self._gap_deadline_ns = None
+        self._refresh_gap_timer()
+        return ready, gaps
+
+    # ------------------------------------------------------------------
+    # Public API: push / pop_due / flush_all
+    # ------------------------------------------------------------------
 
     def pop_due(self, now_host_ns: int) -> list[EmgBatch]:
-        self._advance_watermark(int(now_host_ns))
-        if self._packet_tracker is not None:
-            self._packet_tracker.settle(self._watermark)
-        return [] if self._watermark is None else self._drain(self._watermark)
+        """Settle any gap whose deadline <= now_host_ns (respecting independent MARK drain)."""
+        now_ns = int(now_host_ns)
+        ready, _ = self.pop_due_with_gaps(now_ns)
+        return ready
+
+    def pop_due_with_gaps(
+        self, now_host_ns: int
+    ) -> tuple[list[EmgBatch], tuple[SlotGapInterval, ...]]:
+        """Settle due gaps and return (emitted_batches, settled_gaps)."""
+        now_ns = int(now_host_ns)
+        ready: list[EmgBatch] = []
+        gaps: list[SlotGapInterval] = []
+
+        # Check independent MARK(RECORD_END) deadline expiry
+        md = self._mark_drain
+        if md.active and md.deadline_ns is not None and now_ns >= md.deadline_ns:
+            md_batches, md_gaps = self._finish_mark_drain(now_ns, timed_out=True)
+            ready.extend(md_batches)
+            gaps.extend(md_gaps)
+
+        exp_batches, exp_gaps = self._settle_expired_gaps(now_ns)
+        ready.extend(exp_batches)
+        gaps.extend(exp_gaps)
+        return ready, tuple(gaps)
 
     def flush_all(self) -> list[EmgBatch]:
+        """Drain all remaining buffered slots in slot order, settling intermediate gaps."""
+        ready, _ = self.flush_all_with_gaps()
+        return ready
+
+    def flush_all_with_gaps(self) -> tuple[list[EmgBatch], tuple[SlotGapInterval, ...]]:
+        ready: list[EmgBatch] = []
+        gaps: list[SlotGapInterval] = []
+        while self._slot_heap:
+            first_buf = self._slot_heap[0]
+            if self._next_expected_slot is None:
+                self._next_expected_slot = first_buf
+            elif first_buf > self._next_expected_slot:
+                gaps.append(
+                    self._record_gap(
+                        self._next_expected_slot,
+                        first_buf,
+                        self._arrival_host,
+                        reason="flush",
+                    )
+                )
+                self._next_expected_slot = first_buf
+            emitted = self._emit_contiguous_prefix()
+            if emitted is not None:
+                ready.append(emitted)
+        self._gap_exposed_host_ns = None
+        self._gap_deadline_ns = None
         if self._packet_tracker is not None:
             self._packet_tracker.settle(flush=True)
-        return self._drain()
+        return ready, tuple(gaps)
 
     def push(self, batch: EmgBatch, now_host_ns: int) -> ReorderPushResult:
-        """Accept rows and release due output.
+        """Accept a decoded V5 EmgBatch, immediately passing contiguous slots with 0 ms wait.
 
-        When draining multiple queued batches, pass each batch's latest arrival
-        as now_host_ns; call pop_due(real_now) only after the source queue is empty.
-        Otherwise real_now would close the window ahead of already received rows.
+        Expiry checks during packet ingestion use each packet's original callback
+        `recv_host_ns` (preventing P2 dequeue lag from causing false late drops).
         """
         identity = (batch.source_kind, batch.device_id)
         if self._identity is not None and self._identity != identity:
-            raise ValueError("Reorder buffer cannot mix sources, devices or tick units")
+            raise ValueError("Reorder buffer cannot mix sources or devices")
         self._identity = identity
-        self._arrival_host = max(self._arrival_host, int(now_host_ns))
+        now_ns = int(now_host_ns)
+        self._arrival_host = max(self._arrival_host, now_ns)
+
         ready: list[EmgBatch] = []
+        gaps: list[SlotGapInterval] = []
         accepted_before = self.diagnostics.unique_samples_accepted
-        if not batch.sample_count:
-            return ReorderPushResult(self.pop_due(now_host_ns), 0, self._arrival_host)
+
+        if batch.sample_count == 0:
+            due_batches, due_gaps = self.pop_due_with_gaps(now_ns)
+            return ReorderPushResult(due_batches, 0, self._arrival_host, due_gaps)
+
+        if batch.wire_protocol not in (None, BleConstants.WIRE_PROTOCOL_V5):
+            raise ValueError(
+                f"V5 EmgReorderBuffer rejects non-V5 wire_protocol={batch.wire_protocol!r}"
+            )
+        if batch.tick_unit != "us":
+            raise ValueError(
+                f"V5 EmgReorderBuffer requires tick_unit='us', got {batch.tick_unit!r}"
+            )
+
+        stream_id = batch.stream_id if batch.stream_id is not None else 1
         if self._source_epoch is not None and batch.clock_epoch_id < self._source_epoch:
             self.diagnostics.late_dropped_count += batch.sample_count
-            return ReorderPushResult(self.pop_due(now_host_ns), 0, self._arrival_host)
-        if self._source_epoch != batch.clock_epoch_id:
-            ready.extend(self.flush_all())
-            # Drain using the old scale before a reconnect changes protocol units.
-            # Keep the sequence, host anchoring and cumulative audit across epochs.
-            self.tick_unit = batch.tick_unit
-            self.mode = replace(self._config, tick_unit=batch.tick_unit).reorder_mode
-            self.diagnostics.reorder_mode = self.mode
-            self._tps = 1_000_000 if self.tick_unit == "us" else 1000
-            self._window_ticks = math.ceil(self.window_seconds * self._tps)
-            self._future_margin_ticks = math.ceil(max(5., 2 * self.window_seconds) * self._tps)
-            self._wrap_guard = 30 * self._tps
-            self._begin_epoch(batch.clock_epoch_id, batch.wire_protocol,
-                              "initial" if self._epoch is None else "source_epoch_changed")
-        elif batch.wire_protocol != self._wire_protocol:
-            raise ValueError("Reorder buffer cannot mix wire protocols in one source epoch")
-        if batch.tick_unit != self.tick_unit:
-            raise ValueError("Reorder buffer cannot mix tick units within a source epoch")
-        compact = batch.wire_protocol in (BleConstants.WIRE_PROTOCOL_V3,
-                                           BleConstants.WIRE_PROTOCOL_V4)
-        if compact and batch.sample_count % 7:
-            raise ValueError("Compact wire input must contain complete seven-sample packets")
-        if batch.wire_protocol == BleConstants.WIRE_PROTOCOL_V3 and batch.packet_seq is None:
-            raise ValueError("0x03 wire input requires packet_seq")
-        v4 = batch.wire_protocol == BleConstants.WIRE_PROTOCOL_V4
-        packet_base = 0
-        packet_first_raw = 0
-        # Advance by each row's arrival, not the dequeue time: notifications already
-        # waiting in the source queue must still be able to fill their original window.
-        previous_host = None
-        for i, raw in enumerate(batch.tick_raw.tolist()):
-            host = int(batch.t_host_mono_ns[i])
-            if compact and i % 7 == 0:
-                if (v4 and self._frontier_host is not None
-                        and host - self._frontier_host >= round(
-                            BleConstants.FAD3_V4_EPOCH_BREAK_SILENCE_S * 1e9)):
-                    ready.extend(self.flush_all())
-                    self.diagnostics.wrap24_silence_epoch_breaks += 1
-                    self._begin_epoch(batch.clock_epoch_id, batch.wire_protocol,
-                                      "wrap24_long_silence_break")
-                packet_first_raw = raw
-                packet_base = self._unwrap(raw)
-            if self.mode != "bypassed_coarse_ms_high_rate":
-                self._advance_watermark(host)
-                if host != previous_host:
-                    ready.extend(self.pop_due(host))
-            previous_host = host
-            key = self._slot_key(packet_base + raw - packet_first_raw if v4 else self._unwrap(raw))
-            d = self.diagnostics
-            if key < 0:
-                d.late_dropped_count += 1
-                continue
-            if self._floor_epoch == self._epoch and self._floor is not None and key <= self._floor:
-                d.pre_session_filtered_count += 1
-                continue
-            if self._max_seen is not None:
-                elapsed = max(0, host - self._frontier_host) * self._tps // 1_000_000_000
-                if key - self._max_seen > elapsed + self._future_margin_ticks:
-                    d.future_outlier_dropped_count += 1
+            self.diagnostics.wrong_stream_dropped_count += batch.sample_count
+            due_batches, due_gaps = self.pop_due_with_gaps(now_ns)
+            return ReorderPushResult(due_batches, 0, self._arrival_host, due_gaps)
+        if (batch.clock_epoch_id, stream_id) in self._retired_streams:
+            self.diagnostics.wrong_stream_dropped_count += batch.sample_count
+            self.diagnostics.late_dropped_count += batch.sample_count
+            due_batches, due_gaps = self.pop_due_with_gaps(now_ns)
+            return ReorderPushResult(due_batches, 0, self._arrival_host, due_gaps)
+
+        if self._source_epoch != batch.clock_epoch_id or self._stream_id != stream_id:
+            flushed_b, flushed_g = self.flush_all_with_gaps()
+            ready.extend(flushed_b)
+            gaps.extend(flushed_g)
+            reason = (
+                "initial"
+                if self._epoch is None
+                else (
+                    "source_epoch_changed"
+                    if self._source_epoch != batch.clock_epoch_id
+                    else "stream_id_changed"
+                )
+            )
+            self._begin_stream_epoch(batch.clock_epoch_id, stream_id, reason)
+
+        if batch.slot_nums is None:
+            raise ValueError(
+                "V5 EmgReorderBuffer requires EmgBatch.slot_nums (uint32 slot indices)"
+            )
+
+        slots_list = batch.slot_nums.tolist()
+        ticks_list = (
+            batch.tick_raw.tolist() if batch.tick_raw is not None else [0] * batch.sample_count
+        )
+        hosts_list = batch.t_host_mono_ns.tolist()
+        pseq_list = batch.packet_seq.tolist() if batch.packet_seq is not None else None
+        flags_list = (
+            batch.frame_flags.tolist()
+            if batch.frame_flags is not None
+            else [0] * batch.sample_count
+        )
+
+        # Group contiguous rows belonging to the same callback packet (same host_ns & packet_seq)
+        # so gap expiry is evaluated at each packet's original callback arrival timestamp.
+        n = batch.sample_count
+        idx = 0
+        while idx < n:
+            pkt_host = int(hosts_list[idx])
+            pkt_pseq = None if pseq_list is None else int(pseq_list[idx])
+            end = idx + 1
+            while end < n and int(hosts_list[end]) == pkt_host and (
+                pseq_list is None or int(pseq_list[end]) == pkt_pseq
+            ):
+                end += 1
+
+            # 1. Settle any already-expired gap BEFORE ingesting a packet whose callback
+            # arrived at or after the deadline (but never expire ahead of an earlier packet!).
+            exp_b, exp_g = self._settle_expired_gaps(pkt_host)
+            ready.extend(exp_b)
+            gaps.extend(exp_g)
+
+            # Observe packet_seq once per packet
+            if self._packet_tracker is not None and pkt_pseq is not None:
+                first_pkt_slot = int(slots_list[idx])
+                closed = (
+                    self._next_expected_slot is not None
+                    and first_pkt_slot < self._next_expected_slot
+                )
+                self._packet_tracker.observe(pkt_pseq, first_pkt_slot, window_closed=closed)
+
+            # 2. Ingest every slot in this packet
+            for i in range(idx, end):
+                slot = int(slots_list[i])
+                tick_raw = int(ticks_list[i])
+                d = self.diagnostics
+
+                if (
+                    self._floor_epoch == self._epoch
+                    and (
+                        (self._slot_floor is not None and slot <= self._slot_floor)
+                        or (self._tick_floor is not None and tick_raw <= self._tick_floor)
+                    )
+                ):
+                    d.pre_session_filtered_count += 1
                     continue
-            if self._packet_tracker is not None and i % 7 == 0:
-                self._packet_tracker.observe(int(batch.packet_seq[i]), key, window_closed=(
-                    self._watermark is not None and self._max_seen is not None
-                    and key <= min(self._watermark, self._max_seen)))
-            if self.mode != "bypassed_coarse_ms_high_rate":
-                if key in self._active_slots or key in self._recent_emitted:
+
+                if self._next_expected_slot is None:
+                    self._next_expected_slot = slot
+
+                # Check slot < next_expected_slot -> duplicate vs late
+                if slot < self._next_expected_slot:
+                    if slot in self._recent_emitted:
+                        d.duplicate_skipped_count += 1
+                    else:
+                        d.late_dropped_count += 1
+                    continue
+
+                # Check duplicate already buffered -> detect ADC value conflict, keep first-arrived
+                existing = self._buffered.get(slot)
+                if existing is not None:
                     d.duplicate_skipped_count += 1
+                    incoming_adc = None if batch.raw_adc is None else batch.raw_adc[i]
+                    if existing.raw_adc is not None and incoming_adc is not None:
+                        if not np.array_equal(existing.raw_adc, incoming_adc):
+                            d.slot_value_conflicts += 1
+                    elif not np.array_equal(existing.raw_uv, batch.raw_uv[i]):
+                        d.slot_value_conflicts += 1
                     continue
-                cutoff = self._last_emitted
-                # The watermark closes empty slots too, even if no row was emitted there.
-                if (self._watermark is not None and self._max_seen is not None
-                        and key <= self._max_seen):
-                    cutoff = self._watermark if cutoff is None else max(cutoff, self._watermark)
-                if cutoff is not None and key <= cutoff:
-                    d.late_dropped_count += 1
-                    continue
-            elif self._last_emitted is not None and key < self._last_emitted:
-                # Coarse ticks cannot deduplicate, but regressions cannot form an ordered stream.
-                d.late_dropped_count += 1
-                continue
-            if (self._origin_tick is not None and self._epoch_previous_tail is not None
-                    and self._origin_stream + (key - self._origin_tick) / self._tps
-                    <= self._epoch_previous_tail):
-                # An epoch-local late row must not move the new frontier anchor to
-                # make room across a previous epoch's already committed timeline.
-                d.late_dropped_count += 1
-                continue
-            frontier = self._max_seen is None or key > self._max_seen
-            if frontier:
-                if self._first_frontier is None:
-                    self._first_frontier = (key, host)
-                    self._origin_tick = key
-                    # Subtract integer ticks before converting to seconds, preserving
-                    # microsecond spacing even for uint64 timers beyond float precision.
-                    self._origin_stream = key / self._tps if key < (1 << 53) else 0.0
-                    if (self._last_frontier_stream is not None
-                            and self._last_frontier_host is not None):
-                        gap = max(1 / self.sample_rate_hz,
-                                  (host - self._last_frontier_host) / 1e9)
-                        self._origin_stream = self._last_frontier_stream + gap
-                    if self._epoch_previous_tail is not None:
-                        self._origin_stream = max(
-                            self._origin_stream,
-                            self._epoch_previous_tail + 1 / self.sample_rate_hz)
-                if v4:
-                    modulus = BleConstants.FAD3_V4_MOD24
-                    # First packet may start in the high region; only crossings count.
-                    previous_cycle = (self._max_seen if self._max_seen is not None
-                                      else packet_base) // modulus
-                    d.wrap24_rollover_count += max(0, key // modulus - previous_cycle)
-                elif raw >= _MOD32:
-                    self._wide_timer = True
-                elif key // _MOD32 > self._wrap_offset // _MOD32:
-                    d.wrap32_rollover_count += key // _MOD32 - self._wrap_offset // _MOD32
-                    self._wrap_offset = key - raw
-                self._max_seen = key
-                self._frontier_host = host if self._frontier_host is None else max(
-                    self._frontier_host, host)
-                d.frontier_samples_count += 1
-            elif self.mode != "bypassed_coarse_ms_high_rate":
-                d.backfilled_samples_count += 1
-                d.max_backfill_lateness_ms = max(
-                    d.max_backfill_lateness_ms, (self._max_seen - key) * 1000 / self._tps)
-            d.unique_samples_accepted += 1
-            if self.mode == "bypassed_coarse_ms_high_rate":
-                # No deduplication or delay. Equal ms buckets remain intact for _MillisecondTicks.
-                ready.append(self._emit([key], np.array([key if v4 else raw], dtype=np.uint64),
-                                        batch.t_host_mono_ns[i:i+1].copy(),
-                                        batch.raw_uv[i:i+1].copy(), np.array([frontier]),
-                                        None if batch.packet_seq is None else
-                                        batch.packet_seq[i:i+1].copy()))
-                continue
-            if not self._free_slots:
-                d.buffer_overflow_evicted_count += 1
-                if key < self._heap[0][0]:
-                    ready.append(self._emit([key], np.array([key if v4 else raw], dtype=np.uint64),
-                                            batch.t_host_mono_ns[i:i+1].copy(),
-                                            batch.raw_uv[i:i+1].copy(), np.array([frontier]),
-                                            None if batch.packet_seq is None else
-                                            batch.packet_seq[i:i+1].copy()))
-                    continue
-                ready.extend(self._drain(count=1))
-            slot = self._free_slots.popleft()
-            self._raw_uv[slot] = batch.raw_uv[i]
-            self._tick_raw[slot] = key if v4 else raw
-            if batch.packet_seq is not None:
-                self._packet_seq[slot] = batch.packet_seq[i]
-            self._host_ns[slot] = host
-            self._anchor_eligible[slot] = frontier
-            self._active_slots[key] = slot
-            heapq.heappush(self._heap, (key, slot))
-            d.peak_occupancy_samples = max(d.peak_occupancy_samples, self.pending_samples)
-        ready.extend(self.pop_due(now_host_ns))
-        return ReorderPushResult(ready, self.diagnostics.unique_samples_accepted - accepted_before,
-                                 self._arrival_host)
+
+                # Ensure bounded buffer capacity (evict oldest gap/slot if pathological burst)
+                if len(self._buffered) >= self.capacity:
+                    ev_b, ev_g = self._evict_for_capacity(pkt_host)
+                    ready.extend(ev_b)
+                    gaps.extend(ev_g)
+                    if slot < self._next_expected_slot:
+                        d.late_dropped_count += 1
+                        continue
+
+                frontier = self._max_seen_slot is None or slot > self._max_seen_slot
+                if frontier:
+                    self._max_seen_slot = slot
+                    self._max_seen_tick = (
+                        tick_raw
+                        if self._max_seen_tick is None
+                        else max(self._max_seen_tick, tick_raw)
+                    )
+                    self._frontier_host = (
+                        pkt_host
+                        if self._frontier_host is None
+                        else max(self._frontier_host, pkt_host)
+                    )
+                    d.frontier_samples_count += 1
+                else:
+                    d.backfilled_samples_count += 1
+                    assert self._max_seen_slot is not None
+                    lateness_ms = (self._max_seen_slot - slot) * 1000.0 / self.sample_rate_hz
+                    d.max_backfill_lateness_ms = max(d.max_backfill_lateness_ms, lateness_ms)
+
+                d.unique_samples_accepted += 1
+                entry = _BufferedSlot(
+                    slot=slot,
+                    tick_raw=tick_raw,
+                    recv_host_ns=pkt_host,
+                    raw_uv=batch.raw_uv[i].copy(),
+                    raw_adc=None if batch.raw_adc is None else batch.raw_adc[i].copy(),
+                    packet_seq=pkt_pseq,
+                    frame_flags=int(flags_list[i]),
+                    anchor_eligible=frontier,
+                )
+                self._buffered[slot] = entry
+                heapq.heappush(self._slot_heap, slot)
+                d.peak_occupancy_samples = max(d.peak_occupancy_samples, len(self._buffered))
+
+            # 3. Immediately release longest contiguous prefix (0 ms wait!)
+            emitted = self._emit_contiguous_prefix()
+            if emitted is not None:
+                ready.append(emitted)
+
+            # 4. Arm gap deadline if a gap is now exposed (never extend existing deadline!)
+            self._refresh_gap_timer()
+
+            # 5. If window is 0.0 s (or deadline already reached at pkt_host), settle immediately
+            exp_b2, exp_g2 = self._settle_expired_gaps(pkt_host)
+            ready.extend(exp_b2)
+            gaps.extend(exp_g2)
+
+            idx = end
+
+        # Final idle-time settlement against caller's `now_host_ns`
+        due_batches, due_gaps = self.pop_due_with_gaps(now_ns)
+        ready.extend(due_batches)
+        gaps.extend(due_gaps)
+
+        return ReorderPushResult(
+            batches=ready,
+            accepted_unique_count=self.diagnostics.unique_samples_accepted - accepted_before,
+            arrival_host_ns=self._arrival_host,
+            settled_gaps=tuple(gaps),
+        )

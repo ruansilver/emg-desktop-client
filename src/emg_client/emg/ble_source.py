@@ -1,12 +1,15 @@
-"""Cross-platform BleakEmgSource with 2-phase GATT handshake, persistent link, and watchdog."""
+"""Pure V5 (0x05) BleakEmgSource with FAD0 capability verification, serialized idempotent
+FAD1/FAD2 control plane (QUERY_TXN), minimal-callback FAD3 ingress metering, and
+pure-V5 SimulatedBleGattTransport.
+"""
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import queue
 import re
+import struct
 import threading
 import time
 from abc import ABC, abstractmethod
@@ -19,13 +22,68 @@ from typing import Any
 from emg_client.emg.contracts import (
     BleConstants,
     BleDeviceConfig,
-    BleGattCommandBuilder,
     EmgBatch,
     EmgSourceKind,
     EmgStreamDiagnostics,
+    V5CapFlags,
+    V5ClockProbeResponse,
+    V5ClockProbeSample,
+    V5DeviceInfo,
+    V5DeviceStatsSnapshot,
+    V5ErrCode,
+    V5ErrorResponse,
+    V5Fad0Capabilities,
+    V5GetStatsPageResponse,
+    V5HwState,
+    V5InfoPageResponse,
+    V5MarkKind,
+    V5MarkResponse,
+    V5Opcode,
+    V5SetConfigResponse,
+    V5StartStreamResponse,
+    V5StatsPage0,
+    V5StatsPage1,
+    V5StatsPage2,
+    V5StopStreamResponse,
+    rate_hz_to_v5_code,
     validate_sample_rate_hz,
 )
-from emg_client.emg.parser import EmgPacketParser, SegmentInput, encode_fad3_packet
+from emg_client.emg.parser import (
+    EmgPacketParser,
+    V5ControlResponse,
+    decode_ctrl_req,
+    decode_fad0,
+    decode_fad2_response,
+    encode_clock_probe_req,
+    encode_clock_probe_resp,
+    encode_error_resp,
+    encode_fad0,
+    encode_fad3_v5_packet,
+    encode_get_info_page_req,
+    encode_get_stats_req,
+    encode_get_stats_resp,
+    encode_info_page_resp,
+    encode_mark_req,
+    encode_mark_resp,
+    encode_query_txn_req,
+    encode_set_config_req,
+    encode_set_config_resp,
+    encode_start_stream_req,
+    encode_start_stream_resp,
+    encode_stop_stream_req,
+    encode_stop_stream_resp,
+    pack_stats_page0,
+    pack_stats_page1,
+    pack_stats_page2,
+    parse_v5_info_pages,
+    unpack_stats_page0,
+    unpack_stats_page1,
+    unpack_stats_page2,
+    v5_crc16_ccitt,
+    v5_fad3_calc_n_max,
+    v5_next_stream_id,
+    validate_fad3_header_fast,
+)
 from emg_client.emg.source import EmgDeviceSource, StreamSessionBoundary
 from emg_client.platform_adapters.base import (
     BleAdapter,
@@ -39,18 +97,48 @@ from emg_client.platform_adapters.registry import get_platform_bundle
 logger = logging.getLogger(__name__)
 
 
-class BleCommandRejected(RuntimeError):
-    """A matching device reply explicitly rejected a command, rather than a link timeout."""
+class NonV5FirmwareError(RuntimeError):
+    """Raised when a connected device lacks 0xFAD0 or does not speak V5 (0x05)."""
 
-    def __init__(self, response: dict[str, Any]) -> None:
-        self.response = dict(response)
+
+class V5HardwareFaultError(RuntimeError):
+    """Raised when FAD0 reports hw_state >= 0x80 (hardware fault; streaming forbidden)."""
+
+    def __init__(self, hw_state: int, message: str | None = None) -> None:
+        self.hw_state = int(hw_state)
+        self.fault_code = self.hw_state - int(V5HwState.FAULT_BASE)
         super().__init__(
-            f"FAD2 rejected cmd={response.get('cmd')} req={response.get('req')}: {response}"
+            message
+            or (
+                f"腕带硬件故障 (hw_state=0x{self.hw_state:02X}, "
+                f"code={self.fault_code})，禁止启动采集"
+            )
+        )
+
+
+class BleCommandRejected(RuntimeError):
+    """A matching V5 FAD2 error response (0xFF) explicitly rejected a control command."""
+
+    def __init__(self, error_response: V5ErrorResponse) -> None:
+        self.error_response = error_response
+        self.err_code = error_response.err_code
+        self.response: dict[str, Any] = {
+            "txn_id": error_response.txn_id,
+            "orig_opcode": error_response.orig_opcode,
+            "err_code": int(error_response.err_code),
+            "err_name": error_response.err_code.name,
+            "detail_u16": error_response.detail_u16,
+            "error": f"{error_response.err_code.name} (detail=0x{error_response.detail_u16:04X})",
+        }
+        super().__init__(
+            f"V5 FAD2 rejected opcode=0x{error_response.orig_opcode:02X} "
+            f"txn={error_response.txn_id}: {error_response.err_code.name} "
+            f"(0x{int(error_response.err_code):02X}, detail=0x{error_response.detail_u16:04X})"
         )
 
 
 class BleConnectionPhase(StrEnum):
-    """Lifecycle phases for the two-phase wristband2 BLE GATT protocol."""
+    """Lifecycle phases for the V5 wristband BLE GATT connection."""
 
     IDLE = "idle"
     SCANNING = "scanning"
@@ -78,10 +166,7 @@ class BleDiscoveredDevice:
         normalized_uuids = tuple(
             str(u).strip().lower() for u in self.service_uuids if str(u).strip()
         )
-        has_target_svc = any(
-            u in (BleConstants.SERVICE_UUID_PRIMARY, BleConstants.SERVICE_UUID_ALTERNATE)
-            for u in normalized_uuids
-        )
+        has_target_svc = BleConstants.SERVICE_UUID_PRIMARY in normalized_uuids
         object.__setattr__(self, "device_id", normalized_id)
         object.__setattr__(self, "service_uuids", normalized_uuids)
         object.__setattr__(
@@ -91,9 +176,10 @@ class BleDiscoveredDevice:
         )
 
     def scan_record(self) -> dict[str, Any]:
-        """Serializable identity fields, without copying the native BLEDevice handle."""
         return {
-            "device_id": self.device_id, "name": self.name, "rssi": self.rssi,
+            "device_id": self.device_id,
+            "name": self.name,
+            "rssi": self.rssi,
             "service_uuids": list(self.service_uuids),
             "matched_by_service": self.matched_by_service,
         }
@@ -101,7 +187,7 @@ class BleDiscoveredDevice:
 
 @dataclass(slots=True)
 class BleLinkDiagnostics:
-    """Mutable diagnostics for BLE discovery, 2-phase handshake, heartbeats, and reconnects."""
+    """Mutable diagnostics for pure V5 BLE discovery, control plane, ingress, and reconnects."""
 
     phase: BleConnectionPhase = BleConnectionPhase.IDLE
     connected: bool = False
@@ -114,17 +200,41 @@ class BleLinkDiagnostics:
     mtu_observation: str = "not_observed"
     mtu_error: str | None = None
     battery_level: int | None = None
+    fad0_proto_ver: int | None = None
+    fad0_proto_minor: int | None = None
+    fad0_hw_state: int | None = None
+    fad0_boot_id: int | None = None
+    fad0_ring_capacity: int | None = None
+    fad0_default_max_pkt_n: int | None = None
+    device_uid_hex: str | None = None
+    fw_version: str | None = None
+    active_cfg_ver: int = 0
+    active_stream_id: int = 0
+    effective_n_max: int = 0
+    conn_gen: int = 0
     fad2_subscribed: bool = False
     fad3_subscribed: bool = False
-    cmd8_config_sent_count: int = 0
-    cmd3_start_sent_count: int = 0
-    cmd4_heartbeat_sent_count: int = 0
-    cmd5_stop_sent_count: int = 0
-    cmd7_load_config_sent_count: int = 0
-    last_cmd8_sampling_rate: int | None = None
+    set_config_sent_count: int = 0
+    start_stream_sent_count: int = 0
+    stop_stream_sent_count: int = 0
+    mark_sent_count: int = 0
+    clock_probe_sent_count: int = 0
+    get_stats_sent_count: int = 0
+    query_txn_sent_count: int = 0
+    query_txn_recovered_count: int = 0
+    last_configured_rate_hz: int | None = None
     fad2_responses: list[str] = field(default_factory=list)
     fad3_notification_count: int = 0
     max_notification_bytes: int = 0
+    ingress_packets: int = 0
+    ingress_samples_nominal: int = 0
+    ingress_bytes: int = 0
+    ingress_bad_header_count: int = 0
+    early_packet_buffered_count: int = 0
+    early_packet_accepted_count: int = 0
+    early_packet_discarded_count: int = 0
+    early_packet_overflow_count: int = 0
+    wrong_stream_dropped_count: int = 0
     notification_enqueued_count: int = 0
     notification_dequeued_count: int = 0
     notification_overflow_count: int = 0
@@ -133,9 +243,6 @@ class BleLinkDiagnostics:
     command_ack_count: int = 0
     command_ack_timeout_count: int = 0
     command_rejected_count: int = 0
-    heartbeat_ack_count: int = 0
-    heartbeat_ack_timeout_count: int = 0
-    heartbeat_rejected_count: int = 0
     stop_ack_count: int = 0
     stop_ack_timeout_count: int = 0
     stop_rejected_count: int = 0
@@ -154,15 +261,16 @@ class BleLinkDiagnostics:
             payload = asdict(self)
         else:
             histories = {"fad2_responses", "reconnect_backoff_delays_ms"}
-            payload = {f.name: getattr(self, f.name) for f in fields(self)
-                       if f.name not in histories}
+            payload = {
+                f.name: getattr(self, f.name) for f in fields(self) if f.name not in histories
+            }
             payload = {k: v[:1024] if isinstance(v, str) else v for k, v in payload.items()}
             for name in histories:
                 values = getattr(self, name)
                 payload[name + "_count"] = len(values)
-                # Bound both the number and byte length of device supplied strings.
-                payload[name + "_recent"] = [v[:256] if isinstance(v, str) else v
-                                               for v in values[-4:]]
+                payload[name + "_recent"] = [
+                    v[:256] if isinstance(v, str) else v for v in values[-4:]
+                ]
         payload["phase"] = self.phase.value
         return payload
 
@@ -190,7 +298,7 @@ def filter_and_rank_discovered_devices(
     target_device_name: str = "wristband2",
     ble_adapter: BleAdapter | None = None,
 ) -> list[BleDiscoveredDevice]:
-    """Filter and prioritize BLE scan results by FADE > FADD > device_name (REQ-002 / Exp 01)."""
+    """Filter and prioritize BLE scan results by 0xFADE service UUID > device_name."""
     name_needle = target_device_name.strip().lower()
     deduped: dict[str, BleDiscoveredDevice] = {}
 
@@ -202,10 +310,8 @@ def filter_and_rank_discovered_devices(
         )
         uuids = tuple(u.lower() for u in item.service_uuids)
         has_primary = BleConstants.SERVICE_UUID_PRIMARY in uuids
-        has_alternate = BleConstants.SERVICE_UUID_ALTERNATE in uuids
-        matches_service = has_primary or has_alternate or item.matched_by_service
+        matches_service = has_primary or item.matched_by_service
         matches_name = bool(name_needle and name_needle in (item.name or "").lower())
-
         if not (matches_service or matches_name):
             continue
 
@@ -233,20 +339,21 @@ def filter_and_rank_discovered_devices(
                     else max(existing.rssi, normalized_item.rssi)
                 )
             )
-            matched_svc = existing.matched_by_service or normalized_item.matched_by_service
             deduped[norm_id] = BleDiscoveredDevice(
                 device_id=norm_id,
                 name=normalized_item.name or existing.name,
                 rssi=best_rssi,
                 service_uuids=merged_uuids,
-                matched_by_service=matched_svc,
+                matched_by_service=(
+                    existing.matched_by_service or normalized_item.matched_by_service
+                ),
                 raw_device=normalized_item.raw_device or existing.raw_device,
             )
 
     def _sort_key(dev: BleDiscoveredDevice) -> tuple[int, int, str]:
         if BleConstants.SERVICE_UUID_PRIMARY in dev.service_uuids:
             priority = 0
-        elif BleConstants.SERVICE_UUID_ALTERNATE in dev.service_uuids or dev.matched_by_service:
+        elif dev.matched_by_service:
             priority = 1
         else:
             priority = 2
@@ -257,7 +364,7 @@ def filter_and_rank_discovered_devices(
 
 
 class BleGattTransport(ABC):
-    """Injectable GATT client transport interface for BleakEmgSource."""
+    """Injectable pure-V5 GATT client transport interface for BleakEmgSource."""
 
     diagnostic_callback: Callable[[str, dict[str, Any]], None] | None = None
 
@@ -266,7 +373,6 @@ class BleGattTransport(ABC):
             self.diagnostic_callback(name, details)
 
     def read_gatt_probe(self, timeout_s: float = 3.0) -> dict[str, Any] | None:
-        """Optional fresh read for acceptance; unsupported transports provide no evidence."""
         return None
 
     @abstractmethod
@@ -274,16 +380,17 @@ class BleGattTransport(ABC):
         """Scan for nearby BLE devices and return raw discovered descriptors."""
 
     def find_device(self, device_id: str, timeout_s: float) -> BleDiscoveredDevice | None:
-        """Find an exact target; transports may stop scanning at its first advertisement."""
         target = normalize_ble_device_id(device_id)
         return next((d for d in self.discover(timeout_s) if d.device_id == target), None)
 
     def scan_devices(
-        self, timeout_s: float, *, device_id: str | None = None,
+        self,
+        timeout_s: float,
+        *,
+        device_id: str | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         stop_event: threading.Event | None = None,
     ) -> list[BleDiscoveredDevice]:
-        """Snapshot fallback for injected transports; native scanning overrides readiness/events."""
         emit = on_event or (lambda name, details: None)
         emit("scan_requested", {"timeout_s": timeout_s, "device_id": device_id})
         devices: list[BleDiscoveredDevice] = []
@@ -298,15 +405,19 @@ class BleGattTransport(ABC):
                 emit("scan_advertisement", item.scan_record())
             return devices
         finally:
-            emit("scan_finished", {"raw_devices": [d.scan_record() for d in devices],
-                                   "advertisement_count": len(devices), "invalid_id_count": 0})
+            emit(
+                "scan_finished",
+                {
+                    "raw_devices": [d.scan_record() for d in devices],
+                    "advertisement_count": len(devices),
+                    "invalid_id_count": 0,
+                },
+            )
 
     def cancel_pending(self) -> None:
-        """Request cancellation of in-flight I/O; the caller still waits for settlement."""
         return None
 
     def close(self) -> None:
-        """Release this transport after its final use."""
         self.disconnect()
 
     @property
@@ -319,7 +430,6 @@ class BleGattTransport(ABC):
 
     @property
     def connection_events(self) -> list[dict[str, Any]]:
-        """Bounded native connection evidence, when provided by the backend."""
         return []
 
     @abstractmethod
@@ -332,7 +442,7 @@ class BleGattTransport(ABC):
         services: Sequence[str] = (),
         disconnect_cb: Callable[[], None] | None = None,
     ) -> tuple[str, int | None]:
-        """Connect to device, validate FADE/FADD service, and return (active_service_uuid, mtu)."""
+        """Connect, validate 0xFADE + 0xFAD0 presence, and return (service_uuid, mtu)."""
 
     @abstractmethod
     def disconnect(self) -> None:
@@ -343,35 +453,40 @@ class BleGattTransport(ABC):
         """Return True if the GATT transport is currently connected."""
 
     @abstractmethod
+    def read_fad0(self) -> bytes:
+        """Read 20-byte 0xFAD0 capability summary; raise NonV5FirmwareError if absent."""
+
+    @abstractmethod
     def subscribe_fad2(self, callback: Callable[[bytes], None]) -> None:
-        """Enable notifications on CHAR_RESP_NOTIFY (FAD2)."""
+        """Enable notifications on CHAR_RESP_NOTIFY (0xFAD2)."""
 
     @abstractmethod
     def unsubscribe_fad2(self) -> None:
-        """Disable notifications on CHAR_RESP_NOTIFY (FAD2)."""
+        """Disable notifications on CHAR_RESP_NOTIFY (0xFAD2)."""
 
     @abstractmethod
     def subscribe_fad3(self, callback: Callable[[bytes], None]) -> None:
-        """Enable notifications on CHAR_EMG_NOTIFY (FAD3)."""
+        """Enable notifications on CHAR_EMG_NOTIFY (0xFAD3)."""
 
     @abstractmethod
     def unsubscribe_fad3(self) -> None:
-        """Disable notifications on CHAR_EMG_NOTIFY (FAD3)."""
+        """Disable notifications on CHAR_EMG_NOTIFY (0xFAD3)."""
 
     @abstractmethod
     def write_fad1(self, payload: bytes, *, response: bool = False) -> None:
-        """Write UTF-8 JSON command bytes to CHAR_CMD_WRITE (FAD1)."""
+        """Write binary V5 command bytes (4..20 B) to CHAR_CMD_WRITE (0xFAD1)."""
 
     @abstractmethod
     def read_battery_level(self) -> int | None:
-        """Read optional battery level percentage (0..100) from CHAR_BATTERY_LEVEL (0x2a19)."""
+        """Read optional battery level (0..100) from BAS 0x2A19, or None if unavailable."""
 
 
 class BleakGattTransport(BleGattTransport):
     """Real `bleak`-backed cross-platform GATT transport (BlueZ / WinRT / CoreBluetooth)."""
 
-    def __init__(self, ble_adapter: BleAdapter | None = None, *,
-                 bluez_adapter: str | None = None) -> None:
+    def __init__(
+        self, ble_adapter: BleAdapter | None = None, *, bluez_adapter: str | None = None
+    ) -> None:
         self._ble_adapter = ble_adapter or get_platform_bundle().ble
         if bluez_adapter is not None and (
             self._ble_adapter.platform != HostPlatform.LINUX
@@ -397,10 +512,14 @@ class BleakGattTransport(BleGattTransport):
 
     def _diagnostic_event(self, name: str, **details: Any) -> None:
         with self._connection_events_lock:
-            self._connection_events.append({
-                "event": name, "host_mono_ns": host_monotonic_ns(),
-                "wall_time_ns": time.time_ns(), **details,
-            })
+            self._connection_events.append(
+                {
+                    "event": name,
+                    "host_mono_ns": host_monotonic_ns(),
+                    "wall_time_ns": time.time_ns(),
+                    **details,
+                }
+            )
         super()._diagnostic_event(name, **details)
 
     @property
@@ -416,10 +535,10 @@ class BleakGattTransport(BleGattTransport):
         logger.error(message, exc_info=(type(exc), exc, exc.__traceback__) if exc else None)
 
     def _on_loop_error(self, loop: asyncio.AbstractEventLoop, context: dict[str, Any]) -> None:
-        # D-Bus can fail an unawaited internal Future outside connect()/disconnect().
-        # Preserve it in the run evidence as well as the backend log.
-        self._record_backend_error(context.get("message", "Async BLE error"),
-                                   context.get("exception"))
+        _ = loop
+        self._record_backend_error(
+            context.get("message", "Async BLE error"), context.get("exception")
+        )
 
     def _ensure_loop(self) -> asyncio.AbstractEventLoop:
         with self._lock:
@@ -427,11 +546,7 @@ class BleakGattTransport(BleGattTransport):
                 return self._loop
             loop = asyncio.new_event_loop()
             loop.set_exception_handler(self._on_loop_error)
-            thread = threading.Thread(
-                target=loop.run_forever,
-                name="bleak-gatt-loop",
-                daemon=True,
-            )
+            thread = threading.Thread(target=loop.run_forever, name="bleak-gatt-loop", daemon=True)
             thread.start()
             self._loop = loop
             self._loop_thread = thread
@@ -453,7 +568,6 @@ class BleakGattTransport(BleGattTransport):
         try:
             return future.result(timeout=max(1.0, timeout_s))
         except BaseException:
-            # Timeout and Ctrl+C must not leave a scanner/connection running in the loop.
             future.cancel()
             if not settled.wait(timeout=5.0):
                 self._record_backend_error("BLE operation cancellation did not settle within 5s")
@@ -469,18 +583,22 @@ class BleakGattTransport(BleGattTransport):
 
     def find_device(self, device_id: str, timeout_s: float) -> BleDiscoveredDevice | None:
         target = normalize_ble_device_id(device_id)
-        return next((d for d in self.scan_devices(timeout_s, device_id=target)
-                     if d.device_id == target), None)
+        return next(
+            (d for d in self.scan_devices(timeout_s, device_id=target) if d.device_id == target),
+            None,
+        )
 
     def discover(self, timeout_s: float) -> list[BleDiscoveredDevice]:
         return self.scan_devices(timeout_s)
 
     def scan_devices(
-        self, timeout_s: float, *, device_id: str | None = None,
+        self,
+        timeout_s: float,
+        *,
+        device_id: str | None = None,
         on_event: Callable[[str, dict[str, Any]], None] | None = None,
         stop_event: threading.Event | None = None,
     ) -> list[BleDiscoveredDevice]:
-        """Retain every observed identity across partial updates and BlueZ device removals."""
         from bleak import BleakScanner
 
         target = normalize_ble_device_id(device_id) if device_id else None
@@ -514,31 +632,30 @@ class BleakGattTransport(BleGattTransport):
                 )
                 row: dict[str, Any] = {
                     "device_id": normalize_ble_device_id(addr) if valid_id else addr,
-                    "name": local_name or device_name or "unknown", "valid_id": valid_id,
-                    "local_name": local_name, "device_name": device_name, "rssi": rssi,
+                    "name": local_name or device_name or "unknown",
+                    "valid_id": valid_id,
+                    "local_name": local_name,
+                    "device_name": device_name,
+                    "rssi": rssi,
                     "service_uuids": list(service_uuids),
-                    "manufacturer_data": {
-                        str(k): bytes(v).hex()
-                        for k, v in (getattr(adv_data, "manufacturer_data", {}) or {}).items()
-                    },
-                    "service_data": {str(k): bytes(v).hex() for k, v in
-                                     (getattr(adv_data, "service_data", {}) or {}).items()},
-                    "tx_power": getattr(adv_data, "tx_power", None),
                 }
-                details = getattr(ble_dev, "details", None)
-                if isinstance(details, dict):
-                    row["platform_path"] = details.get("path")
                 if valid_id:
                     key = row["device_id"]
                     previous = observed.get(key)
                     observed[key] = BleDiscoveredDevice(
                         device_id=key,
-                        name=(local_name or device_name
-                              or (previous.name if previous else "unknown")),
-                        rssi=rssi, raw_device=ble_dev,
-                        service_uuids=tuple(dict.fromkeys((
-                            *(previous.service_uuids if previous else ()), *service_uuids,
-                        ))),
+                        name=(
+                            local_name
+                            or device_name
+                            or (previous.name if previous else "unknown")
+                        ),
+                        rssi=rssi,
+                        raw_device=ble_dev,
+                        service_uuids=tuple(
+                            dict.fromkeys(
+                                (*(previous.service_uuids if previous else ()), *service_uuids)
+                            )
+                        ),
                     )
                     row["merged_device"] = observed[key].scan_record()
                 else:
@@ -547,18 +664,30 @@ class BleakGattTransport(BleGattTransport):
                 if valid_id and target == row["device_id"]:
                     finished.set()
 
-            emit("scan_requested", {"timeout_s": timeout_s, "device_id": target,
-                                    "backend": self._ble_adapter.backend_name()})
+            emit(
+                "scan_requested",
+                {
+                    "timeout_s": timeout_s,
+                    "device_id": target,
+                    "backend": self._ble_adapter.backend_name(),
+                },
+            )
             backend_args = (
                 {"bluez": {"adapter": self._bluez_adapter}} if self._bluez_adapter else {}
             )
-            scanner = BleakScanner(detection_callback=on_detection, scanning_mode="active",
-                                   **backend_args)
+            scanner = BleakScanner(
+                detection_callback=on_detection, scanning_mode="active", **backend_args
+            )
             try:
                 await scanner.start()
-                emit("scan_ready", {"scanning_mode": "active",
-                                    "backend": self._ble_adapter.backend_name(),
-                                    "controller": self._bluez_adapter or "system_default"})
+                emit(
+                    "scan_ready",
+                    {
+                        "scanning_mode": "active",
+                        "backend": self._ble_adapter.backend_name(),
+                        "controller": self._bluez_adapter or "system_default",
+                    },
+                )
                 deadline = asyncio.get_running_loop().time() + float(timeout_s)
                 while not finished.is_set() and not (stop_event and stop_event.is_set()):
                     remaining = deadline - asyncio.get_running_loop().time()
@@ -575,11 +704,14 @@ class BleakGattTransport(BleGattTransport):
                 try:
                     await scanner.stop()
                 finally:
-                    emit("scan_finished", {
-                        "raw_devices": [d.scan_record() for d in observed.values()],
-                        "advertisement_count": advertisement_count,
-                        "invalid_id_count": invalid_id_count,
-                    })
+                    emit(
+                        "scan_finished",
+                        {
+                            "raw_devices": [d.scan_record() for d in observed.values()],
+                            "advertisement_count": advertisement_count,
+                            "invalid_id_count": invalid_id_count,
+                        },
+                    )
 
         return self._run_coro(_scan(), timeout_s=timeout_s + 5.0)
 
@@ -595,10 +727,7 @@ class BleakGattTransport(BleGattTransport):
         from bleak import BleakClient
 
         target = raw_device if raw_device is not None else device_id
-        requested_services = list(services) if services else [
-            BleConstants.SERVICE_UUID_PRIMARY,
-            BleConstants.SERVICE_UUID_ALTERNATE,
-        ]
+        requested_services = list(services) if services else [BleConstants.SERVICE_UUID_PRIMARY]
 
         async def _do_connect() -> tuple[str, int | None]:
             with self._connection_events_lock:
@@ -608,7 +737,6 @@ class BleakGattTransport(BleGattTransport):
             def _on_disconnected(disconnected_client: Any) -> None:
                 nonlocal ready
                 if disconnected_client is not self._client:
-                    logger.debug("Ignoring inactive client's disconnect: %s", device_id)
                     return
                 self._diagnostic_event("native_disconnected", connection_ready=ready)
                 if not ready:
@@ -629,70 +757,57 @@ class BleakGattTransport(BleGattTransport):
             client = BleakClient(target, **kwargs)
             self._client = client
             try:
-                logger.debug("GATT connect/services begin: %s", device_id)
-                details = getattr(raw_device, "details", None)
                 self._diagnostic_event(
-                    "native_connect_started", device_id=device_id,
-                    timeout_s=timeout_s, services=requested_services,
-                    controller=self._bluez_adapter,
-                    descriptor_path=details.get("path") if isinstance(details, dict) else None,
+                    "native_connect_started",
+                    device_id=device_id,
+                    timeout_s=timeout_s,
+                    services=requested_services,
                 )
                 await client.connect()
                 self._diagnostic_event("native_connect_finished")
-                logger.debug("GATT services resolved: %s", device_id)
 
-                # Resolve FADE primary vs FADD alternate service
-                active_service: str | None = None
                 gatt_services = getattr(client, "services", None)
                 if gatt_services is not None:
-                    if gatt_services.get_service(BleConstants.SERVICE_UUID_PRIMARY) is not None:
-                        active_service = BleConstants.SERVICE_UUID_PRIMARY
-                    elif gatt_services.get_service(BleConstants.SERVICE_UUID_ALTERNATE) is not None:
-                        active_service = BleConstants.SERVICE_UUID_ALTERNATE
-                    else:
-                        raise RuntimeError(
-                            f"Device {device_id} does not expose FADE or FADD wristband service"
+                    if gatt_services.get_service(BleConstants.SERVICE_UUID_PRIMARY) is None:
+                        raise NonV5FirmwareError(
+                            f"设备 {device_id} 未暴露 0xFADE 主服务：非 1.2.1 V5 固件"
                         )
-                else:
-                    active_service = BleConstants.SERVICE_UUID_PRIMARY
+                    if gatt_services.get_characteristic(BleConstants.CHAR_CAPS_READ) is None:
+                        raise NonV5FirmwareError(
+                            f"设备 {device_id} 缺少 0xFAD0 能力特征："
+                            "非 1.2.1 V5 固件，禁止回退旧协议"
+                        )
 
                 self._mtu_details = {"observation": "not_observed", "error": None}
-                self._diagnostic_event("mtu_started", timeout_s=3.0)
                 if self._ble_adapter.platform == HostPlatform.LINUX:
-                    # Query the actual MTU before notify; this does not request a particular MTU.
                     acquire = getattr(getattr(client, "_backend", None), "_acquire_mtu", None)
-                    if acquire is None:
+                    if acquire is not None:
+                        try:
+                            await asyncio.wait_for(acquire(), timeout=3.0)
+                            self._mtu_details["observation"] = "bluez_acquired"
+                        except Exception as exc:
+                            self._mtu_details["error"] = f"{type(exc).__name__}: {exc}"
+                            ready = True
+                            return BleConstants.SERVICE_UUID_PRIMARY, None
+                    else:
                         self._mtu_details["error"] = "BlueZ MTU acquisition unavailable"
-                        self._diagnostic_event("mtu_finished", mtu=None, **self._mtu_details)
                         ready = True
-                        return active_service, None
-                    try:
-                        await asyncio.wait_for(acquire(), timeout=3.0)
-                    except Exception as exc:
-                        self._mtu_details["error"] = f"{type(exc).__name__}: {exc}"
-                        self._diagnostic_event("mtu_finished", mtu=None, **self._mtu_details)
-                        ready = True
-                        return active_service, None
-                    self._mtu_details["observation"] = "bluez_acquired"
+                        return BleConstants.SERVICE_UUID_PRIMARY, None
                 else:
                     self._mtu_details["observation"] = "backend_reported"
                 mtu = int(client.mtu_size)
-                self._diagnostic_event("mtu_finished", mtu=mtu, **self._mtu_details)
                 ready = True
-                return active_service, mtu
+                return BleConstants.SERVICE_UUID_PRIMARY, mtu
             except BaseException as exc:
-                self._diagnostic_event("native_connect_failed", error_type=type(exc).__name__,
-                                       error=str(exc))
-                logger.debug("GATT connection failed: %s", device_id, exc_info=True)
-                # Detach before cleanup: neither a late callback nor a cleanup error may
-                # overwrite another client or hide the original service-discovery failure.
+                self._diagnostic_event(
+                    "native_connect_failed", error_type=type(exc).__name__, error=str(exc)
+                )
                 if self._client is client:
                     self._client = None
                 try:
-                    self._diagnostic_event("native_disconnect_requested", reason="connect_failed")
                     await asyncio.wait_for(client.disconnect(), timeout=5.0)
-                except Exception as exc:
-                    self._record_backend_error("Failed connection cleanup", exc)
+                except Exception as cleanup_exc:
+                    self._record_backend_error("Failed connection cleanup", cleanup_exc)
                 raise
 
         return self._run_coro(_do_connect(), timeout_s=timeout_s + 5.0)
@@ -708,11 +823,10 @@ class BleakGattTransport(BleGattTransport):
                 self._record_backend_error("GATT disconnect cleanup", exc)
 
     def close(self) -> None:
-        """Release the worker-owned asyncio loop after the final disconnect."""
         self.disconnect()
 
         async def cancel_pending() -> None:
-            pending = [task for task in asyncio.all_tasks() if task is not asyncio.current_task()]
+            pending = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()]
             for task in pending:
                 task.cancel()
             await asyncio.gather(*pending, return_exceptions=True)
@@ -732,6 +846,27 @@ class BleakGattTransport(BleGattTransport):
     def is_connected(self) -> bool:
         client = self._client
         return bool(client is not None and getattr(client, "is_connected", False))
+
+    def read_fad0(self) -> bytes:
+        client = self._client
+        if client is None:
+            raise RuntimeError("GATT client is not connected")
+
+        async def _read() -> bytes:
+            services = getattr(client, "services", None)
+            if services is not None:
+                char = services.get_characteristic(BleConstants.CHAR_CAPS_READ)
+                if char is None:
+                    raise NonV5FirmwareError(
+                        "设备缺少 0xFAD0 能力特征：非 1.2.1 V5 固件，禁止回退旧协议"
+                    )
+            try:
+                raw = await client.read_gatt_char(BleConstants.CHAR_CAPS_READ, use_cached=False)
+            except TypeError:
+                raw = await client.read_gatt_char(BleConstants.CHAR_CAPS_READ)
+            return bytes(raw)
+
+        return self._run_coro(_read(), timeout_s=5.0)
 
     def subscribe_fad2(self, callback: Callable[[bytes], None]) -> None:
         client = self._client
@@ -800,50 +935,33 @@ class BleakGattTransport(BleGattTransport):
                 timeout_s=5.0,
             )
             if raw and len(raw) >= 1:
-                return int(raw[0]) & 0xFF
+                val = int(raw[0]) & 0xFF
+                return None if val == BleConstants.BATTERY_UNKNOWN or val > 100 else val
         except Exception:
             return None
         return None
 
-    def read_gatt_probe(self, timeout_s: float = 3.0) -> dict[str, Any] | None:
-        client = self._client
-        if client is None or not client.is_connected:
-            raise ConnectionError("GATT disconnected before fresh read")
-
-        async def read():
-            services = client.services
-            characteristic = services.get_characteristic(BleConstants.CHAR_BATTERY_LEVEL)
-            if characteristic is None and self._ble_adapter.platform == HostPlatform.LINUX:
-                from bleak.backends.bluezdbus.manager import get_global_bluez_manager
-
-                # Bleak 3.1 filters the collection to FADE/FADD. Build metadata from
-                # already resolved BlueZ objects without changing the connect filter.
-                manager = await get_global_bluez_manager()
-                services = await manager.get_services(client._backend._device_path, False, None)
-                characteristic = services.get_characteristic(BleConstants.CHAR_BATTERY_LEVEL)
-            if characteristic is None or "read" not in characteristic.properties:
-                return None
-            # Explicitly call ReadValue, never the BlueZ Value cache. Errors propagate.
-            raw = await client.read_gatt_char(characteristic, use_cached=False)
-            return {"uuid": characteristic.uuid, "handle": characteristic.handle,
-                    "handle_scope": "backend characteristic; HCI value handle may differ",
-                    "value_hex": bytes(raw).hex(), "use_cached": False}
-
-        return self._run_coro(read(), timeout_s=timeout_s)
-
 
 class SimulatedBleGattTransport(BleGattTransport):
-    """Deterministic in-memory GATT transport for offline BLE state machine tests (DEC-012)."""
+    """Deterministic in-memory pure-V5 GATT firmware simulator for offline testing."""
 
     def __init__(
         self,
         *,
         discovered_devices: Sequence[BleDiscoveredDevice] | None = None,
         supported_service_uuid: str = BleConstants.SERVICE_UUID_PRIMARY,
+        has_fad0: bool = True,
+        proto_ver: int = BleConstants.PROTO_VER,
+        proto_minor: int = BleConstants.PROTO_MINOR,
+        hw_state: int = int(V5HwState.IDLE_READY),
+        boot_id: int = 0xA55A1234,
         negotiated_mtu: int = BleConstants.REQUEST_MTU,
-        battery_level: int | None = 88,
+        battery_pct: int = BleConstants.BATTERY_UNKNOWN,
         auto_ack_fad2: bool = True,
         connect_failures_remaining: int = 0,
+        device_uid: int = 0x1122334455667788,
+        fw_version: tuple[int, int, int] = (1, 2, 1),
+        device_clock_us_fn: Callable[[], int] | None = None,
     ) -> None:
         if discovered_devices is not None:
             self.discovered_devices: list[BleDiscoveredDevice] = list(discovered_devices)
@@ -851,41 +969,82 @@ class SimulatedBleGattTransport(BleGattTransport):
             self.discovered_devices = [
                 BleDiscoveredDevice(
                     device_id="AA:BB:CC:DD:EE:01",
-                    name="wristband2-primary",
+                    name="wristband2-v5-primary",
                     rssi=-52,
                     service_uuids=(BleConstants.SERVICE_UUID_PRIMARY,),
                 ),
                 BleDiscoveredDevice(
-                    device_id="AA:BB:CC:DD:EE:02",
-                    name="wristband2-alt",
-                    rssi=-48,
-                    service_uuids=(BleConstants.SERVICE_UUID_ALTERNATE,),
-                ),
-                BleDiscoveredDevice(
                     device_id="3F2504E0-4F89-11D3-9A0C-0305E82C3301",
-                    name="wristband2-macos",
+                    name="wristband2-v5-macos",
                     rssi=-60,
                     service_uuids=(BleConstants.SERVICE_UUID_PRIMARY,),
                 ),
             ]
         self.supported_service_uuid = supported_service_uuid
+        self.has_fad0 = bool(has_fad0)
+        self.proto_ver = int(proto_ver)
+        self.proto_minor = int(proto_minor)
+        self.hw_state = int(hw_state)
+        self.boot_id = int(boot_id)
         self.negotiated_mtu = int(negotiated_mtu)
-        self.battery_level = battery_level
+        self.battery_pct = int(battery_pct)
         self.auto_ack_fad2 = bool(auto_ack_fad2)
         self.connect_failures_remaining = int(connect_failures_remaining)
+        self.device_uid = int(device_uid)
+        self.fw_version = fw_version
+        self._dev_clock_us = 1_000_000
+        self._device_clock_us_fn = device_clock_us_fn
 
+        # Fault injection knobs for V5 tests
+        self.drop_next_fad2_acks: int = 0
+        self.reject_opcodes: dict[V5Opcode, V5ErrCode] = {}
+        self.early_fad3_on_start: list[bytes] = []
+
+        # Simulated firmware state machine
         self._connected: bool = False
         self._connected_device_id: str | None = None
         self._last_requested_services: tuple[str, ...] = ()
-        self._last_raw_device: Any = None
         self._disconnect_cb: Callable[[], None] | None = None
         self._fad2_cb: Callable[[bytes], None] | None = None
         self._fad3_cb: Callable[[bytes], None] | None = None
 
+        self._active_cfg_ver: int = 0
+        self._rate_code: int = 2  # 1000 Hz
+        self._eff_fl_code: int = 10
+        self._eff_fh_code: int = 5
+        self._eff_dsp: int = 0x0B
+        self._eff_max_pkt_n: int = BleConstants.FAD3_DEFAULT_MAX_N
+        self._streaming: bool = False
+        self._active_stream_id: int = 0
+        self._last_stream_id: int = 0
+        self._next_slot: int = 0
+        self._snapshot_id: int = 0
+        self._frozen_stats: (
+            tuple[int, int, V5StatsPage0, V5StatsPage1, V5StatsPage2] | None
+        ) = None
+        self._live_stats_snap: (
+            tuple[int, int, V5StatsPage0, V5StatsPage1, V5StatsPage2] | None
+        ) = None
+
+        # Last-transaction idempotent cache (matching firmware v5_txn_cache_t)
+        self._txn_cache: tuple[int, int, int, int, bytes] | None = None
+
+        # Telemetry / test observation lists
         self.raw_written_payloads: list[bytes] = []
-        self.written_commands: list[dict[str, Any]] = []
+        self.written_opcodes: list[V5Opcode] = []
+        self.executed_start_count: int = 0
+        self.executed_mark_count: int = 0
         self.connect_call_count: int = 0
         self.disconnect_call_count: int = 0
+        self.tx_packets_submitted: int = 0
+        self.first_submit_samples: int = 0
+        self.pending_samples: int = 0
+
+    def _now_dev_us(self) -> int:
+        if self._device_clock_us_fn is not None:
+            return int(self._device_clock_us_fn())
+        self._dev_clock_us += 200
+        return self._dev_clock_us
 
     @property
     def connected_device_id(self) -> str | None:
@@ -903,6 +1062,10 @@ class SimulatedBleGattTransport(BleGattTransport):
     def fad3_subscribed(self) -> bool:
         return self._fad3_cb is not None
 
+    @property
+    def active_stream_id(self) -> int:
+        return self._active_stream_id
+
     def discover(self, timeout_s: float) -> list[BleDiscoveredDevice]:
         _ = timeout_s
         return list(self.discovered_devices)
@@ -916,38 +1079,72 @@ class SimulatedBleGattTransport(BleGattTransport):
         services: Sequence[str] = (),
         disconnect_cb: Callable[[], None] | None = None,
     ) -> tuple[str, int]:
-        _ = timeout_s
+        _ = (raw_device, timeout_s)
         self.connect_call_count += 1
         self._last_requested_services = tuple(services)
-        self._last_raw_device = raw_device
-
         if self.connect_failures_remaining > 0:
             self.connect_failures_remaining -= 1
-            raise ConnectionError(
-                f"Simulated BLE GATT connect failure (remaining={self.connect_failures_remaining})"
+            raise ConnectionError("Simulated BLE GATT connect failure")
+        if self.supported_service_uuid != BleConstants.SERVICE_UUID_PRIMARY:
+            raise NonV5FirmwareError(f"Simulated device {device_id} lacks 0xFADE service")
+        if not self.has_fad0:
+            raise NonV5FirmwareError(
+                f"Simulated device {device_id} 缺少 0xFAD0 能力特征：非 1.2.1 V5 固件"
             )
-
-        if self.supported_service_uuid not in (
-            BleConstants.SERVICE_UUID_PRIMARY,
-            BleConstants.SERVICE_UUID_ALTERNATE,
-        ):
-            raise RuntimeError(
-                f"Simulated device {device_id} does not support FADE or FADD service"
-            )
-
         self._connected = True
         self._connected_device_id = normalize_ble_device_id(device_id)
         self._disconnect_cb = disconnect_cb
+        self._txn_cache = None
         return self.supported_service_uuid, self.negotiated_mtu
 
     def disconnect(self) -> None:
         self.disconnect_call_count += 1
         self._connected = False
+        self._streaming = False
+        self._active_stream_id = 0
         self._fad2_cb = None
         self._fad3_cb = None
+        self._txn_cache = None
 
     def is_connected(self) -> bool:
         return self._connected
+
+    def read_fad0(self) -> bytes:
+        if not self._connected:
+            raise RuntimeError("Cannot read FAD0 when disconnected")
+        if not self.has_fad0:
+            raise NonV5FirmwareError("缺少 0xFAD0 能力特征：非 1.2.1 V5 固件")
+        caps = V5Fad0Capabilities(
+            proto_ver=self.proto_ver,
+            proto_minor=self.proto_minor,
+            cap_flags=int(
+                V5CapFlags.HW_TIMER
+                | V5CapFlags.CLOCK_PROBE
+                | V5CapFlags.MARK
+                | V5CapFlags.LARGE_PKT_TEST
+                | V5CapFlags.OTA
+            ),
+            hw_state=(
+                int(V5HwState.STREAMING)
+                if self._streaming and self.hw_state < int(V5HwState.FAULT_BASE)
+                else self.hw_state
+            ),
+            supported_rates_mask=BleConstants.SUPPORTED_RATES_MASK_ALL,
+            effective_mtu=self.negotiated_mtu,
+            boot_id=self.boot_id,
+            active_stream_id=self._active_stream_id,
+            active_cfg_ver=self._active_cfg_ver,
+            ring_capacity=BleConstants.RING_CAPACITY_DEFAULT,
+            default_max_pkt_n=BleConstants.FAD3_DEFAULT_MAX_N,
+            battery_pct=self.battery_pct,
+        )
+        if self.proto_ver != BleConstants.PROTO_VER or self.proto_minor != BleConstants.PROTO_MINOR:
+            # Allow tests to inject non-V5 proto_ver bytes directly
+            raw = bytearray(20)
+            raw[0] = self.proto_ver & 0xFF
+            raw[1] = self.proto_minor & 0xFF
+            return bytes(raw)
+        return encode_fad0(caps)
 
     def subscribe_fad2(self, callback: Callable[[bytes], None]) -> None:
         if not self._connected:
@@ -965,67 +1162,385 @@ class SimulatedBleGattTransport(BleGattTransport):
     def unsubscribe_fad3(self) -> None:
         self._fad3_cb = None
 
+    def _send_fad2(self, resp_bytes: bytes) -> None:
+        if not self.auto_ack_fad2 or self._fad2_cb is None:
+            return
+        if self.drop_next_fad2_acks > 0:
+            self.drop_next_fad2_acks -= 1
+            return
+        self._fad2_cb(resp_bytes)
+
+    def _build_info_page(self, page_id: int) -> bytes:
+        if page_id == 0:
+            return struct.pack(
+                ">IIIBB",
+                (self.device_uid >> 32) & 0xFFFFFFFF,
+                self.device_uid & 0xFFFFFFFF,
+                0xCF7C482E,
+                1,
+                1,
+            )
+        if page_id == 1:
+            return struct.pack(
+                ">BBBBHBBBBBBH",
+                self.fw_version[0],
+                self.fw_version[1],
+                self.fw_version[2],
+                0x05,
+                2026,
+                12,
+                23,
+                2,
+                2,
+                251,
+                251,
+                6,
+            )
+        return struct.pack(">6HBB", 0x00C6, 0x0010, 0x0000, 0x0000, 0x0000, 0x00A8, 0x03, 0x01)
+
+    def _make_stats_snapshot(
+        self, stream_id: int
+    ) -> tuple[int, int, V5StatsPage0, V5StatsPage1, V5StatsPage2]:
+        self._snapshot_id = 1 if self._snapshot_id >= 255 else self._snapshot_id + 1
+        return (
+            stream_id,
+            self._snapshot_id,
+            V5StatsPage0(
+                total_sched_slots=self._next_slot,
+                missed_period_slots=0,
+                spi_error_slots=0,
+            ),
+            V5StatsPage1(
+                ring_drop_slots=0,
+                tx_discard_slots=0,
+                first_submit_samples=self.first_submit_samples,
+            ),
+            V5StatsPage2(
+                tx_packets_submitted=self.tx_packets_submitted,
+                ring_high_watermark=min(512, max(self.pending_samples, 6)),
+                pending_samples=self.pending_samples,
+                oldest_age_ms=0,
+                timing_anomaly_slots=0,
+            ),
+        )
+
     def write_fad1(self, payload: bytes, *, response: bool = False) -> None:
         _ = response
         if not self._connected:
             raise RuntimeError("Cannot write FAD1 when disconnected")
         raw = bytes(payload)
         self.raw_written_payloads.append(raw)
-        parsed = json.loads(raw.decode("utf-8"))
-        self.written_commands.append(parsed)
 
-        if self.auto_ack_fad2 and self._fad2_cb is not None:
-            ack = {
-                "cmd": parsed.get("cmd"),
-                "req": parsed.get("req", 4 if parsed.get("cmd") == 4 else -1),
-                "status": "ok",
-                "data": "{}",
-            }
-            self._fad2_cb(json.dumps(ack, separators=(",", ":")).encode("utf-8"))
+        err, req = decode_ctrl_req(raw)
+        if err != V5ErrCode.OK or req is None:
+            tid = (raw[2] << 8) | raw[3] if len(raw) >= 4 else 0
+            orig_op = raw[1] if len(raw) >= 2 else 0
+            self._send_fad2(encode_error_resp(V5ErrorResponse(tid, orig_op, err, len(raw))))
+            return
+
+        self.written_opcodes.append(req.opcode)
+        req_crc = v5_crc16_ccitt(raw)
+
+        # Idempotent last-transaction replay / conflict check (except QUERY_TXN)
+        if req.opcode != V5Opcode.QUERY_TXN and self._txn_cache is not None:
+            c_tid, c_op, c_len, c_crc, c_resp = self._txn_cache
+            if req.txn_id == c_tid:
+                if int(req.opcode) == c_op and len(raw) == c_len and req_crc == c_crc:
+                    self._send_fad2(c_resp)
+                else:
+                    self._send_fad2(
+                        encode_error_resp(
+                            V5ErrorResponse(req.txn_id, int(req.opcode), V5ErrCode.TXN_CONFLICT, 0)
+                        )
+                    )
+                return
+
+        resp_bytes: bytes | None = None
+        should_cache = req.opcode != V5Opcode.QUERY_TXN
+
+        if req.opcode in self.reject_opcodes:
+            resp_bytes = encode_error_resp(
+                V5ErrorResponse(
+                    req.txn_id, int(req.opcode), self.reject_opcodes[req.opcode], 0
+                )
+            )
+        elif req.opcode == V5Opcode.GET_INFO_PAGE:
+            pid = req.fields["page_id"]
+            resp_bytes = encode_info_page_resp(
+                V5InfoPageResponse(
+                    txn_id=req.txn_id,
+                    page_id=pid,
+                    total_pages=BleConstants.INFO_PAGE_COUNT,
+                    data=self._build_info_page(pid),
+                )
+            )
+        elif req.opcode == V5Opcode.SET_CONFIG:
+            if self.hw_state >= int(V5HwState.FAULT_BASE):
+                resp_bytes = encode_error_resp(
+                    V5ErrorResponse(req.txn_id, int(req.opcode), V5ErrCode.HW_NOT_READY, 0)
+                )
+            elif self._streaming:
+                resp_bytes = encode_error_resp(
+                    V5ErrorResponse(req.txn_id, int(req.opcode), V5ErrCode.BUSY_STREAMING, 0)
+                )
+            else:
+                self._active_cfg_ver = (self._active_cfg_ver + 1) & 0xFFFF or 1
+                self._rate_code = req.fields["rate_code"]
+                self._eff_fl_code = (
+                    10 if req.fields["fl_code"] == 0xFF else req.fields["fl_code"]
+                )
+                self._eff_fh_code = (
+                    5 if req.fields["fh_code"] == 0xFF else req.fields["fh_code"]
+                )
+                self._eff_dsp = req.fields["dsp_flags"] & 0x1F
+                req_n = req.fields["max_pkt_n"]
+                self._eff_max_pkt_n = BleConstants.FAD3_DEFAULT_MAX_N if req_n == 0 else req_n
+                resp_bytes = encode_set_config_resp(
+                    V5SetConfigResponse(
+                        txn_id=req.txn_id,
+                        cfg_ver=self._active_cfg_ver,
+                        rate_code=self._rate_code,
+                        eff_fl_code=self._eff_fl_code,
+                        eff_fh_code=self._eff_fh_code,
+                        eff_dsp=self._eff_dsp,
+                        eff_max_pkt_n=self._eff_max_pkt_n,
+                    )
+                )
+        elif req.opcode == V5Opcode.START_STREAM:
+            if self.hw_state >= int(V5HwState.FAULT_BASE):
+                resp_bytes = encode_error_resp(
+                    V5ErrorResponse(req.txn_id, int(req.opcode), V5ErrCode.HW_NOT_READY, 0)
+                )
+            elif not self.fad2_subscribed or not self.fad3_subscribed:
+                detail = (0 if self.fad2_subscribed else 1) | (0 if self.fad3_subscribed else 2)
+                resp_bytes = encode_error_resp(
+                    V5ErrorResponse(req.txn_id, int(req.opcode), V5ErrCode.NOT_SUBSCRIBED, detail)
+                )
+            elif self.negotiated_mtu < BleConstants.FAD3_MIN_MTU:
+                resp_bytes = encode_error_resp(
+                    V5ErrorResponse(
+                        req.txn_id, int(req.opcode), V5ErrCode.MTU_TOO_SMALL, self.negotiated_mtu
+                    )
+                )
+            elif self._streaming:
+                resp_bytes = encode_error_resp(
+                    V5ErrorResponse(req.txn_id, int(req.opcode), V5ErrCode.BUSY_STREAMING, 0)
+                )
+            elif req.fields["expected_cfg_ver"] != self._active_cfg_ver:
+                resp_bytes = encode_error_resp(
+                    V5ErrorResponse(
+                        req.txn_id,
+                        int(req.opcode),
+                        V5ErrCode.INVALID_PARAM,
+                        self._active_cfg_ver,
+                    )
+                )
+            else:
+                self._last_stream_id = v5_next_stream_id(self._last_stream_id)
+                self._active_stream_id = self._last_stream_id
+                self._streaming = True
+                self._next_slot = 0
+                self.tx_packets_submitted = 0
+                self.first_submit_samples = 0
+                self._live_stats_snap = None
+                self._frozen_stats = None
+                self.executed_start_count += 1
+                eff_n = v5_fad3_calc_n_max(self.negotiated_mtu, self._eff_max_pkt_n)
+                # Optionally push early FAD3 packets BEFORE sending START_STREAM FAD2 ACK
+                if self.early_fad3_on_start and self._fad3_cb is not None:
+                    early = list(self.early_fad3_on_start)
+                    self.early_fad3_on_start.clear()
+                    for pkt in early:
+                        self._fad3_cb(pkt)
+                resp_bytes = encode_start_stream_resp(
+                    V5StartStreamResponse(
+                        txn_id=req.txn_id,
+                        stream_id=self._active_stream_id,
+                        active_cfg_ver=self._active_cfg_ver,
+                        eff_n_max=eff_n,
+                        flags=0,
+                        start_t_us=self._now_dev_us(),
+                    )
+                )
+        elif req.opcode == V5Opcode.MARK:
+            if not self._streaming or req.fields["stream_id"] != self._active_stream_id:
+                resp_bytes = encode_error_resp(
+                    V5ErrorResponse(
+                        req.txn_id,
+                        int(req.opcode),
+                        V5ErrCode.STREAM_MISMATCH,
+                        self._active_stream_id,
+                    )
+                )
+            else:
+                self.executed_mark_count += 1
+                resp_bytes = encode_mark_resp(
+                    V5MarkResponse(
+                        txn_id=req.txn_id,
+                        status=0,
+                        mark_kind=V5MarkKind(req.fields["mark_kind"]),
+                        stream_id=self._active_stream_id,
+                        mark_slot=self._next_slot,
+                        mark_time_us=self._now_dev_us(),
+                    )
+                )
+        elif req.opcode == V5Opcode.STOP_STREAM:
+            if not self._streaming or req.fields["stream_id"] != self._active_stream_id:
+                resp_bytes = encode_error_resp(
+                    V5ErrorResponse(
+                        req.txn_id,
+                        int(req.opcode),
+                        V5ErrCode.STREAM_MISMATCH,
+                        self._active_stream_id,
+                    )
+                )
+            else:
+                sid = self._active_stream_id
+                self._frozen_stats = self._make_stats_snapshot(sid)
+                self._streaming = False
+                self._active_stream_id = 0
+                resp_bytes = encode_stop_stream_resp(
+                    V5StopStreamResponse(
+                        txn_id=req.txn_id,
+                        stream_id=sid,
+                        end_slot=self._next_slot,
+                        drained_flag=1,
+                        rsv=0,
+                        stop_t_us=self._now_dev_us(),
+                    )
+                )
+        elif req.opcode == V5Opcode.CLOCK_PROBE:
+            t2 = self._now_dev_us()
+            t3 = t2 + 120
+            resp_bytes = encode_clock_probe_resp(
+                V5ClockProbeResponse(txn_id=req.txn_id, t2_us=t2, t3_us=t3)
+            )
+        elif req.opcode == V5Opcode.GET_STATS:
+            sid = req.fields["stream_id"]
+            req_snap = req.fields["snapshot_id"]
+            page_id = req.fields["page_id"]
+            snap = None
+            if self._streaming and sid == self._active_stream_id:
+                if (
+                    req_snap == 0
+                    or self._live_stats_snap is None
+                    or self._live_stats_snap[0] != sid
+                    or self._live_stats_snap[1] != req_snap
+                ):
+                    self._live_stats_snap = self._make_stats_snapshot(sid)
+                snap = self._live_stats_snap
+            elif self._frozen_stats is not None and sid == self._frozen_stats[0]:
+                snap = self._frozen_stats
+            if snap is None:
+                resp_bytes = encode_error_resp(
+                    V5ErrorResponse(
+                        req.txn_id,
+                        int(req.opcode),
+                        V5ErrCode.STREAM_MISMATCH,
+                        self._active_stream_id,
+                    )
+                )
+            else:
+                s_sid, s_id, p0, p1, p2 = snap
+                metrics = (
+                    pack_stats_page0(p0)
+                    if page_id == 0
+                    else (pack_stats_page1(p1) if page_id == 1 else pack_stats_page2(p2))
+                )
+                resp_bytes = encode_get_stats_resp(
+                    V5GetStatsPageResponse(
+                        txn_id=req.txn_id,
+                        stream_id=s_sid,
+                        snapshot_id=s_id,
+                        page_id=page_id,
+                        metrics=metrics,
+                    )
+                )
+        elif req.opcode == V5Opcode.QUERY_TXN:
+            target_tid = req.fields["target_txn_id"]
+            if self._txn_cache is not None and self._txn_cache[0] == target_tid:
+                resp_bytes = self._txn_cache[4]
+            else:
+                resp_bytes = encode_error_resp(
+                    V5ErrorResponse(
+                        req.txn_id,
+                        int(V5Opcode.QUERY_TXN),
+                        V5ErrCode.TXN_CONFLICT,
+                        target_tid,
+                    )
+                )
+
+        if resp_bytes is not None:
+            if should_cache:
+                self._txn_cache = (req.txn_id, int(req.opcode), len(raw), req_crc, resp_bytes)
+            self._send_fad2(resp_bytes)
 
     def read_battery_level(self) -> int | None:
         if not self._connected:
             return None
-        return self.battery_level
-
-    def read_gatt_probe(self, timeout_s: float = 3.0) -> dict[str, Any] | None:
-        if not self._connected:
-            raise ConnectionError("Simulated link disconnected")
-        if self.battery_level is None:
+        if self.battery_pct == BleConstants.BATTERY_UNKNOWN or self.battery_pct > 100:
             return None
-        return {"uuid": BleConstants.CHAR_BATTERY_LEVEL, "handle": 12,
-                "value_hex": bytes([self.battery_level]).hex(), "use_cached": False}
+        return self.battery_pct
 
     def push_fad3_packet(self, packet: bytes) -> None:
-        """Push a raw FAD3 notification frame into the active FAD3 subscription callback."""
         if not self._connected or self._fad3_cb is None:
             raise RuntimeError("FAD3 notification pushed while not connected or not subscribed")
-        self._fad3_cb(bytes(packet))
+        raw = bytes(packet)
+        ok, count, _ = validate_fad3_header_fast(raw)
+        if ok:
+            self.tx_packets_submitted += 1
+            self.first_submit_samples += count
+            self._next_slot += count
+        self._fad3_cb(raw)
 
-    def push_fad3_segments(self, segments: Sequence[SegmentInput]) -> bytes:
-        """Encode 1..N FAD3 segments and deliver the frame via FAD3 notification."""
-        packet = encode_fad3_packet(segments)
-        self.push_fad3_packet(packet)
-        return packet
+    def push_fad3_v5_samples(
+        self,
+        raw_adc: Any,
+        *,
+        t0_us: int | None = None,
+        sample_rate_hz: int = 1000,
+        stream_id: int | None = None,
+        first_slot: int | None = None,
+        packet_seq: int | None = None,
+        flags: int = 0,
+    ) -> bytes:
+        import numpy as np
+
+        adc_arr = np.asarray(raw_adc, dtype=np.uint16)
+        if adc_arr.ndim == 1:
+            adc_arr = adc_arr.reshape(1, BleConstants.EMG_CHANNEL_COUNT)
+        count = int(adc_arr.shape[0])
+        sid = self._active_stream_id if stream_id is None else int(stream_id)
+        fslot = self._next_slot if first_slot is None else int(first_slot)
+        pseq = self.tx_packets_submitted if packet_seq is None else int(packet_seq)
+        origin = (
+            1_000_000 + (fslot * 1_000_000) // sample_rate_hz if t0_us is None else int(t0_us)
+        )
+        timestamps = [origin + (i * 1_000_000) // sample_rate_hz for i in range(count)]
+        pkt = encode_fad3_v5_packet(
+            stream_id=sid,
+            packet_seq=pseq,
+            first_slot=fslot,
+            timestamps_us=timestamps,
+            raw_adc=adc_arr,
+            flags=flags,
+        )
+        self.push_fad3_packet(pkt)
+        return pkt
 
     def simulate_unexpected_disconnect(self) -> None:
-        """Simulate radio link loss and fire the transport disconnect callback."""
         self._connected = False
+        self._streaming = False
+        self._active_stream_id = 0
         self._fad2_cb = None
         self._fad3_cb = None
+        self._txn_cache = None
         if self._disconnect_cb is not None:
             self._disconnect_cb()
 
 
 class BleakEmgSource(EmgDeviceSource):
-    """Cross-platform BLE EMG source implementing 2-phase GATT handshake and persistent link.
-
-    Fixes three Android 10.4.0 BLE defects:
-    1. FADE/FADD service UUID priority discovery + opaque device_id (MAC and macOS UUID);
-    2. Persistent Phase 1 connection across `stop_stream()` (`cmd=5` without GATT disconnect);
-    3. Watchdog stall detection & exponential backoff reconnect that automatically replays
-       Phase 2 (`cmd=8` -> `cmd=3` -> `FAD3`) when a disconnect occurs during active streaming.
-    """
+    """Cross-platform pure-V5 BLE EMG source with minimal-callback ingress & QUERY_TXN control."""
 
     def __init__(
         self,
@@ -1035,18 +1550,14 @@ class BleakEmgSource(EmgDeviceSource):
         ble_config: BleDeviceConfig | None = None,
         ble_adapter: BleAdapter | None = None,
         transport: BleGattTransport | None = None,
-        load_config_on_connect: bool = True,
         enable_auto_reconnect: bool = True,
         max_reconnect_attempts: int = 5,
-        config_to_start_delay_s: float | None = None,
-        start_to_subscribe_delay_s: float | None = None,
         max_packets_per_read: int = 256,
-        notification_queue_size: int = 16384,
+        notification_queue_size: int = BleConstants.NOTIFICATION_QUEUE_SIZE_DEFAULT,
         source_kind: EmgSourceKind = "ble",
         event_callback: Callable[[str, int, dict[str, Any]], None] | None = None,
         packet_observer: Callable[[int, bytes], None] | None = None,
         clock_fn: Callable[[], int] = host_monotonic_ns,
-        wall_clock_ms_fn: Callable[[], int] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         resolved_adapter = ble_adapter or get_platform_bundle().ble
@@ -1056,9 +1567,10 @@ class BleakEmgSource(EmgDeviceSource):
             raise ValueError("Mock BLE evidence requires an explicitly simulated GATT transport")
         if notification_queue_size < 1:
             raise ValueError("notification_queue_size must be positive")
-        self._source_kind = source_kind
+        self._source_kind: EmgSourceKind = source_kind
         self._event_callback = event_callback
         self._packet_observer = packet_observer
+
         resolved_sample_rate = (
             ble_config.sampling_rate if ble_config is not None else sample_rate_hz
         )
@@ -1071,50 +1583,18 @@ class BleakEmgSource(EmgDeviceSource):
         )
 
         if ble_config is not None and ble_config.sampling_rate != resolved_sample_rate:
-            self._ble_config = BleDeviceConfig(
-                device_name=ble_config.device_name,
-                sampling_rate=resolved_sample_rate,
-                config_u=ble_config.config_u,
-                config_m=ble_config.config_m,
-                config_d=ble_config.config_d,
-                enable_time_sync=ble_config.enable_time_sync,
-                time_sync_interval_ms=ble_config.time_sync_interval_ms,
-                time_sync_secret=ble_config.time_sync_secret,
-                scan_timeout_ms=ble_config.scan_timeout_ms,
-                connect_timeout_ms=ble_config.connect_timeout_ms,
-                handshake_timeout_ms=ble_config.handshake_timeout_ms,
-                stall_timeout_ms=ble_config.stall_timeout_ms,
-                reconnect_backoff_base_ms=ble_config.reconnect_backoff_base_ms,
-                reconnect_backoff_max_ms=ble_config.reconnect_backoff_max_ms,
-                tick_unit=ble_config.tick_unit,
-            )
+            self._ble_config = replace(ble_config, sampling_rate=resolved_sample_rate)
         else:
             self._ble_config = ble_config or BleDeviceConfig(sampling_rate=resolved_sample_rate)
 
         self._transport: BleGattTransport = (
             transport if transport is not None else BleakGattTransport(resolved_adapter)
         )
-        self._load_config_on_connect = bool(load_config_on_connect)
         self._enable_auto_reconnect = bool(enable_auto_reconnect)
         self._max_reconnect_attempts = max(1, int(max_reconnect_attempts))
         self._reconnect_deadline_ns: int | None = None
-        self._config_to_start_delay_s = (
-            float(config_to_start_delay_s)
-            if config_to_start_delay_s is not None
-            else BleConstants.CONFIG_TO_START_DELAY_MS / 1000.0
-        )
-        self._start_to_subscribe_delay_s = (
-            float(start_to_subscribe_delay_s)
-            if start_to_subscribe_delay_s is not None
-            else BleConstants.START_TO_SUBSCRIBE_DELAY_MS / 1000.0
-        )
         self._max_packets_per_read = max(1, int(max_packets_per_read))
         self._clock_fn = clock_fn
-        self._wall_clock_ms_fn = (
-            wall_clock_ms_fn
-            if wall_clock_ms_fn is not None
-            else (lambda: int(time.time() * 1000))
-        )
         self._sleep_fn = sleep_fn
         self._uses_custom_sleep = sleep_fn is not time.sleep
 
@@ -1122,18 +1602,44 @@ class BleakEmgSource(EmgDeviceSource):
             source_kind=self._source_kind,
             device_id=self._device_id,
             sample_rate_hz=self._sample_rate_hz,
-            tick_unit=self._ble_config.tick_unit,
+            tick_unit="us",
         )
-        self._link_diagnostics = BleLinkDiagnostics(
-            backend_name=resolved_adapter.backend_name(),
-        )
+        self._link_diagnostics = BleLinkDiagnostics(backend_name=resolved_adapter.backend_name())
+
+        # Decoupled callback -> consumer queue + head timestamp mirror for O(1) oldest_age_ms
         self._packet_queue: queue.Queue[tuple[int, bytes]] = queue.Queue(
             maxsize=notification_queue_size
         )
+        self._queue_timestamps: deque[int] = deque()
+        self._ingress_window: deque[tuple[int, int]] = deque()
+
+        # Bounded early-packet buffer (<= 64 packets) while awaiting START_STREAM FAD2 ACK
+        self._early_packets: deque[tuple[int, int, int, int, bytes]] = deque()
+        self._awaiting_start_ack = False
+
         self._parser_lock = threading.Lock()
         self._notification_lock = threading.RLock()
-        # Only the maintenance thread touches GATT while a job is running. P2
-        # owns decoding; it pauses decoding during reconnect's epoch transition.
+        self._ctrl_lock = threading.RLock()
+
+        # Connection generation, V5 protocol state, and idempotent transaction tracking
+        self._conn_gen: int = 0
+        self._next_txn_id: int = 1
+        self._fad0_caps: V5Fad0Capabilities | None = None
+        self._device_info: V5DeviceInfo | None = None
+        self._active_cfg_ver: int = 0
+        self._active_stream_id: int = 0
+        self._last_stream_id: int = 0
+        self._effective_n_max: int = 0
+        self._has_received_first_stream_packet: bool = False
+
+        # Serialized FAD2 response waiting
+        self._ack_event = threading.Event()
+        self._expected_txn_id: int | None = None
+        self._pending_query_target_txn: int | None = None
+        self._received_resp: V5ControlResponse | None = None
+        self._received_resp_host_ns: int = 0
+
+        # Background maintenance thread (for P2 worker non-blocking reconnect)
         self._background_control = False
         self._control_thread: threading.Thread | None = None
         self._control_kind: str | None = None
@@ -1141,25 +1647,21 @@ class BleakEmgSource(EmgDeviceSource):
         self._control_cancel = threading.Event()
         self._accept_fad3 = False
         self._stream_start_requested = False
-        self._ack_lock = self._notification_lock
-        self._ack_event = threading.Event()
-        self._expected_ack: tuple[int, int] | None = None
-        self._command_ack: dict[str, Any] | None = None
-        self._heartbeat_deadline_ns: int | None = None
-        self._stop_ack_deadline_ns: int | None = None
+
         self._discovered_cache: dict[str, BleDiscoveredDevice] = {}
         self._keep_connection = False
         self._idle_reconnect_attempt = 0
         self._idle_reconnect_after_ns = 0
+        self._manual_disconnect = False
+        self._unexpected_disconnect_pending = False
+        self._stream_start_mono_ns = 0
+        self._last_packet_mono_ns = 0
 
-        self._manual_disconnect: bool = False
-        self._unexpected_disconnect_pending: bool = False
-        self._stream_start_mono_ns: int = 0
-        self._last_packet_mono_ns: int = 0
-        self._last_heartbeat_mono_ns: int = 0
+    # ------------------------------------------------------------------
+    # Properties & Background Control Plumbing
+    # ------------------------------------------------------------------
 
     def enable_background_control(self) -> None:
-        """P2 worker mode; synchronous acceptance callers keep their deterministic API."""
         self._background_control = True
 
     @property
@@ -1172,21 +1674,21 @@ class BleakEmgSource(EmgDeviceSource):
         self._transport.cancel_pending()
 
     def settle_control(self) -> None:
-        """Called by the lifecycle worker, never by the P2 command loop."""
         thread = self._control_thread
         if thread is not None and thread is not threading.current_thread():
             self.cancel_control()
             thread.join()
         self._control_thread = None
         self._control_kind = None
-        # A device rejection is a terminal audit event even if STOP races it.
         error, self._control_error = self._control_error, None
         if error is not None:
             raise error
 
     def _check_control_cancelled(self) -> None:
-        if (threading.current_thread() is self._control_thread
-                and self._control_cancel.is_set()):
+        if (
+            threading.current_thread() is self._control_thread
+            and self._control_cancel.is_set()
+        ):
             raise InterruptedError("BLE maintenance cancelled")
 
     def _control_sleep(self, seconds: float) -> None:
@@ -1224,25 +1726,12 @@ class BleakEmgSource(EmgDeviceSource):
         self._control_thread = threading.Thread(target=run, name="ble-maintenance", daemon=True)
         self._control_thread.start()
 
+    def poll_control(self) -> None:
+        self._poll_control()
+
     def quality_snapshot(self, *, full_audit: bool = True):
         with self._parser_lock:
             return super().quality_snapshot(full_audit=full_audit)
-
-    def poll_control(self) -> None:
-        """Deliver maintenance errors even while recovery has cleared streaming state."""
-        self._poll_control()
-
-    def link_snapshot(self, *, full_audit: bool = True) -> dict[str, Any]:
-        with self._notification_lock:
-            snapshot = self._link_diagnostics.to_dict(full_audit=full_audit)
-        protocol = self.diagnostics.active_wire_protocol
-        minimum = {BleConstants.WIRE_PROTOCOL_V3: BleConstants.FAD3_V3_MIN_ATT_MTU,
-                   BleConstants.WIRE_PROTOCOL_V4: BleConstants.FAD3_V4_MIN_ATT_MTU}.get(protocol)
-        mtu = snapshot.get("negotiated_mtu")
-        snapshot.update(wire_protocol=protocol, required_att_mtu=minimum,
-                        mtu_sufficient=(mtu >= minimum if mtu is not None
-                                        and minimum is not None else None))
-        return snapshot
 
     @property
     def source_kind(self) -> EmgSourceKind:
@@ -1254,7 +1743,7 @@ class BleakEmgSource(EmgDeviceSource):
 
     @property
     def configured_tick_unit(self) -> str:
-        return self._ble_config.tick_unit
+        return "us"
 
     @property
     def transport(self) -> BleGattTransport:
@@ -1277,16 +1766,37 @@ class BleakEmgSource(EmgDeviceSource):
         return self._link_diagnostics.phase
 
     @property
+    def fad0_capabilities(self) -> V5Fad0Capabilities | None:
+        return self._fad0_caps
+
+    @property
+    def device_info(self) -> V5DeviceInfo | None:
+        return self._device_info
+
+    @property
+    def active_stream_id(self) -> int:
+        return self._active_stream_id
+
+    @property
+    def active_cfg_ver(self) -> int:
+        return self._active_cfg_ver
+
+    @property
+    def conn_gen(self) -> int:
+        return self._conn_gen
+
+    @property
+    def has_received_first_stream_packet(self) -> bool:
+        return self._has_received_first_stream_packet
+
+    @property
     def connection_requested(self) -> bool:
-        """Whether the operator still wants this persistent link (including idle recovery)."""
         return self._keep_connection and not self._manual_disconnect
 
     def cache_discovered_device(self, device: BleDiscoveredDevice) -> None:
-        """Reuse a device descriptor scanned by the worker on this transport."""
         self._discovered_cache[device.device_id] = device
 
     def forget_discovered_device(self) -> None:
-        """Require fresh discovery of this target after a failed connection."""
         self._discovered_cache.pop(self._device_id, None)
 
     @property
@@ -1294,12 +1804,10 @@ class BleakEmgSource(EmgDeviceSource):
         return self._discovered_cache.get(self._device_id)
 
     def discover_devices(self, timeout_s: float | None = None) -> list[BleDiscoveredDevice]:
-        """Discover nearby BLE devices prioritizing FADE/FADD service UUIDs over name."""
         prev_phase = self._link_diagnostics.phase
         if prev_phase == BleConnectionPhase.IDLE:
             with self._notification_lock:
                 self._link_diagnostics.phase = BleConnectionPhase.SCANNING
-
         scan_timeout = (
             float(timeout_s)
             if timeout_s is not None
@@ -1320,133 +1828,48 @@ class BleakEmgSource(EmgDeviceSource):
                 with self._notification_lock:
                     self._link_diagnostics.phase = prev_phase
 
-    def _on_fad2_notification(self, payload: bytes) -> None:
+    # ------------------------------------------------------------------
+    # Four-Layer Ingress Metering & Snapshots (04-上位机软件架构.md §3.1)
+    # ------------------------------------------------------------------
+
+    def ingress_snapshot(self, now_host_ns: int | None = None) -> dict[str, Any]:
+        """Layer 1 & 2 callback ingress and queue depth/age telemetry."""
+        now_ns = self._clock_fn() if now_host_ns is None else int(now_host_ns)
+        cutoff = now_ns - 500_000_000
         with self._notification_lock:
-            text = payload.decode("utf-8", errors="replace")
-            self._link_diagnostics.fad2_responses.append(text)
-            self._record_event("fad2_response", payload_hex=payload.hex(), text=text)
-            try:
-                response = json.loads(text)
-            except (ValueError, TypeError):
-                return
-            if not isinstance(response, dict):
-                return
-            with self._ack_lock:
-                if (response.get("cmd"), response.get("req")) == (5, BleConstants.STOP_REQUEST_ID):
-                    if self._stop_ack_deadline_ns is not None:
-                        self._stop_ack_deadline_ns = None
-                        accepted = self._ack_is_success(response)
-                        self._link_diagnostics.stop_response_status = (
-                            "acknowledged" if accepted else "rejected"
-                        )
-                        if accepted:
-                            self._link_diagnostics.stop_ack_count += 1
-                        else:
-                            self._link_diagnostics.stop_rejected_count += 1
-                        self._record_event("stop_response_observed", response=response,
-                                           ack_required=False)
-                    return
-                if (response.get("cmd"), response.get("req")) == (4, 4):
-                    if self._heartbeat_deadline_ns is not None:
-                        self._heartbeat_deadline_ns = None
-                        if self._ack_is_success(response):
-                            self._link_diagnostics.heartbeat_ack_count += 1
-                            self._record_event("heartbeat_acknowledged", response=response)
-                        else:
-                            self._link_diagnostics.heartbeat_rejected_count += 1
-                            self._record_event("heartbeat_rejected", response=response)
-                    return
-                if (self._expected_ack == (response.get("cmd"), response.get("req"))
-                        and self._command_ack is None):
-                    self._command_ack = response
-                    self._ack_event.set()
-
-    @staticmethod
-    def _ack_is_success(response: dict[str, Any]) -> bool:
-        return (
-            response.get("status") in ("ok", "success") or response.get("ok") in (1, True)
-        ) and response.get("ok") not in (0, False) and response.get("status") not in (
-            "error", "fail", "failed", "failure"
-        )
-
-    def _write_acknowledged_command(self, payload: bytes) -> None:
-        """Serialize application commands using matching FAD2 replies, not write completion."""
-        self._check_control_cancelled()
-        command = json.loads(payload)
-        cmd, req = command["cmd"], command.get("req", 4)
-        deadline = self._clock_fn() + self._ble_config.handshake_timeout_ms * 1_000_000
-        if self._reconnect_deadline_ns is not None:
-            deadline = min(deadline, self._reconnect_deadline_ns)
-        with self._ack_lock:
-            self._expected_ack = (cmd, req)
-            self._command_ack = None
-            self._ack_event.clear()
-        try:
-            if self._clock_fn() >= deadline:
-                raise TimeoutError(f"No time remaining for FAD2 cmd={cmd} req={req}")
-            self._transport.write_fad1(payload)
-            counter = {
-                7: "cmd7_load_config_sent_count", 8: "cmd8_config_sent_count",
-                3: "cmd3_start_sent_count", 5: "cmd5_stop_sent_count",
-            }[cmd]
-            with self._notification_lock:
-                setattr(self._link_diagnostics, counter,
-                        getattr(self._link_diagnostics, counter) + 1)
-            self._record_event("command_sent", cmd=cmd, req=req)
-            while not self._ack_event.is_set():
-                self._check_control_cancelled()
-                remaining_s = (deadline - self._clock_fn()) / 1e9
-                if remaining_s <= 0:
-                    with self._notification_lock:
-                        self._link_diagnostics.command_ack_timeout_count += 1
-                    raise TimeoutError(f"FAD2 acknowledgement timed out: cmd={cmd} req={req}")
-                if not self._transport.is_connected():
-                    raise ConnectionError(f"Disconnected while awaiting FAD2 cmd={cmd} req={req}")
-                if self._uses_custom_sleep:
-                    self._sleep_fn(min(0.01, remaining_s))
-                else:
-                    self._ack_event.wait(min(0.05, remaining_s))
-            self._check_control_cancelled()
-            with self._ack_lock:
-                response = self._command_ack
-            if response is None:
-                raise ConnectionError(f"Disconnected while awaiting FAD2 cmd={cmd} req={req}")
-            accepted = self._ack_is_success(response)
-            if not accepted:
-                with self._notification_lock:
-                    self._link_diagnostics.command_rejected_count += 1
-                raise BleCommandRejected(response)
-            if cmd == 8 and "sr" in response and response["sr"] != command["sr"]:
-                with self._notification_lock:
-                    self._link_diagnostics.command_rejected_count += 1
-                raise RuntimeError(f"FAD2 rejected/mismatched cmd={cmd} req={req}: {response}")
-            with self._notification_lock:
-                self._link_diagnostics.command_ack_count += 1
-            self._record_event("command_acknowledged", cmd=cmd, req=req, response=response)
-        finally:
-            with self._ack_lock:
-                self._expected_ack = None
-
-    def _on_fad3_notification(self, payload: bytes) -> None:
-        with self._notification_lock:
-            # Timestamp and enqueue share the lock used by the empty-queue watermark check.
-            now_ns = self._clock_fn()
-            self._link_diagnostics.fad3_notification_count += 1
-            self._link_diagnostics.max_notification_bytes = max(
-                self._link_diagnostics.max_notification_bytes, len(payload)
+            while self._ingress_window and self._ingress_window[0][0] < cutoff:
+                self._ingress_window.popleft()
+            samples_win = sum(c for _, c in self._ingress_window)
+            if len(self._ingress_window) >= 2:
+                span_s = max(
+                    0.001, (self._ingress_window[-1][0] - self._ingress_window[0][0]) / 1e9
+                )
+                rate_hz = (samples_win - self._ingress_window[0][1]) / span_s
+            else:
+                rate_hz = samples_win / 0.5 if samples_win else 0.0
+            q_depth = self._packet_queue.qsize()
+            oldest_age_ms = (
+                max(0.0, (now_ns - self._queue_timestamps[0]) / 1_000_000.0)
+                if self._queue_timestamps
+                else 0.0
             )
-            if not self._accept_fad3:
-                self._link_diagnostics.notification_inactive_count += 1
-                return
-            self._last_packet_mono_ns = now_ns
-            try:
-                self._packet_queue.put_nowait((now_ns, bytes(payload)))
-                self._link_diagnostics.notification_enqueued_count += 1
-            except queue.Full:
-                self._link_diagnostics.notification_overflow_count += 1
+            d = self._link_diagnostics
+            return {
+                "ingress_packets": d.ingress_packets,
+                "ingress_samples_nominal": d.ingress_samples_nominal,
+                "ingress_bytes": d.ingress_bytes,
+                "ingress_bad_header_count": d.ingress_bad_header_count,
+                "ingress_rate_hz_0_5s": rate_hz,
+                "queue_depth": q_depth,
+                "oldest_queued_age_ms": oldest_age_ms,
+                "notification_overflow_count": d.notification_overflow_count,
+                "early_packet_buffered_count": d.early_packet_buffered_count,
+                "early_packet_accepted_count": d.early_packet_accepted_count,
+                "early_packet_discarded_count": d.early_packet_discarded_count,
+                "wrong_stream_dropped_count": d.wrong_stream_dropped_count,
+            }
 
     def notification_accounting(self) -> dict[str, int]:
-        """Snapshot notification counts, including intentional discards between stream epochs."""
         with self._notification_lock:
             diag = self._link_diagnostics
             return {
@@ -1456,24 +1879,116 @@ class BleakEmgSource(EmgDeviceSource):
                 "overflow": diag.notification_overflow_count,
                 "discarded": diag.notification_discarded_count,
                 "inactive": diag.notification_inactive_count,
-                "pending": (diag.notification_enqueued_count
-                            - diag.notification_dequeued_count - diag.notification_discarded_count),
+                "bad_header": diag.ingress_bad_header_count,
+                "wrong_stream": diag.wrong_stream_dropped_count,
+                "pending": (
+                    diag.notification_enqueued_count
+                    - diag.notification_dequeued_count
+                    - diag.notification_discarded_count
+                ),
             }
+
+    def link_snapshot(self, *, full_audit: bool = True) -> dict[str, Any]:
+        with self._notification_lock:
+            snapshot = self._link_diagnostics.to_dict(full_audit=full_audit)
+        mtu = snapshot.get("negotiated_mtu")
+        snapshot.update(
+            wire_protocol=BleConstants.WIRE_PROTOCOL_V5,
+            required_att_mtu=BleConstants.FAD3_MIN_MTU,
+            mtu_sufficient=(mtu >= BleConstants.FAD3_MIN_MTU if mtu is not None else None),
+            ingress_metrics=self.ingress_snapshot(),
+        )
+        return snapshot
+
+    # ------------------------------------------------------------------
+    # Minimal BLE Notification Callbacks (bleak-gatt-loop)
+    # ------------------------------------------------------------------
+
+    def _record_event(self, event_name: str, **details: Any) -> None:
+        if self._event_callback is not None:
+            self._event_callback(event_name, self._clock_fn(), details)
+
+    def _on_fad2_notification(self, payload: bytes) -> None:
+        now_ns = self._clock_fn()
+        raw = bytes(payload)
+        with self._notification_lock:
+            self._link_diagnostics.fad2_responses.append(raw.hex())
+            self._record_event("fad2_response", payload_hex=raw.hex())
+            try:
+                resp = decode_fad2_response(raw)
+            except ValueError:
+                return
+            if self._expected_txn_id is None:
+                return
+            matched = resp.txn_id == self._expected_txn_id or (
+                self._pending_query_target_txn is not None
+                and resp.txn_id == self._pending_query_target_txn
+            )
+            if matched and self._received_resp is None:
+                self._received_resp = resp
+                self._received_resp_host_ns = now_ns
+                self._ack_event.set()
+
+    def _enqueue_valid_fad3_locked(self, now_ns: int, count: int, raw: bytes) -> None:
+        self._link_diagnostics.ingress_packets += 1
+        self._link_diagnostics.ingress_samples_nominal += count
+        self._ingress_window.append((now_ns, count))
+        cutoff = now_ns - 500_000_000
+        while self._ingress_window and self._ingress_window[0][0] < cutoff:
+            self._ingress_window.popleft()
+        self._has_received_first_stream_packet = True
+        self._last_packet_mono_ns = now_ns
+        try:
+            self._packet_queue.put_nowait((now_ns, raw))
+            self._queue_timestamps.append(now_ns)
+            self._link_diagnostics.notification_enqueued_count += 1
+        except queue.Full:
+            self._link_diagnostics.notification_overflow_count += 1
+
+    def _on_fad3_notification(self, payload: bytes) -> None:
+        """Minimal callback: read mono_ns, O(1) V5 header check, meter, enqueue non-blocking."""
+        now_ns = self._clock_fn()
+        ok, count, stream_id = validate_fad3_header_fast(payload)
+        with self._notification_lock:
+            self._link_diagnostics.fad3_notification_count += 1
+            self._link_diagnostics.ingress_bytes += len(payload)
+            if len(payload) > self._link_diagnostics.max_notification_bytes:
+                self._link_diagnostics.max_notification_bytes = len(payload)
+            if not ok:
+                self._link_diagnostics.ingress_bad_header_count += 1
+                return
+            raw = bytes(payload)
+            if self._awaiting_start_ack:
+                if len(self._early_packets) < BleConstants.EARLY_PACKET_BUFFER_MAX:
+                    self._early_packets.append((self._conn_gen, now_ns, count, stream_id, raw))
+                    self._link_diagnostics.early_packet_buffered_count += 1
+                else:
+                    self._link_diagnostics.early_packet_overflow_count += 1
+                return
+            if not self._accept_fad3:
+                self._link_diagnostics.notification_inactive_count += 1
+                return
+            if self._active_stream_id != 0 and stream_id != self._active_stream_id:
+                self._link_diagnostics.wrong_stream_dropped_count += 1
+                return
+            self._enqueue_valid_fad3_locked(now_ns, count, raw)
 
     def _on_transport_disconnected(self) -> None:
         with self._notification_lock:
             was_connected = self._connected
+            self._conn_gen += 1
+            self._link_diagnostics.conn_gen = self._conn_gen
             self._connected = False
+            self._accept_fad3 = False
+            self._awaiting_start_ack = False
+            self._early_packets.clear()
+            self._active_stream_id = 0
             self._link_diagnostics.connected = False
             self._link_diagnostics.phase1_ready = False
             self._link_diagnostics.fad2_subscribed = False
             self._link_diagnostics.fad3_subscribed = False
-            with self._notification_lock:
-                self._accept_fad3 = False
+            self._link_diagnostics.active_stream_id = 0
             self._ack_event.set()
-            with self._ack_lock:
-                self._heartbeat_deadline_ns = None
-                self._stop_ack_deadline_ns = None
             if not self._manual_disconnect and was_connected:
                 self._unexpected_disconnect_pending = True
                 self._link_diagnostics.unexpected_disconnect_count += 1
@@ -1481,25 +1996,272 @@ class BleakEmgSource(EmgDeviceSource):
             elif not self._manual_disconnect:
                 self._record_event("connection_attempt_disconnected")
 
-    def _record_event(self, event_name: str, **details: Any) -> None:
-        if self._event_callback is not None:
-            self._event_callback(event_name, self._clock_fn(), details)
+    # ------------------------------------------------------------------
+    # Serialized V5 Control Plane with Idempotent QUERY_TXN Recovery
+    # ------------------------------------------------------------------
+
+    def _alloc_txn_id(self) -> int:
+        tid = self._next_txn_id
+        self._next_txn_id = 1 if tid >= 0xFFFF else tid + 1
+        return tid
+
+    def _wait_for_response(
+        self, expected_txn_id: int, deadline_ns: int, *, query_target_txn: int | None = None
+    ) -> tuple[V5ControlResponse | None, int]:
+        while not self._ack_event.is_set():
+            self._check_control_cancelled()
+            remaining_s = (deadline_ns - self._clock_fn()) / 1e9
+            if remaining_s <= 0.0:
+                return None, self._clock_fn()
+            if not self._transport.is_connected():
+                raise ConnectionError(
+                    f"Disconnected while awaiting V5 FAD2 txn={expected_txn_id}"
+                )
+            if self._uses_custom_sleep:
+                self._sleep_fn(min(0.01, remaining_s))
+            else:
+                self._ack_event.wait(min(0.05, remaining_s))
+        self._check_control_cancelled()
+        with self._notification_lock:
+            return self._received_resp, self._received_resp_host_ns
+
+    def _execute_ctrl_txn(
+        self,
+        opcode: V5Opcode,
+        payload: bytes,
+        txn_id: int,
+        *,
+        timeout_s: float | None = None,
+        allow_query_txn: bool = True,
+    ) -> tuple[V5ControlResponse, int]:
+        """Execute one serialized FAD1->FAD2 transaction; recover dropped ACKs via QUERY_TXN."""
+        self._check_control_cancelled()
+        base_timeout_s = (
+            float(timeout_s)
+            if timeout_s is not None
+            else self._ble_config.command_timeout_ms / 1000.0
+        )
+        with self._ctrl_lock:
+            deadline = self._clock_fn() + round(base_timeout_s * 1_000_000_000)
+            if self._reconnect_deadline_ns is not None:
+                deadline = min(deadline, self._reconnect_deadline_ns)
+            if self._clock_fn() >= deadline:
+                raise TimeoutError(f"No time remaining for V5 {opcode.name} txn={txn_id}")
+
+            with self._notification_lock:
+                self._expected_txn_id = txn_id
+                self._pending_query_target_txn = None
+                self._received_resp = None
+                self._ack_event.clear()
+
+            try:
+                self._transport.write_fad1(payload)
+                self._record_event("v5_cmd_sent", opcode=opcode.name, txn_id=txn_id)
+                resp, resp_ns = self._wait_for_response(txn_id, deadline)
+            finally:
+                with self._notification_lock:
+                    self._expected_txn_id = None
+                    self._pending_query_target_txn = None
+
+            # If primary FAD2 ACK timed out while link is still up, query firmware txn cache!
+            if resp is None and allow_query_txn and self._transport.is_connected():
+                with self._notification_lock:
+                    self._link_diagnostics.command_ack_timeout_count += 1
+                for _ in range(max(1, self._ble_config.query_txn_retries)):
+                    q_txn = self._alloc_txn_id()
+                    q_payload = encode_query_txn_req(q_txn, txn_id)
+                    q_deadline = self._clock_fn() + round(base_timeout_s * 1_000_000_000)
+                    if self._reconnect_deadline_ns is not None:
+                        q_deadline = min(q_deadline, self._reconnect_deadline_ns)
+                    with self._notification_lock:
+                        self._expected_txn_id = q_txn
+                        self._pending_query_target_txn = txn_id
+                        self._received_resp = None
+                        self._ack_event.clear()
+                        self._link_diagnostics.query_txn_sent_count += 1
+                    try:
+                        self._transport.write_fad1(q_payload)
+                        q_resp, q_ns = self._wait_for_response(
+                            q_txn, q_deadline, query_target_txn=txn_id
+                        )
+                    finally:
+                        with self._notification_lock:
+                            self._expected_txn_id = None
+                            self._pending_query_target_txn = None
+                    if q_resp is not None:
+                        if isinstance(q_resp, V5ErrorResponse) and q_resp.txn_id == q_txn:
+                            # Firmware does not have original txn cached -> never blindly re-run!
+                            raise TimeoutError(
+                                f"V5 {opcode.name} txn={txn_id} timed out and QUERY_TXN "
+                                f"returned {q_resp.err_code.name}"
+                            )
+                        with self._notification_lock:
+                            self._link_diagnostics.query_txn_recovered_count += 1
+                        resp, resp_ns = q_resp, q_ns
+                        break
+
+            if resp is None:
+                if not self._transport.is_connected():
+                    raise ConnectionError(f"Disconnected during V5 {opcode.name} txn={txn_id}")
+                raise TimeoutError(f"V5 {opcode.name} txn={txn_id} timed out awaiting FAD2")
+
+            if isinstance(resp, V5ErrorResponse):
+                with self._notification_lock:
+                    self._link_diagnostics.command_rejected_count += 1
+                raise BleCommandRejected(resp)
+
+            with self._notification_lock:
+                self._link_diagnostics.command_ack_count += 1
+            self._record_event("v5_cmd_ack", opcode=opcode.name, txn_id=txn_id)
+            return resp, resp_ns
+
+    def read_info_pages(self) -> V5DeviceInfo:
+        """Serially read GET_INFO_PAGE(0..2) over FAD1/FAD2."""
+        pages: dict[int, bytes] = {}
+        for page_id in range(BleConstants.INFO_PAGE_COUNT):
+            tid = self._alloc_txn_id()
+            resp, _ = self._execute_ctrl_txn(
+                V5Opcode.GET_INFO_PAGE, encode_get_info_page_req(tid, page_id), tid
+            )
+            if not isinstance(resp, V5InfoPageResponse):
+                raise RuntimeError(f"Unexpected response to GET_INFO_PAGE({page_id}): {resp!r}")
+            pages[resp.page_id] = resp.data
+        info = parse_v5_info_pages(pages)
+        self._device_info = info
+        with self._notification_lock:
+            self._link_diagnostics.device_uid_hex = info.device_uid_hex
+            self._link_diagnostics.fw_version = info.fw_version_str
+        return info
+
+    def send_set_config(
+        self,
+        *,
+        sample_rate_hz: int | None = None,
+        fl_code: int | None = None,
+        fh_code: int | None = None,
+        dsp_flags: int | None = None,
+        max_pkt_n: int | None = None,
+    ) -> V5SetConfigResponse:
+        rate_hz = self._sample_rate_hz if sample_rate_hz is None else int(sample_rate_hz)
+        rc = rate_hz_to_v5_code(rate_hz)
+        tid = self._alloc_txn_id()
+        payload = encode_set_config_req(
+            tid,
+            rc,
+            fl_code=self._ble_config.fl_code if fl_code is None else int(fl_code),
+            fh_code=self._ble_config.fh_code if fh_code is None else int(fh_code),
+            dsp_flags=self._ble_config.dsp_flags if dsp_flags is None else int(dsp_flags),
+            max_pkt_n=self._ble_config.max_pkt_n if max_pkt_n is None else int(max_pkt_n),
+        )
+        with self._notification_lock:
+            self._link_diagnostics.set_config_sent_count += 1
+        resp, _ = self._execute_ctrl_txn(V5Opcode.SET_CONFIG, payload, tid)
+        if not isinstance(resp, V5SetConfigResponse):
+            raise RuntimeError(f"Unexpected response to SET_CONFIG: {resp!r}")
+        self._active_cfg_ver = resp.cfg_ver
+        with self._notification_lock:
+            self._link_diagnostics.active_cfg_ver = resp.cfg_ver
+            self._link_diagnostics.last_configured_rate_hz = rate_hz
+        return resp
+
+    def send_mark(self, mark_kind: V5MarkKind) -> V5MarkResponse:
+        if not self._streaming or self._active_stream_id == 0:
+            raise RuntimeError("Cannot send V5 MARK while not streaming")
+        tid = self._alloc_txn_id()
+        payload = encode_mark_req(tid, self._active_stream_id, mark_kind)
+        with self._notification_lock:
+            self._link_diagnostics.mark_sent_count += 1
+        resp, _ = self._execute_ctrl_txn(V5Opcode.MARK, payload, tid)
+        if not isinstance(resp, V5MarkResponse):
+            raise RuntimeError(f"Unexpected response to MARK: {resp!r}")
+        return resp
+
+    def send_clock_probe(self) -> V5ClockProbeSample:
+        if not self._connected or not self._transport.is_connected():
+            raise RuntimeError("Cannot send CLOCK_PROBE when disconnected")
+        tid = self._alloc_txn_id()
+        payload = encode_clock_probe_req(tid)
+        with self._notification_lock:
+            self._link_diagnostics.clock_probe_sent_count += 1
+        t1_ns = self._clock_fn()
+        resp, t4_ns = self._execute_ctrl_txn(V5Opcode.CLOCK_PROBE, payload, tid)
+        if not isinstance(resp, V5ClockProbeResponse):
+            raise RuntimeError(f"Unexpected response to CLOCK_PROBE: {resp!r}")
+        return V5ClockProbeSample(
+            txn_id=resp.txn_id,
+            t1_host_ns=t1_ns,
+            t2_dev_us=resp.t2_us,
+            t3_dev_us=resp.t3_us,
+            t4_host_ns=t4_ns,
+        )
+
+    def get_device_stats(self, stream_id: int | None = None) -> V5DeviceStatsSnapshot:
+        """Serially fetch GET_STATS pages 0..2 sharing one atomic snapshot_id."""
+        sid = (
+            (self._active_stream_id or self._last_stream_id)
+            if stream_id is None
+            else int(stream_id)
+        )
+        if sid == 0:
+            raise RuntimeError("No active or recently stopped stream_id for GET_STATS")
+        pages: dict[int, bytes] = {}
+        snap_id = 0
+        for page_id in range(BleConstants.STATS_PAGE_COUNT):
+            tid = self._alloc_txn_id()
+            payload = encode_get_stats_req(tid, sid, snap_id, page_id)
+            with self._notification_lock:
+                self._link_diagnostics.get_stats_sent_count += 1
+            resp, _ = self._execute_ctrl_txn(V5Opcode.GET_STATS, payload, tid)
+            if not isinstance(resp, V5GetStatsPageResponse):
+                raise RuntimeError(f"Unexpected response to GET_STATS(page={page_id}): {resp!r}")
+            if page_id == 0:
+                snap_id = resp.snapshot_id
+            elif resp.snapshot_id != snap_id:
+                raise RuntimeError(
+                    f"GET_STATS snapshot_id mismatch across pages: {snap_id} vs {resp.snapshot_id}"
+                )
+            pages[resp.page_id] = resp.metrics
+        return V5DeviceStatsSnapshot(
+            stream_id=sid,
+            snapshot_id=snap_id,
+            page0=unpack_stats_page0(pages[0]),
+            page1=unpack_stats_page1(pages[1]),
+            page2=unpack_stats_page2(pages[2]),
+        )
+
+    # ------------------------------------------------------------------
+    # Phase 1 Connect / Phase 2 Start / Stop / Reconfigure / Disconnect
+    # ------------------------------------------------------------------
+
+    def _clear_packet_queue_locked(self) -> int:
+        discarded = 0
+        while True:
+            try:
+                self._packet_queue.get_nowait()
+                if self._queue_timestamps:
+                    self._queue_timestamps.popleft()
+                discarded += 1
+            except queue.Empty:
+                break
+        self._queue_timestamps.clear()
+        self._link_diagnostics.notification_discarded_count += discarded
+        return discarded
 
     def _perform_phase1_connect(
-        self, *, timeout_s: float | None = None,
+        self,
+        *,
+        timeout_s: float | None = None,
         gatt_probe: Callable[[str, int | None], None] | None = None,
         continue_after_probe: bool = False,
     ) -> None:
-        """Execute Phase 1 GATT connection, FAD2 subscription, and optional battery/cmd=7."""
+        """Strict V5 connect: GATT 0xFADE/FAD0 -> Read FAD0 -> Sub FAD2 -> GET_INFO(0..2)."""
         self._check_control_cancelled()
         with self._notification_lock:
+            self._conn_gen += 1
+            self._next_txn_id = 1
+            self._link_diagnostics.conn_gen = self._conn_gen
             self._link_diagnostics.phase = BleConnectionPhase.CONNECTING
-        requested_services = (
-            BleConstants.SERVICE_UUID_PRIMARY,
-            BleConstants.SERVICE_UUID_ALTERNATE,
-        )
-        with self._notification_lock:
-            self._link_diagnostics.requested_services = requested_services
+            self._link_diagnostics.requested_services = (BleConstants.SERVICE_UUID_PRIMARY,)
 
         cached_dev = self._discovered_cache.get(self._device_id)
         raw_dev = cached_dev.raw_device if cached_dev is not None else None
@@ -1507,35 +2269,69 @@ class BleakEmgSource(EmgDeviceSource):
         active_service, mtu = self._transport.connect(
             self._device_id,
             raw_device=raw_dev,
-            timeout_s=(timeout_s if timeout_s is not None
-                       else self._ble_config.connect_timeout_ms / 1000.0),
-            services=requested_services,
+            timeout_s=(
+                timeout_s
+                if timeout_s is not None
+                else self._ble_config.connect_timeout_ms / 1000.0
+            ),
+            services=(BleConstants.SERVICE_UUID_PRIMARY,),
             disconnect_cb=self._on_transport_disconnected,
         )
 
-        self._check_control_cancelled()
-        if gatt_probe is not None:
-            # Acceptance may stop here or resume phase1 on this exact native link.
-            gatt_probe(active_service, mtu)
-            if not continue_after_probe:
-                return
+        try:
+            self._check_control_cancelled()
+            if gatt_probe is not None:
+                gatt_probe(active_service, mtu)
+                if not continue_after_probe:
+                    return
 
-        self._transport.subscribe_fad2(self._on_fad2_notification)
-        with self._notification_lock:
-            self._link_diagnostics.fad2_subscribed = True
-            self._link_diagnostics.active_service_uuid = active_service
-            self._link_diagnostics.negotiated_mtu = int(mtu) if mtu is not None else None
-            self._link_diagnostics.mtu_observation = self._transport.mtu_details["observation"]
-            self._link_diagnostics.mtu_error = self._transport.mtu_details["error"]
+            # 1. Read & validate 0xFAD0 capability summary (zero fallback to legacy firmware!)
+            fad0_bytes = self._transport.read_fad0()
+            try:
+                fad0 = decode_fad0(fad0_bytes)
+            except ValueError as exc:
+                raise NonV5FirmwareError(
+                    f"0xFAD0 能力校验失败（非 1.2.1 V5 固件，禁止回退旧协议）：{exc}"
+                ) from exc
 
-        battery = self._transport.read_battery_level()
-        if battery is not None:
+            self._fad0_caps = fad0
+            eff_mtu = int(mtu) if mtu is not None else fad0.effective_mtu
             with self._notification_lock:
-                self._link_diagnostics.battery_level = int(battery)
+                self._link_diagnostics.active_service_uuid = active_service
+                self._link_diagnostics.negotiated_mtu = eff_mtu
+                self._link_diagnostics.mtu_observation = self._transport.mtu_details["observation"]
+                self._link_diagnostics.mtu_error = self._transport.mtu_details["error"]
+                self._link_diagnostics.fad0_proto_ver = fad0.proto_ver
+                self._link_diagnostics.fad0_proto_minor = fad0.proto_minor
+                self._link_diagnostics.fad0_hw_state = fad0.hw_state
+                self._link_diagnostics.fad0_boot_id = fad0.boot_id
+                self._link_diagnostics.fad0_ring_capacity = fad0.ring_capacity
+                self._link_diagnostics.fad0_default_max_pkt_n = fad0.default_max_pkt_n
+                self._link_diagnostics.battery_level = fad0.battery_level
+                self._active_cfg_ver = fad0.active_cfg_ver
+                self._link_diagnostics.active_cfg_ver = fad0.active_cfg_ver
+                if fad0.is_hw_fault:
+                    self._link_diagnostics.last_error = (
+                        f"Hardware fault reported in FAD0: hw_state=0x{fad0.hw_state:02X}"
+                    )
 
-        if self._load_config_on_connect:
-            cmd7 = BleGattCommandBuilder.build_load_config_command()
-            self._write_acknowledged_command(cmd7)
+            # 2. Subscribe 0xFAD2 and serially fetch GET_INFO_PAGE(0..2)
+            self._transport.subscribe_fad2(self._on_fad2_notification)
+            with self._notification_lock:
+                self._link_diagnostics.fad2_subscribed = True
+            self.read_info_pages()
+        except BaseException:
+            try:
+                self._transport.disconnect()
+            except Exception:
+                pass
+            self._connected = False
+            with self._notification_lock:
+                self._link_diagnostics.connected = False
+                self._link_diagnostics.phase1_ready = False
+                self._link_diagnostics.fad2_subscribed = False
+                self._link_diagnostics.phase = BleConnectionPhase.IDLE
+            raise
 
         self._check_control_cancelled()
         self._connected = True
@@ -1544,188 +2340,232 @@ class BleakEmgSource(EmgDeviceSource):
             self._link_diagnostics.connected = True
             self._link_diagnostics.phase1_ready = True
             self._link_diagnostics.phase = BleConnectionPhase.CONNECTED_PHASE1
-        self._last_heartbeat_mono_ns = self._clock_fn()
         self._idle_reconnect_attempt = 0
         self._idle_reconnect_after_ns = 0
         self._record_event("phase1_connected")
 
     def _perform_phase2_start(self) -> None:
-        """Acknowledge configuration/start, subscribing once per connection to FAD3."""
+        """Strict V5 start: hw_state guard -> Subscribe FAD3 -> SET_CONFIG -> START_STREAM."""
         if not self._connected or not self._transport.is_connected():
             raise RuntimeError("Cannot start Phase 2 stream before Phase 1 connect()")
+        if self._fad0_caps is not None and self._fad0_caps.is_hw_fault:
+            raise V5HardwareFaultError(self._fad0_caps.hw_state)
 
         self._check_control_cancelled()
+        eff_mtu = self._link_diagnostics.negotiated_mtu or (
+            self._fad0_caps.effective_mtu if self._fad0_caps is not None else 23
+        )
+        if eff_mtu < BleConstants.FAD3_MIN_MTU:
+            raise RuntimeError(
+                f"Negotiated ATT MTU {eff_mtu} < minimum V5 MTU {BleConstants.FAD3_MIN_MTU}"
+            )
+
         with self._notification_lock:
             self._link_diagnostics.phase = BleConnectionPhase.STARTING_PHASE2
+            self._clear_packet_queue_locked()
+            self._early_packets.clear()
+            self._has_received_first_stream_packet = False
+
         with self._parser_lock:
             self._parser.begin_clock_epoch(
-                "initial_start" if self._link_diagnostics.cmd3_start_sent_count == 0
+                "initial_start"
+                if self._link_diagnostics.start_stream_sent_count == 0
                 else "stream_restart_or_reconnect"
             )
 
-        # Clear any stale notification frames from previous stream epoch
-        while True:
-            try:
-                self._packet_queue.get_nowait()
-                with self._notification_lock:
-                    self._link_diagnostics.notification_discarded_count += 1
-            except queue.Empty:
-                break
-
-        stage = "cmd=8 configuration"
+        stage = "FAD3 StartNotify"
         try:
-            cmd8 = BleGattCommandBuilder.build_config_command(
-                sampling_rate=self._sample_rate_hz,
-                config_u=self._ble_config.config_u,
-                config_m=self._ble_config.config_m,
-                config_d=self._ble_config.config_d,
-            )
-            self._write_acknowledged_command(cmd8)
-            with self._notification_lock:
-                self._link_diagnostics.last_cmd8_sampling_rate = self._sample_rate_hz
-
-            if self._config_to_start_delay_s > 0.0:
-                self._control_sleep(self._config_to_start_delay_s)
-
-            stage = "cmd=3 start"
-            # Accept early samples while awaiting the start response. A failed start
-            # still owns an active device stream and its queued evidence until cleanup.
-            with self._notification_lock:
-                self._accept_fad3 = True
-            self._stream_start_requested = True
-            self._write_acknowledged_command(BleGattCommandBuilder.build_start_command())
-
-            if self._start_to_subscribe_delay_s > 0.0:
-                self._control_sleep(self._start_to_subscribe_delay_s)
-
-            stage = "FAD3 StartNotify"
+            # 1. FW-08 mandatory: subscribe FAD3 BEFORE SET_CONFIG / START_STREAM
             if not self._link_diagnostics.fad3_subscribed:
                 self._transport.subscribe_fad3(self._on_fad3_notification)
                 with self._notification_lock:
                     self._link_diagnostics.fad3_subscribed = True
-        except Exception as exc:
-            error = f"BLE stream start failed at {stage}: {type(exc).__name__}: {exc}"
+
+            # 2. SET_CONFIG -> active cfg_ver
+            stage = "V5 SET_CONFIG"
+            cfg_resp = self.send_set_config(sample_rate_hz=self._sample_rate_hz)
+
+            # 3. Arm early-packet buffer (<= 64 packets, tagged with conn_gen) -> START_STREAM
+            stage = "V5 START_STREAM"
             with self._notification_lock:
+                start_conn_gen = self._conn_gen
+                self._early_packets.clear()
+                self._awaiting_start_ack = True
+                self._link_diagnostics.start_stream_sent_count += 1
+            self._stream_start_requested = True
+
+            tid = self._alloc_txn_id()
+            start_resp, _ = self._execute_ctrl_txn(
+                V5Opcode.START_STREAM,
+                encode_start_stream_req(tid, cfg_resp.cfg_ver),
+                tid,
+            )
+            if not isinstance(start_resp, V5StartStreamResponse):
+                raise RuntimeError(f"Unexpected response to START_STREAM: {start_resp!r}")
+
+            # 4. Reconcile early FAD3 packets received before START_STREAM FAD2 ACK
+            with self._notification_lock:
+                self._active_stream_id = start_resp.stream_id
+                self._last_stream_id = start_resp.stream_id
+                self._effective_n_max = start_resp.eff_n_max
+                self._link_diagnostics.active_stream_id = start_resp.stream_id
+                self._link_diagnostics.effective_n_max = start_resp.eff_n_max
+                self._awaiting_start_ack = False
+                self._accept_fad3 = True
+
+                while self._early_packets:
+                    pkt_gen, pkt_ns, pkt_count, pkt_sid, pkt_bytes = self._early_packets.popleft()
+                    if pkt_gen == start_conn_gen and pkt_sid == start_resp.stream_id:
+                        self._link_diagnostics.early_packet_accepted_count += 1
+                        self._enqueue_valid_fad3_locked(pkt_ns, pkt_count, pkt_bytes)
+                    else:
+                        self._link_diagnostics.early_packet_discarded_count += 1
+                        self._link_diagnostics.wrong_stream_dropped_count += 1
+
+        except Exception as exc:
+            error = f"V5 BLE stream start failed at {stage}: {type(exc).__name__}: {exc}"
+            with self._notification_lock:
+                self._awaiting_start_ack = False
+                self._early_packets.clear()
                 self._link_diagnostics.last_error = error
-            self._record_event("stream_start_failed", stage=stage,
-                               error_type=type(exc).__name__, error=error)
+            self._record_event(
+                "stream_start_failed", stage=stage, error_type=type(exc).__name__, error=error
+            )
             manual_disconnect = self._manual_disconnect
             keep_connection = self._keep_connection
             try:
                 self.disconnect()
             except Exception as cleanup_exc:
-                self._record_event("stream_start_cleanup_failed", error=str(cleanup_exc),
-                                   error_type=type(cleanup_exc).__name__)
+                self._record_event(
+                    "stream_start_cleanup_failed",
+                    error=str(cleanup_exc),
+                    error_type=type(cleanup_exc).__name__,
+                )
             finally:
-                if not isinstance(exc, BleCommandRejected):
+                if not isinstance(exc, (BleCommandRejected, V5HardwareFaultError)):
                     self._manual_disconnect = manual_disconnect
                     self._keep_connection = keep_connection
-            if isinstance(exc, BleCommandRejected):
-                # The device answered: another GATT connection is not a remedy for
-                # a rejected hardware command. Require an explicit operator retry.
+            if isinstance(exc, (BleCommandRejected, V5HardwareFaultError)):
                 raise
             raise RuntimeError(error) from exc
 
         self._check_control_cancelled()
         now_ns = self._clock_fn()
         self._stream_start_mono_ns = now_ns
-        self._last_packet_mono_ns = now_ns
-        self._last_heartbeat_mono_ns = now_ns
-
+        if self._last_packet_mono_ns < now_ns:
+            self._last_packet_mono_ns = now_ns
         self._streaming = True
         with self._notification_lock:
             self._link_diagnostics.phase2_streaming = True
             self._link_diagnostics.phase = BleConnectionPhase.STREAMING
-        self._record_event("phase2_started")
+        self._record_event("phase2_started", stream_id=self._active_stream_id)
 
     def connect(
-        self, *, gatt_probe: Callable[[str, int | None], None] | None = None,
+        self,
+        *,
+        gatt_probe: Callable[[str, int | None], None] | None = None,
         continue_after_probe: bool = False,
     ) -> None:
-        """Establish Phase 1 persistent BLE GATT connection."""
         if self._background_control and threading.current_thread() is not self._control_thread:
             self.settle_control()
         self._manual_disconnect = False
-        self._perform_phase1_connect(gatt_probe=gatt_probe,
-                                     continue_after_probe=continue_after_probe)
+        self._perform_phase1_connect(
+            gatt_probe=gatt_probe, continue_after_probe=continue_after_probe
+        )
         self._keep_connection = gatt_probe is None or continue_after_probe
 
     def start_stream(self) -> None:
-        """Execute Phase 2 handshake (cmd=8 -> cmd=3 -> FAD3) on an active Phase 1 link."""
         if self._background_control and threading.current_thread() is not self._control_thread:
             self.settle_control()
         if not self._connected:
             raise RuntimeError("Cannot start_stream() before connect()")
         self._perform_phase2_start()
 
-    def stop_stream(self) -> None:
-        """Submit cmd5 once and stop local collection; its optional reply cannot close GATT."""
+    def stop_stream(self, *, drain_timeout_ms: int | None = None) -> V5StopStreamResponse | None:
+        """Send V5 STOP_STREAM(stream_id, drain_timeout_ms) while keeping persistent GATT link."""
         if self._background_control and threading.current_thread() is not self._control_thread:
             self.settle_control()
         if not self._streaming and not self._stream_start_requested:
-            return
+            return None
 
+        stop_resp: V5StopStreamResponse | None = None
+        drain_ms = (
+            self._ble_config.drain_timeout_ms
+            if drain_timeout_ms is None
+            else min(2000, max(0, int(drain_timeout_ms)))
+        )
         try:
-            if self._connected and self._transport.is_connected():
-                with self._ack_lock:
-                    self._link_diagnostics.stop_response_status = "unconfirmed"
-                    self._stop_ack_deadline_ns = (
-                        self._clock_fn() + self._ble_config.handshake_timeout_ms * 1_000_000
-                    )
-                self._transport.write_fad1(BleGattCommandBuilder.build_stop_command())
+            if self._connected and self._transport.is_connected() and self._active_stream_id != 0:
+                tid = self._alloc_txn_id()
+                payload = encode_stop_stream_req(tid, self._active_stream_id, drain_ms)
                 with self._notification_lock:
-                    self._link_diagnostics.cmd5_stop_sent_count += 1
-                self._record_event("command_sent", cmd=5, req=BleConstants.STOP_REQUEST_ID,
-                                   acknowledgement_policy="optional_observation")
+                    self._link_diagnostics.stop_stream_sent_count += 1
+                    self._link_diagnostics.stop_response_status = "pending"
+                try:
+                    resp, _ = self._execute_ctrl_txn(
+                        V5Opcode.STOP_STREAM,
+                        payload,
+                        tid,
+                        timeout_s=max(
+                            self._ble_config.command_timeout_ms / 1000.0,
+                            drain_ms / 1000.0 + 1.0,
+                        ),
+                    )
+                    if isinstance(resp, V5StopStreamResponse):
+                        stop_resp = resp
+                        with self._notification_lock:
+                            self._link_diagnostics.stop_ack_count += 1
+                            self._link_diagnostics.stop_response_status = "acknowledged"
+                except TimeoutError:
+                    with self._notification_lock:
+                        self._link_diagnostics.stop_ack_timeout_count += 1
+                        self._link_diagnostics.stop_response_status = "timeout"
+                except BleCommandRejected:
+                    with self._notification_lock:
+                        self._link_diagnostics.stop_rejected_count += 1
+                        self._link_diagnostics.stop_response_status = "rejected"
             else:
                 with self._notification_lock:
                     self._link_diagnostics.stop_response_status = "disconnected_before_write"
-        except Exception as exc:
-            with self._ack_lock:
-                self._stop_ack_deadline_ns = None
-                self._link_diagnostics.stop_response_status = "write_failed"
-            self._record_event("stop_write_failed", error_type=type(exc).__name__, error=str(exc))
-            raise
         finally:
-            # CCCD subscription belongs to the connection. StopNotify/StartNotify
-            # churn is unnecessary and can hang even while the device is notifying.
             with self._notification_lock:
                 self._accept_fad3 = False
-            self._stream_start_requested = False
-            self._streaming = False
-            with self._notification_lock:
+                self._awaiting_start_ack = False
+                self._early_packets.clear()
+                self._active_stream_id = 0
+                self._link_diagnostics.active_stream_id = 0
                 self._link_diagnostics.phase2_streaming = False
                 self._link_diagnostics.phase = (
-                    BleConnectionPhase.CONNECTED_PHASE1 if self._connected
+                    BleConnectionPhase.CONNECTED_PHASE1
+                    if self._connected
                     else BleConnectionPhase.IDLE
                 )
+            self._stream_start_requested = False
+            self._streaming = False
+        return stop_resp
 
-    def reconfigure_stream_parameters(self, *, sample_rate_hz: int, tick_unit: str) -> None:
-        """Stop active streaming via cmd=5 and update rate/tick_unit without GATT disconnect."""
+    def reconfigure_stream_parameters(
+        self, *, sample_rate_hz: int, tick_unit: str = "us"
+    ) -> None:
         resolved_rate = validate_sample_rate_hz(sample_rate_hz)
-        if tick_unit not in ("ms", "us"):
-            raise ValueError("tick_unit must be ms or us")
+        if tick_unit != "us":
+            raise ValueError(f"V5 protocol requires tick_unit='us', got {tick_unit!r}")
         if self._background_control and threading.current_thread() is not self._control_thread:
             self.settle_control()
         if self._streaming or self._stream_start_requested:
             self.stop_stream()
         with self._notification_lock:
-            while True:
-                try:
-                    self._packet_queue.get_nowait()
-                    self._link_diagnostics.notification_discarded_count += 1
-                except queue.Empty:
-                    break
+            self._clear_packet_queue_locked()
             self._sample_rate_hz = resolved_rate
             self._ble_config = replace(
-                self._ble_config, sampling_rate=resolved_rate, tick_unit=tick_unit,
+                self._ble_config, sampling_rate=resolved_rate, tick_unit="us"
             )
             with self._parser_lock:
                 self._parser = EmgPacketParser(
                     source_kind=self._source_kind,
                     device_id=self._device_id,
                     sample_rate_hz=self._sample_rate_hz,
-                    tick_unit=tick_unit,
+                    tick_unit="us",
                 )
 
     @property
@@ -1736,21 +2576,22 @@ class BleakEmgSource(EmgDeviceSource):
         return self._clock_fn()
 
     def reset_stream_session_boundary(self) -> StreamSessionBoundary:
-        """Atomically drop pre-session preview packets and reset parser/diagnostics."""
         if self._background_control and threading.current_thread() is not self._control_thread:
             self.settle_control()
-        packets = []
+        packets: list[tuple[int, bytes]] = []
         now_ns = self._clock_fn()
         with self._notification_lock:
             while True:
                 try:
                     packets.append(self._packet_queue.get_nowait())
+                    if self._queue_timestamps:
+                        self._queue_timestamps.popleft()
                     self._link_diagnostics.notification_discarded_count += 1
                 except queue.Empty:
                     break
+            self._queue_timestamps.clear()
             self._stream_start_mono_ns = now_ns
             self._last_packet_mono_ns = now_ns
-        # Decode outside the notification lock: callbacks stay free to enqueue.
         with self._parser_lock:
             boundary = self._parser.parse_packets_to_batch(packets)
             epoch = self._parser.clock_epoch_id
@@ -1759,7 +2600,6 @@ class BleakEmgSource(EmgDeviceSource):
         return StreamSessionBoundary(boundary, epoch)
 
     def disconnect(self) -> None:
-        """Gracefully stop active streaming (if any) and close the BLE GATT connection."""
         if self._background_control and threading.current_thread() is not self._control_thread:
             self.settle_control()
         self._manual_disconnect = True
@@ -1771,14 +2611,19 @@ class BleakEmgSource(EmgDeviceSource):
             try:
                 self.stop_stream()
             except Exception as exc:
-                self._record_event("stop_during_disconnect_failed", error=str(exc),
-                                   error_type=type(exc).__name__)
+                self._record_event(
+                    "stop_during_disconnect_failed",
+                    error=str(exc),
+                    error_type=type(exc).__name__,
+                )
                 self._streaming = False
                 with self._notification_lock:
                     self._link_diagnostics.phase2_streaming = False
                     self._link_diagnostics.fad3_subscribed = False
 
         with self._notification_lock:
+            self._conn_gen += 1
+            self._link_diagnostics.conn_gen = self._conn_gen
             self._link_diagnostics.phase = BleConnectionPhase.DISCONNECTING
         try:
             self._transport.unsubscribe_fad2()
@@ -1787,103 +2632,41 @@ class BleakEmgSource(EmgDeviceSource):
         self._transport.disconnect()
 
         self._connected = False
+        self._stream_start_requested = False
         with self._notification_lock:
             self._accept_fad3 = False
-        self._stream_start_requested = False
-        with self._ack_lock:
-            self._heartbeat_deadline_ns = None
-            self._stop_ack_deadline_ns = None
-        with self._notification_lock:
+            self._awaiting_start_ack = False
+            self._early_packets.clear()
+            self._active_stream_id = 0
             self._link_diagnostics.connected = False
             self._link_diagnostics.phase1_ready = False
             self._link_diagnostics.fad2_subscribed = False
             self._link_diagnostics.fad3_subscribed = False
+            self._link_diagnostics.active_stream_id = 0
             self._link_diagnostics.phase = BleConnectionPhase.IDLE
 
-    def _maybe_send_time_sync_heartbeat(self, now_ns: int) -> None:
-        if self._background_control and threading.current_thread() is not self._control_thread:
-            if (now_ns - self._last_heartbeat_mono_ns >=
-                    self._ble_config.time_sync_interval_ms * 1_000_000):
-                self._schedule_control("heartbeat", lambda: self._maybe_send_time_sync_heartbeat(
-                    now_ns))
-            return
-        self._check_control_cancelled()
-        with self._ack_lock:
-            if self._stop_ack_deadline_ns is not None and now_ns >= self._stop_ack_deadline_ns:
-                self._stop_ack_deadline_ns = None
-                self._link_diagnostics.stop_ack_timeout_count += 1
-                self._record_event("stop_ack_missing", ack_required=False)
-        if not self._ble_config.enable_time_sync:
-            return
-        if (not self._connected or not self._transport.is_connected()
-                or self._unexpected_disconnect_pending):
-            return
-        with self._ack_lock:
-            if self._heartbeat_deadline_ns is not None:
-                if now_ns < self._heartbeat_deadline_ns:
-                    return
-                self._heartbeat_deadline_ns = None
-                self._link_diagnostics.heartbeat_ack_timeout_count += 1
-                self._record_event("heartbeat_ack_missing", cmd=4, req=4,
-                                   last_notification_mono_ns=self._last_packet_mono_ns)
-        interval_ns = int(self._ble_config.time_sync_interval_ms) * 1_000_000
-        if (now_ns - self._last_heartbeat_mono_ns) >= interval_ns:
-            cmd4 = BleGattCommandBuilder.build_time_sync_command(
-                secret=self._ble_config.time_sync_secret,
-                timestamp_ms=self._wall_clock_ms_fn(),
-            )
-            with self._ack_lock:
-                self._heartbeat_deadline_ns = (
-                    now_ns + min(self._ble_config.handshake_timeout_ms,
-                                 self._ble_config.time_sync_interval_ms) * 1_000_000
-                )
-            try:
-                # FAD2 notifications are not guaranteed delivery. Missing cmd=4 ACK
-                # does not prove a dead link; keep reading FAD3 and let the data
-                # watchdog / actual disconnect callback decide recovery.
-                self._transport.write_fad1(cmd4)
-                with self._notification_lock:
-                    self._link_diagnostics.cmd4_heartbeat_sent_count += 1
-                self._record_event("command_sent", cmd=4, req=4,
-                                   acknowledgement_policy="observed_without_blocking_reader")
-            except Exception as exc:
-                with self._ack_lock:
-                    self._heartbeat_deadline_ns = None
-                self._check_control_cancelled()
-                self._record_event("heartbeat_failed", error_type=type(exc).__name__,
-                                   error=str(exc))
-                if not self._enable_auto_reconnect or self._manual_disconnect:
-                    raise
-                # Power loss can arrive while waiting for cmd=4, between read_batch's
-                # initial link check and packet drain. Let its normal recovery path run.
-                self._unexpected_disconnect_pending = True
-                with self._notification_lock:
-                    self._link_diagnostics.last_error = str(exc)
-                return
-            self._last_heartbeat_mono_ns = now_ns
+    # ------------------------------------------------------------------
+    # Reconnect & Watchdog Recovery
+    # ------------------------------------------------------------------
 
     def maintain_connection(self) -> None:
-        """Service idle connections without sampling or sleeping through a retry backoff.
-
-        Re-discovery is bounded to one second per due attempt; GATT establishment
-        retains its normal timeout. Active acquisition owns its existing recovery path.
-        """
         if self._background_control and threading.current_thread() is not self._control_thread:
             self._poll_control()
             if self._streaming or self._manual_disconnect or not self._keep_connection:
                 return
-            if self._connected and not self._unexpected_disconnect_pending:
-                self._maybe_send_time_sync_heartbeat(self._clock_fn())
-            elif self._clock_fn() >= self._idle_reconnect_after_ns:
-                self._schedule_control("reconnect", self.maintain_connection)
+            if not (self._connected and not self._unexpected_disconnect_pending):
+                if self._clock_fn() >= self._idle_reconnect_after_ns:
+                    self._schedule_control("reconnect", self.maintain_connection)
             return
         self._check_control_cancelled()
         if self._streaming or self._manual_disconnect or not self._keep_connection:
             return
         now_ns = self._clock_fn()
-        if (self._connected and self._transport.is_connected()
-                and not self._unexpected_disconnect_pending):
-            self._maybe_send_time_sync_heartbeat(now_ns)
+        if (
+            self._connected
+            and self._transport.is_connected()
+            and not self._unexpected_disconnect_pending
+        ):
             return
         if now_ns < self._idle_reconnect_after_ns:
             return
@@ -1896,26 +2679,22 @@ class BleakEmgSource(EmgDeviceSource):
         self._idle_reconnect_attempt += 1
         with self._notification_lock:
             self._link_diagnostics.reconnect_attempt_count += 1
-        self._record_event("reconnect_attempt", attempt=self._idle_reconnect_attempt,
-                           delay_ms=0, scope="idle_connection")
+        self._record_event(
+            "reconnect_attempt", attempt=self._idle_reconnect_attempt, delay_ms=0, scope="idle"
+        )
         if self._reconnect_once(recover_phase2=False, scan_timeout_s=1.0):
             return
         delay_ms = calculate_reconnect_backoff_ms(
-            self._idle_reconnect_attempt, base_ms=self._ble_config.reconnect_backoff_base_ms,
+            self._idle_reconnect_attempt,
+            base_ms=self._ble_config.reconnect_backoff_base_ms,
             max_ms=self._ble_config.reconnect_backoff_max_ms,
         )
         self._idle_reconnect_after_ns = self._clock_fn() + delay_ms * 1_000_000
         with self._notification_lock:
             self._link_diagnostics.last_reconnect_delay_ms = delay_ms
             self._link_diagnostics.reconnect_backoff_delays_ms.append(delay_ms)
-        self._record_event("idle_reconnect_scheduled", delay_ms=delay_ms)
 
     def set_reconnect_deadline(self, deadline_ns: int | None) -> None:
-        """Use a caller's monotonic observation deadline instead of the attempt limit.
-
-        None restores normal bounded-attempt recovery. A deadline prevents starting
-        more work after expiry; in-flight GATT teardown retains its own timeout.
-        """
         self._reconnect_deadline_ns = deadline_ns
 
     def _reconnect_timeout(self, maximum_s: float) -> float:
@@ -1931,12 +2710,11 @@ class BleakEmgSource(EmgDeviceSource):
         self._check_control_cancelled()
         with self._notification_lock:
             self._link_diagnostics.phase = BleConnectionPhase.RECONNECTING
-        with self._ack_lock:
-            self._heartbeat_deadline_ns = None
-        self._connected = False
-        with self._notification_lock:
             self._accept_fad3 = False
+            self._awaiting_start_ack = False
+            self._early_packets.clear()
             self._link_diagnostics.fad3_subscribed = False
+        self._connected = False
         try:
             self._transport.disconnect()
         except Exception:
@@ -1951,11 +2729,10 @@ class BleakEmgSource(EmgDeviceSource):
     def _reconnect_once(self, *, recover_phase2: bool, scan_timeout_s: float) -> bool:
         stage = "rediscovery"
         try:
-            # A power cycle may replace the native descriptor. Always rediscover
-            # this exact target rather than reusing a stale GATT/native device.
             self._discovered_cache.pop(self._device_id, None)
             devices = self._transport.scan_devices(
-                self._reconnect_timeout(scan_timeout_s), device_id=self._device_id,
+                self._reconnect_timeout(scan_timeout_s),
+                device_id=self._device_id,
                 on_event=lambda name, details: self._record_event(f"reconnect_{name}", **details),
                 stop_event=self._control_cancel if self._background_control else None,
             )
@@ -1964,7 +2741,6 @@ class BleakEmgSource(EmgDeviceSource):
             if found is None:
                 raise ConnectionError("Target has not resumed advertising during rediscovery")
             self.cache_discovered_device(found)
-            self._record_event("reconnect_target_found", device=found.scan_record())
             stage = "phase1"
             self._perform_phase1_connect(
                 timeout_s=self._reconnect_timeout(self._ble_config.connect_timeout_ms / 1000.0)
@@ -1973,7 +2749,6 @@ class BleakEmgSource(EmgDeviceSource):
                 self._reconnect_timeout(self._ble_config.handshake_timeout_ms / 1000.0)
                 stage = "phase2"
                 self._perform_phase2_start()
-            self._reconnect_timeout(self._ble_config.connect_timeout_ms / 1000.0)
             with self._notification_lock:
                 self._link_diagnostics.reconnect_success_count += 1
                 self._link_diagnostics.last_error = None
@@ -1985,8 +2760,8 @@ class BleakEmgSource(EmgDeviceSource):
                 self._link_diagnostics.last_error = str(exc)
             try:
                 self._transport.disconnect()
-            except Exception as cleanup_exc:
-                self._record_event("reconnect_cleanup_failed", error=str(cleanup_exc))
+            except Exception:
+                pass
             self._connected = False
             with self._notification_lock:
                 self._link_diagnostics.connected = False
@@ -1995,7 +2770,7 @@ class BleakEmgSource(EmgDeviceSource):
                 self._link_diagnostics.fad3_subscribed = False
                 self._link_diagnostics.phase2_streaming = False
             self._record_event("reconnect_failed", stage=stage, error=str(exc))
-            if isinstance(exc, BleCommandRejected):
+            if isinstance(exc, (BleCommandRejected, NonV5FirmwareError, V5HardwareFaultError)):
                 self._keep_connection = False
                 self._manual_disconnect = True
                 self._streaming = False
@@ -2006,19 +2781,17 @@ class BleakEmgSource(EmgDeviceSource):
             return False
 
     def _attempt_auto_reconnect(self, *, recover_phase2: bool) -> bool:
-        """Run exponential backoff reconnection (2s..30s) and optionally recover Phase 2 stream."""
         if self._background_control and threading.current_thread() is not self._control_thread:
             if self.control_busy:
                 return False
-            # Freeze the notification boundary before moving epoch creation off
-            # thread. A packet racing the watchdog belongs to the old epoch and
-            # must be delivered by P2 before phase2 can clear the input queue.
             with self._notification_lock:
                 self._accept_fad3 = False
                 if not self._packet_queue.empty():
                     return False
-            self._schedule_control("reconnect", lambda: self._attempt_auto_reconnect(
-                recover_phase2=recover_phase2))
+            self._schedule_control(
+                "reconnect",
+                lambda: self._attempt_auto_reconnect(recover_phase2=recover_phase2),
+            )
             return False
         self._prepare_reconnect()
         attempt = 0
@@ -2034,16 +2807,13 @@ class BleakEmgSource(EmgDeviceSource):
                 remaining_s = (self._reconnect_deadline_ns - self._clock_fn()) / 1e9
                 if remaining_s <= delay_ms / 1000.0:
                     self._control_sleep(max(0.0, remaining_s))
-                    self._record_event("reconnect_window_expired")
                     break
             with self._notification_lock:
                 self._link_diagnostics.reconnect_attempt_count += 1
                 self._link_diagnostics.last_reconnect_delay_ms = delay_ms
                 self._link_diagnostics.reconnect_backoff_delays_ms.append(delay_ms)
             self._record_event("reconnect_attempt", attempt=attempt, delay_ms=delay_ms)
-
             self._control_sleep(delay_ms / 1000.0)
-
             if self._reconnect_once(
                 recover_phase2=recover_phase2,
                 scan_timeout_s=self._ble_config.scan_timeout_ms / 1000.0,
@@ -2053,19 +2823,19 @@ class BleakEmgSource(EmgDeviceSource):
         with self._notification_lock:
             self._link_diagnostics.phase = BleConnectionPhase.IDLE
         if recover_phase2 and self._keep_connection and not self._manual_disconnect:
-            # Failed phase2 cleanup stops the local source. Keep the active
-            # session's read/recovery intent after this retry cycle is exhausted,
-            # otherwise P2 never calls read_batch again when the hardware returns.
             self._streaming = True
         return False
 
+    # ------------------------------------------------------------------
+    # Packet Queue Drain & Read Batch
+    # ------------------------------------------------------------------
+
     def _drain_pending_packets(
-        self, timeout_s: float, max_packets: int | None = None,
+        self, timeout_s: float, max_packets: int | None = None
     ) -> list[tuple[int, bytes]]:
         packets: list[tuple[int, bytes]] = []
         try:
-            first_item = self._packet_queue.get_nowait()
-            packets.append(first_item)
+            packets.append(self._packet_queue.get_nowait())
         except queue.Empty:
             if timeout_s > 0.0:
                 if self._uses_custom_sleep:
@@ -2082,8 +2852,11 @@ class BleakEmgSource(EmgDeviceSource):
             else:
                 return []
 
-        limit = self._max_packets_per_read if max_packets is None else min(
-            self._max_packets_per_read, max_packets)
+        limit = (
+            self._max_packets_per_read
+            if max_packets is None
+            else min(self._max_packets_per_read, max_packets)
+        )
         while len(packets) < limit:
             try:
                 packets.append(self._packet_queue.get_nowait())
@@ -2091,13 +2864,17 @@ class BleakEmgSource(EmgDeviceSource):
                 break
         with self._notification_lock:
             self._link_diagnostics.notification_dequeued_count += len(packets)
+            for _ in range(len(packets)):
+                if self._queue_timestamps:
+                    self._queue_timestamps.popleft()
         return packets
 
     def drain_buffered_batch(self, max_packets: int | None = None) -> EmgBatch | None:
-        """Decode queued notifications after cmd=5, without sending heartbeats or reconnecting."""
         return self._decode_packets(self._drain_pending_packets(0.0, max_packets))
 
     def _decode_packets(self, packets: list[tuple[int, bytes]]) -> EmgBatch | None:
+        if not packets:
+            return None
         if self._packet_observer is not None:
             for pkt_ns, raw_bytes in packets:
                 self._packet_observer(pkt_ns, raw_bytes)
@@ -2105,20 +2882,15 @@ class BleakEmgSource(EmgDeviceSource):
             return self._parser.parse_packets_to_batch(packets)
 
     def read_batch(self, timeout_s: float = 0.05) -> EmgBatch | None:
-        """Read next decoded EmgBatch while driving 5s cmd=4 heartbeat and stall watchdog."""
         if self._background_control:
             self._poll_control()
             if self._control_kind == "reconnect":
-                # No parser access until the maintenance epoch transition settles.
                 self._control_cancel.wait(max(0.0, timeout_s))
                 return None
         if not self._streaming:
             raise RuntimeError("BleakEmgSource must be streaming before read_batch()")
 
-        # 1. Check for unexpected transport disconnect during active collection
         if self._unexpected_disconnect_pending or not self._transport.is_connected():
-            # Deliver already received samples in their original clock epoch before
-            # reconnect/start can clear the queue and begin a new epoch.
             buffered = self._drain_pending_packets(0.0)
             if buffered:
                 return self._decode_packets(buffered)
@@ -2130,16 +2902,9 @@ class BleakEmgSource(EmgDeviceSource):
             else:
                 return None
 
-        # 2. Drive 5s cmd=4 time-sync heartbeat if due
-        now_ns = self._clock_fn()
-        self._maybe_send_time_sync_heartbeat(now_ns)
-
-        # 3. Drain available FAD3 notification packets
         packets = self._drain_pending_packets(timeout_s)
         if not packets:
-            # 4. Check watchdog stall condition
             now_ns = self._clock_fn()
-            self._maybe_send_time_sync_heartbeat(now_ns)
             anchor_ns = (
                 self._last_packet_mono_ns
                 if self._last_packet_mono_ns > 0
