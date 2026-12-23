@@ -8,6 +8,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import TYPE_CHECKING, TextIO
 
+from emg_client.emg.contracts import RAW_QUALITY_INTERVAL_TYPES
 from emg_client.emg.quality_status import (
     BIT_DROPOUT_FILL,
     BIT_FILTER_WARMUP,
@@ -36,6 +37,13 @@ _OUTPUT_INTERVALS = {
     _WARMUP: ("filter_warmup", "business_filter"),
     _LOW_RATE: ("rate_degraded", "arrival_rate_monitor"),
 }
+_RAW_INTERVAL_DEFAULTS: dict[str, tuple[str, str]] = {
+    "dropout_gap": ("invalid", "raw_arrival"),
+    "epoch_break": ("invalid", "raw_arrival"),
+    "rail_saturation": ("warning", "raw_arrival"),
+    "scan_timing_anomaly": ("warning", "raw_arrival"),
+    "slot_value_conflict": ("warning", "raw_reorder"),
+}
 
 
 def _interval_row(
@@ -62,9 +70,13 @@ def _interval_row(
 
 
 def write_raw_interval(
-    stream: TextIO, interval: RawQualityInterval, *, resampling_enabled: bool
+    stream: TextIO, interval: RawQualityInterval, *, resampling_enabled: bool = True
 ) -> None:
-    """Append one physical event measured by the producer, even if it covers zero output rows."""
+    """Append one physical event or raw anomaly measured by the producer."""
+    if interval.interval_type not in RAW_QUALITY_INTERVAL_TYPES:
+        raise ValueError(f"Unsupported raw EMG quality interval type: {interval.interval_type!r}")
+    default_severity, source_stage = _RAW_INTERVAL_DEFAULTS[interval.interval_type]
+    severity = interval.severity or default_severity
     fill = "none"
     if interval.interval_type == "dropout_gap" and resampling_enabled:
         fill = "zero_fill"
@@ -73,11 +85,11 @@ def write_raw_interval(
             interval.start_s,
             interval.end_s,
             interval.interval_type,
-            "invalid",
-            "raw_arrival",
+            severity,
+            source_stage,
             fill,
             interval.clock_epoch,
-            "",
+            interval.detail,
         )
     )
 
@@ -90,10 +102,11 @@ def _raw_gap_ends(stream: TextIO, count: int) -> Iterator[tuple[int, float]]:
         row = next(reader, None)
         if row is None:
             raise ValueError("Missing recorded EMG quality interval")
-        if row["interval_type"] == "dropout_gap":
+        kind = row["interval_type"]
+        if kind == "dropout_gap":
             yield int(row["clock_epoch"]), float(row["end_s"])
-        elif row["interval_type"] != "epoch_break":
-            raise ValueError("Unexpected event in raw EMG quality intervals")
+        elif kind not in RAW_QUALITY_INTERVAL_TYPES:
+            raise ValueError(f"Unexpected event in raw EMG quality intervals: {kind!r}")
 
 
 def _samples(directory: Path, expected: int) -> Iterator[tuple[int, float, int, int]]:

@@ -18,7 +18,6 @@ from emg_client.emg.quality_status import (
 )
 from emg_client.emg.resampler import (
     GridPolyphaseResampler,
-    PassthroughResampler,
     SlidingRateMonitor,
 )
 
@@ -101,12 +100,10 @@ def test_d0_frozen_fir_passband_stopband_center_and_chunk_invariance():
 
 
 @pytest.mark.parametrize(("hardware", "target"), [
-    (2000, 1000), (2000, 500), (1800, 1000), (1000, 1000), (500, 1000), (2000, 101),
+    (2000, 1000), (2000, 500), (1800, 1000), (1000, 1000), (2000, 101),
 ])
 def test_rate_ratios_preserve_dc_and_exact_output_extent(hardware, target):
-    cfg = EmgResamplerConfig(
-        target_sample_rate_hz=target, allow_static_upsampling=target > hardware,
-    )
+    cfg = EmgResamplerConfig(target_sample_rate_hz=target)
     resampler = GridPolyphaseResampler(hardware, cfg)
     t = np.arange(hardware + 1) / hardware
     data = np.arange(16, dtype=np.float64) + 2
@@ -209,17 +206,26 @@ def test_d5_drift_random_holes_two_epoch_breaks_and_noninteger_ratio():
     assert resampler.quality_snapshot()["dropout_interval_count"] == 36
 
 
-def test_repeated_millisecond_ticks_are_chunk_invariant_including_final_bucket():
+def test_v5_slot_decimation_is_chunk_invariant():
     res = EmgResamplerConfig(target_sample_rate_hz=1000)
-    ticks = np.repeat(np.arange(150), 2)
-    ticks = np.insert(ticks, 127, ticks[127])
-    times = 0.125 + ticks / 1000
-    values = np.sin(np.arange(len(times)) / 12)
+    slots = np.arange(301, dtype=np.uint32)
+    times = 0.125 + slots.astype(np.float64) / 2000.0
+    values = np.sin(np.arange(len(times)) / 12.0)
     captures = []
     for size in (1, 9, len(times)):
         engine = GridPolyphaseResampler(2000, res)
-        out = _collect(engine, times, values, batch_size=size, unit="ms")
-        captures.append(_flatten([*out, engine.flush_session()]))
+        outputs = []
+        for start in range(0, len(times), size):
+            stop = min(len(times), start + size)
+            uv = np.repeat(values[start:stop, None], 16, axis=1)
+            batch = EmgBatch(
+                "mock", "mock:resampler", start, np.zeros(stop - start, dtype=np.int64),
+                times[start:stop], uv, clock_epoch_id=0, tick_unit="us",
+                slot_nums=slots[start:stop],
+            )
+            if (out := engine.push(batch)) is not None:
+                outputs.append(out)
+        captures.append(_flatten([*outputs, engine.flush_session()]))
         assert engine.quality_snapshot()["raw_samples_received"] == len(times)
     for capture in captures[1:]:
         np.testing.assert_array_equal(capture[0], captures[0][0])
@@ -240,29 +246,6 @@ def test_epoch_tail_retains_its_rate_flags_when_new_epoch_is_degraded():
     assert (status[epoch == 1] & BIT_RATE_DEGRADED).all()
     assert status[epoch == 1][0] == BIT_RATE_DEGRADED | BIT_AFTER_EPOCH_BREAK
     assert len(times) == 80
-
-
-def test_passthrough_keeps_arrivals_and_explicit_same_epoch_reset_indices():
-    engine = PassthroughResampler(2000)
-    t = np.array([0, 0, 0.001, 0.011, 0.022])
-    raw = _raw(t, np.arange(len(t)), unit="ms")
-    out = engine.push(raw)
-    np.testing.assert_array_equal(out.t_stream_s, t)
-    np.testing.assert_array_equal(out.resampled_uv, raw.raw_uv)
-    assert out.reset_before_indices == (4,)
-    assert not out.status_mask.any()
-
-    next_t = np.array([0.04, 0.041])
-    out = engine.push(_raw(next_t, [7.0, 8.0], unit="ms"), rate_degraded=True)
-    assert out.seq_start == len(t)
-    assert out.reset_before_indices == (0,)
-    np.testing.assert_array_equal(out.status_mask, [BIT_RATE_DEGRADED] * 2)
-    out = engine.push(_raw(np.array([0.5]), [9.0], epoch=2))
-    assert out.reset_before_indices == ()
-    assert out.status_mask[0] == BIT_AFTER_EPOCH_BREAK
-    assert engine.quality_snapshot()["dropout_interval_count"] == 2
-    assert engine.quality_snapshot()["dropout_total_duration_s"] == pytest.approx(.028)
-    assert engine.flush_session() is None
 
 
 def test_half_second_arrival_monitor_ignores_bursts_then_detects_sustained_dip():
@@ -293,14 +276,14 @@ def test_device_uptime_does_not_clip_exact_terminal_grid_row():
     assert not status.any()
 
 
-def test_trailing_ms_bucket_never_overlaps_the_next_epoch_anchor():
+def test_epoch_transition_anchors_strictly_increasing_grid_times():
     engine = GridPolyphaseResampler(2000, EmgResamplerConfig(target_sample_rate_hz=2000))
-    first = engine.push(_raw(np.array([1.0, 1.0]), [1.0, 2.0], unit="ms"))
-    second = engine.push(_raw(np.array([1.0005, 1.0015]), [3.0, 4.0], epoch=1, unit="ms"))
+    first = engine.push(_raw(np.array([1.0, 1.0005]), [1.0, 2.0]))
+    second = engine.push(_raw(np.array([1.001, 1.0015]), [3.0, 4.0], epoch=1))
     times, _, status, epochs = _flatten([first, second])
     assert (np.diff(times) > 0).all()
-    np.testing.assert_array_equal(epochs, [0, 1, 1, 1])
-    assert status[1] & BIT_AFTER_EPOCH_BREAK
+    np.testing.assert_array_equal(epochs, [0, 0, 1, 1])
+    assert status[2] & BIT_AFTER_EPOCH_BREAK
     assert not (status & BIT_DROPOUT_FILL).any()
 
 
@@ -343,15 +326,14 @@ def test_low_target_dropout_between_ticks_resets_first_valid_iir_row(batch_size)
                                   np.arange(27) < 3)
 
 
-@pytest.mark.parametrize("passthrough", [False, True])
-def test_rate_flags_follow_raw_notification_rows_across_tick_ties(passthrough):
+def test_rate_flags_follow_raw_notification_rows_1to1():
     config = EmgResamplerConfig(target_sample_rate_hz=2000)
-    engine = PassthroughResampler(2000) if passthrough else GridPolyphaseResampler(2000, config)
-    times = np.repeat(np.arange(4) / 1000, 2)
+    engine = GridPolyphaseResampler(2000, config)
+    times = np.arange(8, dtype=np.float64) / 2000.0
     flags = np.array([False, True, True, False, True, True, False, True])
     outputs = []
     for start, stop in [(0, 3), (3, 6), (6, 8)]:
-        raw = _raw(times[start:stop], np.ones(stop-start), unit="ms")
+        raw = _raw(times[start:stop], np.ones(stop - start))
         out = engine.push(raw, rate_degraded=flags[start:stop])
         if out is not None:
             outputs.append(out)
@@ -398,18 +380,33 @@ def test_device_rate_audit_excludes_epoch_breaks_and_counts_complete_empty_inter
     assert snapshot["below_target_ratio"] == 5 / 6
 
 
-def test_physical_gap_boundaries_follow_expanded_millisecond_ticks_and_epoch_drain():
+def test_physical_gap_boundaries_follow_v5_slots_and_epoch_drain():
     engine = GridPolyphaseResampler(2000)
-    engine.push(_raw(np.array([0., 0.]), [1., 2.], unit="ms"))
+    b1 = EmgBatch(
+        "mock", "mock:resampler", 0, np.zeros(2, dtype=np.int64),
+        np.array([0.0, 0.0005]), np.full((2, 16), 1.0),
+        clock_epoch_id=0, tick_unit="us", slot_nums=np.array([0, 1], dtype=np.uint32),
+    )
+    engine.push(b1)
     assert engine.take_raw_quality_intervals() == ()
-    engine.push(_raw(np.array([.009, .009]), [3., 4.], unit="ms"))
+    b2 = EmgBatch(
+        "mock", "mock:resampler", 2, np.zeros(2, dtype=np.int64),
+        np.array([0.009, 0.0095]), np.full((2, 16), 3.0),
+        clock_epoch_id=0, tick_unit="us", slot_nums=np.array([18, 19], dtype=np.uint32),
+    )
+    engine.push(b2)
     gap, = engine.take_raw_quality_intervals()
     assert (gap.interval_type, gap.clock_epoch) == ("dropout_gap", 0)
-    assert gap.start_s == pytest.approx(.001) and gap.end_s == pytest.approx(.009)
+    assert gap.start_s == pytest.approx(0.001) and gap.end_s == pytest.approx(0.009)
     assert engine.take_raw_quality_intervals() == ()
-    engine.push(_raw(np.array([1.]), [5.], unit="ms", epoch=1))
+    b3 = EmgBatch(
+        "mock", "mock:resampler", 4, np.zeros(1, dtype=np.int64),
+        np.array([1.0]), np.full((1, 16), 5.0),
+        clock_epoch_id=1, tick_unit="us", slot_nums=np.array([0], dtype=np.uint32),
+    )
+    engine.push(b3)
     epoch, = engine.take_raw_quality_intervals()
     assert (epoch.interval_type, epoch.clock_epoch) == ("epoch_break", 1)
-    assert epoch.start_s == pytest.approx(.0095) and epoch.end_s == 1.
+    assert epoch.start_s == pytest.approx(0.0095) and epoch.end_s == 1.0
     engine.flush_session()
     assert engine.take_raw_quality_intervals() == ()

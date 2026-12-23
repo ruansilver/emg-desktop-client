@@ -271,15 +271,65 @@ class EmgPipelineConfig:
     def nyquist_hz(self) -> float:
         return self.fs / 2.0
 
+    @property
+    def has_frequency_filter(self) -> bool:
+        return bool(self.enable_bandpass or self.comb_harmonic_specs())
+
+    @property
+    def has_any_preprocessing(self) -> bool:
+        return bool(
+            self.has_frequency_filter
+            or self.rectify_mode != "none"
+            or self.normalize_mode != "none"
+        )
+
+    @property
+    def output_unit(self) -> Literal["uV", "dimensionless"]:
+        """Explicit physical unit contract for standardized output (P0-1 fix)."""
+        return "dimensionless" if self.normalize_mode != "none" else "uV"
+
+    @property
+    def voltage_scale_to_v(self) -> float | None:
+        """Conversion factor to volts, or None when output is dimensionless."""
+        return None if self.normalize_mode != "none" else 1e-6
+
+    @property
+    def signal_stage(self) -> Literal["resampled_unfiltered", "filtered"]:
+        """Explicit preprocessing stage label for manifest/UI contracts."""
+        return "filtered" if self.has_any_preprocessing else "resampled_unfiltered"
+
+    @property
+    def physical_warmup_seconds(self) -> float:
+        """Segmented physical warmup duration (s): 0 s off, 0.15 s BP only, 1.00 s any notch."""
+        return self.warmup_sample_count(segmented=True) / self.fs
+
+    def to_processing_metadata(self) -> dict[str, Any]:
+        """Export explicit physical unit, stage, and warmup metadata for manifest/quality."""
+        return {
+            "output_unit": self.output_unit,
+            "voltage_scale_to_v": self.voltage_scale_to_v,
+            "signal_stage": self.signal_stage,
+            "rectify_mode": self.rectify_mode,
+            "normalize_mode": self.normalize_mode,
+            "physical_warmup_seconds": self.physical_warmup_seconds,
+            "warmup_samples_segmented": self.warmup_sample_count(segmented=True),
+        }
+
     def warmup_sample_count(self, *, segmented: bool) -> int:
-        """Resolve explicit overrides and the warmup policy of the processing entry point."""
+        """Resolve explicit overrides and the warmup policy of the processing entry point.
+
+        Segmented physical warmup policy (05-肌电信号处理与数据质量.md §3.2):
+        - Any active notch (single or comb): 1.00 s (`round(1.0 * fs)`)
+        - Bandpass only: 0.15 s (`round(0.15 * fs)`)
+        - No frequency filter: 0 s
+        """
         if self.warmup_seconds is not None:
             return round(self.warmup_seconds * self.fs)
         if self.warmup_samples is not None:
             return self.warmup_samples
         if not segmented:
             return _LEGACY_WARMUP_SAMPLES
-        if self.comb_harmonic_specs():
+        if self.notch_strategy != "none" and self.comb_harmonic_specs():
             return round(self.fs)
         return round(0.15 * self.fs) if self.enable_bandpass else 0
 

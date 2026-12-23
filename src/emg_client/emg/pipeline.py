@@ -197,6 +197,27 @@ class EmgPipeline:
         return self._config
 
     @property
+    def has_active_preprocessing(self) -> bool:
+        return bool(
+            self.total_sos_sections > 0
+            or self._config.rectify_mode != "none"
+            or self._config.normalize_mode != "none"
+            or any(stage.enabled for stage in self._extra_stages)
+        )
+
+    @property
+    def output_unit(self) -> str:
+        return self._config.output_unit
+
+    @property
+    def voltage_scale_to_v(self) -> float | None:
+        return self._config.voltage_scale_to_v
+
+    @property
+    def signal_stage(self) -> str:
+        return "filtered" if self.has_active_preprocessing else "resampled_unfiltered"
+
+    @property
     def num_channels(self) -> int:
         return self._num_channels
 

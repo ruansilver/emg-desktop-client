@@ -30,7 +30,13 @@ import numpy as np
 
 from emg_client import __producer__
 from emg_client.config.models import EmgConfig, EmgResamplerConfig
-from emg_client.emg.contracts import BleConstants, EmgBatch, EmgRecordedPacket, RawQualityInterval
+from emg_client.emg.contracts import (
+    RAW_QUALITY_INTERVAL_TYPES,
+    BleConstants,
+    EmgBatch,
+    EmgRecordedPacket,
+    RawQualityInterval,
+)
 from emg_client.emg.quality_status import (
     BIT_RESERVED,
     STATUS_RLE_COLUMNS,
@@ -647,7 +653,7 @@ class SessionBundleWriter:
             intervals = batch.raw_quality_intervals
             for event in intervals:
                 if (not isinstance(event, RawQualityInterval)
-                        or event.interval_type not in ("dropout_gap", "epoch_break")
+                        or event.interval_type not in RAW_QUALITY_INTERVAL_TYPES
                         or event.clock_epoch < 0 or not math.isfinite(event.start_s)
                         or not math.isfinite(event.end_s) or event.end_s < event.start_s):
                     raise ValueError("Invalid raw EMG quality interval")

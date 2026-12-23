@@ -409,23 +409,30 @@ class P2EmgRuntime:
         record_to_storage: bool | None = None,
     ) -> None:
         to_storage = self._session_active if record_to_storage is None else bool(record_to_storage)
-        intervals = self._recording.resampler.take_raw_quality_intervals()
+        intervals = self._recording.take_raw_quality_intervals()
+        slot_gaps = self._recording.take_slot_gap_intervals()
         if output is not None:
             for standard in self._recording.filter(output):
                 if to_storage:
                     self._enqueue_recording(
-                        EmgRecordedPacket(raw, standard, intervals), record_to_storage=True,
+                        EmgRecordedPacket(raw, standard, intervals, slot_gaps),
+                        record_to_storage=True,
                     )
                     # A mixed-epoch FIR result can require additional standard-only packets.
                     raw = None
                     intervals = ()
+                    slot_gaps = ()
                 else:
                     self._enqueue_recording(
                         EmgRecordedPacket(None, standard), record_to_storage=False,
                     )
-        if to_storage and (raw is not None or intervals):
+        if to_storage and (raw is not None or intervals or slot_gaps):
             self._enqueue_recording(
-                EmgRecordedPacket(raw_batch=raw, raw_quality_intervals=intervals),
+                EmgRecordedPacket(
+                    raw_batch=raw,
+                    raw_quality_intervals=intervals,
+                    slot_gap_intervals=slot_gaps,
+                ),
                 record_to_storage=True,
             )
 
@@ -442,7 +449,7 @@ class P2EmgRuntime:
         self._consume_ordered(self._reorder.flush_all(), record_to_storage=record_to_storage)
         self.flush_pending_samples(record_to_storage=record_to_storage)
         self._publish_output(
-            None, self._recording.resampler.flush_session(), record_to_storage=record_to_storage,
+            None, self._recording.flush_session(), record_to_storage=record_to_storage,
         )
 
     def _consume_ordered(
@@ -476,12 +483,30 @@ class P2EmgRuntime:
         boundaries = np.flatnonzero(np.diff(batch.t_host_mono_ns) != 0) + 1
         start = 0
         for stop in [*boundaries.tolist(), batch.sample_count]:
-            part = replace(batch, seq_start=batch.seq_start + start, **{
-                key: getattr(batch, key)[start:stop] for key in (
-                    "t_host_mono_ns", "t_device_s", "raw_uv", "tick_ms", "tick_raw", "t_stream_s")},
+            part = replace(
+                batch,
+                seq_start=batch.seq_start + start,
+                **{
+                    key: getattr(batch, key)[start:stop]
+                    for key in (
+                        "t_host_mono_ns",
+                        "t_device_s",
+                        "raw_uv",
+                        "tick_ms",
+                        "tick_raw",
+                        "t_stream_s",
+                    )
+                },
                 packet_seq=None if batch.packet_seq is None else batch.packet_seq[start:stop],
-                anchor_eligible=None, _trusted=True)
+                slot_nums=None if batch.slot_nums is None else batch.slot_nums[start:stop],
+                raw_adc=None if batch.raw_adc is None else batch.raw_adc[start:stop],
+                frame_flags=None if batch.frame_flags is None else batch.frame_flags[start:stop],
+                anchor_eligible=None,
+                _trusted=True,
+            )
             result = self._reorder.push(part, int(part.t_host_mono_ns[-1]))
+            if result.conflict_intervals:
+                self._recording.record_slot_value_conflicts(result.conflict_intervals)
             self._ingress_rate.observe(result.arrival_host_ns / 1e9, result.accepted_unique_count)
             ordered.extend(result.batches)
             start = stop

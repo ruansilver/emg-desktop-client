@@ -1,4 +1,4 @@
-"""Streaming EMG grid recovery, rational FIR resampling, and arrival-rate monitoring."""
+"""V5 slot-direct EMG grid recovery, slot-aligned polyphase FIR decimation, and rate monitoring."""
 
 from __future__ import annotations
 
@@ -23,6 +23,7 @@ from emg_client.emg.contracts import (
     EmgResampledBatch,
     EmgSourceKind,
     RawQualityInterval,
+    SlotGapInterval,
 )
 from emg_client.emg.quality_status import (
     BIT_AFTER_EPOCH_BREAK,
@@ -30,6 +31,7 @@ from emg_client.emg.quality_status import (
     BIT_DROPOUT_FILL,
     BIT_FIR_INTERP_INFLUENCED,
     BIT_RATE_DEGRADED,
+    RawSlotSegmentSpec,
     ResamplingQualityAccumulator,
 )
 from emg_client.emg.rate_audit import WindowSampleCounts
@@ -38,6 +40,8 @@ _CHANNELS = BleConstants.EMG_CHANNEL_COUNT
 _GRID_EPSILON = 1e-9
 _TIME_EPSILON_S = 1e-12
 _DEFAULT_CONFIG = EmgResamplerConfig()
+DEFAULT_MAX_ZERO_FILL_SECONDS: float = 10.0
+
 
 class _OutputBlock(NamedTuple):
     times: np.ndarray
@@ -79,9 +83,14 @@ class EmgResampler(ABC):
                 f"Resampling target rate must be an integer in "
                 f"[{MIN_TARGET_SAMPLE_RATE_HZ}, {MAX_TARGET_SAMPLE_RATE_HZ}] Hz"
             )
+        if target_sample_rate_hz > hardware_sample_rate_hz:
+            raise ValueError(
+                f"Upsampling is forbidden (DEC-012): target_sample_rate_hz={target_sample_rate_hz} "
+                f"> hardware_sample_rate_hz={hardware_sample_rate_hz}"
+            )
         self.hardware_sample_rate_hz = hardware_sample_rate_hz
         self.target_sample_rate_hz = target_sample_rate_hz
-        self._period_s = 1 / hardware_sample_rate_hz
+        self._period_s = 1.0 / hardware_sample_rate_hz
 
     @property
     @abstractmethod
@@ -98,6 +107,7 @@ class EmgResampler(ABC):
         self._flushed = False
         self._quality = ResamplingQualityAccumulator()
         self._intervals: list[RawQualityInterval] = []
+        self._slot_gaps: list[SlotGapInterval] = []
 
     def take_raw_quality_intervals(self) -> tuple[RawQualityInterval, ...]:
         """Consume physical intervals from the latest push or terminal flush exactly once."""
@@ -105,18 +115,43 @@ class EmgResampler(ABC):
         self._intervals.clear()
         return intervals
 
-    def _record_gap(self, end_s: float, separation_s: float, dropout: bool) -> None:
-        missing_s = separation_s - self._period_s
-        self._quality.observe_gap(missing_s * 1000, dropout=dropout)
+    def take_slot_gap_intervals(self) -> tuple[SlotGapInterval, ...]:
+        """Consume compact confirmed missing-slot intervals from the latest push or flush once."""
+        gaps = tuple(self._slot_gaps)
+        self._slot_gaps.clear()
+        return gaps
+
+    def _record_gap(
+        self,
+        start_s: float,
+        end_s: float,
+        missing_s: float,
+        *,
+        dropout: bool,
+        epoch: int | None = None,
+    ) -> None:
+        self._quality.observe_gap(missing_s * 1000.0, dropout=dropout)
         if dropout:
-            assert self._epoch_id is not None
+            resolved_epoch = self._epoch_id if epoch is None else epoch
+            assert resolved_epoch is not None
             self._intervals.append(
-                RawQualityInterval(end_s - missing_s, end_s, self._epoch_id, "dropout_gap")
+                RawQualityInterval(start_s, end_s, resolved_epoch, "dropout_gap")
             )
 
-    def _record_epoch_break(self, previous_s: float, start_s: float, new_epoch: int) -> None:
+    def _record_epoch_break(
+        self,
+        previous_s: float,
+        start_s: float,
+        new_epoch: int,
+        *,
+        detail: str = "",
+    ) -> None:
         self._quality.clock_epoch_breaks += 1
-        self._intervals.append(RawQualityInterval(previous_s, start_s, new_epoch, "epoch_break"))
+        self._intervals.append(
+            RawQualityInterval(
+                previous_s, start_s, new_epoch, "epoch_break", detail=detail,
+            )
+        )
 
     @abstractmethod
     def push(
@@ -143,6 +178,8 @@ class EmgResampler(ABC):
         identity = (batch.source_kind, batch.device_id)
         if self._identity is not None and identity != self._identity:
             raise ValueError("EMG resampler cannot mix devices or source kinds in a session")
+        if batch.tick_unit != "us":
+            raise ValueError(f"V5 resampler requires tick_unit='us', got {batch.tick_unit!r}")
         times = batch.t_stream_s
         if times is None or not np.isfinite(times).all() or (np.diff(times) < 0).any():
             raise ValueError("EMG stream times must be finite and ordered within a clock epoch")
@@ -164,7 +201,7 @@ class EmgResampler(ABC):
             epochs = np.concatenate([
                 np.full(len(block.times), block.epoch, dtype=np.int64) for block in blocks
             ])
-            offsets = []
+            offsets: list[int] = []
             start = 0
             for block in blocks:
                 offsets.extend(start + index for index in block.reset_indices)
@@ -179,76 +216,28 @@ class EmgResampler(ABC):
         return result
 
 
-class _MillisecondTicks:
-    """Release a bucket's first timestamp immediately and defer only its equal-time ties."""
-
-    def __init__(self, period_s: float) -> None:
-        self._period_s = period_s
-        self.clear()
-
-    def clear(self) -> None:
-        self._bucket: float | None = None
-        self._ties: list[tuple[np.ndarray, np.ndarray]] = []
-
-    def drain(
-        self, next_bucket: float | None = None,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-        if not self._ties:
-            return None
-        assert self._bucket is not None
-        uv = np.concatenate([values for values, _ in self._ties])
-        rate = np.concatenate([flags for _, flags in self._ties])
-        self._ties.clear()
-        width = 0.001
-        if next_bucket is not None and next_bucket > self._bucket:
-            width = min(width, next_bucket - self._bucket)
-        step = min(self._period_s, width / (len(uv) + 1))
-        return self._bucket + np.arange(1, len(uv) + 1) * step, uv, rate
-
-    def expand(
-        self, times: np.ndarray, uv: np.ndarray, rate: np.ndarray,
-    ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        if self._bucket is not None and times[0] < self._bucket:
-            raise ValueError("EMG millisecond tick regressed within a clock epoch")
-        prefix = 0
-        if self._bucket == times[0]:
-            prefix = int(np.searchsorted(times, self._bucket, side="right"))
-            self._ties.append((uv[:prefix].copy(), rate[:prefix].copy()))
-            if prefix == len(times):
-                return times[:0], uv[:0], rate[:0]
-
-        preceding = self.drain(float(times[prefix]))
-        times, uv, rate = times[prefix:], uv[prefix:], rate[prefix:]
-        repeated = np.flatnonzero(np.diff(times) == 0)
-        self._bucket = float(times[-1])
-        if repeated.size:
-            times = times.copy()
-            for run in np.split(repeated, np.flatnonzero(np.diff(repeated) != 1) + 1):
-                start, stop = int(run[0]), int(run[-1]) + 2
-                if stop == len(times):
-                    self._ties.append((uv[start + 1:].copy(), rate[start + 1:].copy()))
-                    times, uv, rate = times[:start + 1], uv[:start + 1], rate[:start + 1]
-                else:
-                    width = min(0.001, times[stop] - times[start])
-                    step = min(self._period_s, width / (stop - start))
-                    times[start + 1:stop] = times[start] + np.arange(1, stop - start) * step
-
-        if preceding is None:
-            return times, uv, rate
-        return (
-            np.concatenate((preceding[0], times)),
-            np.concatenate((preceding[1], uv)),
-            np.concatenate((preceding[2], rate)),
-        )
-
-
 class GridPolyphaseResampler(EmgResampler):
-    """Recover the nominal hardware grid, then run centered rational polyphase FIR."""
+    """V5 slot-direct 1:1 grid builder and slot-aligned rational Kaiser-FIR decimator.
+
+    Key guarantees (05-肌电信号处理与数据质量.md §2–3):
+    - 1:1 mode (`hw_fs == target_fs`): measured V5 slots land directly on grid index
+      `k = slot - slot_0` with zero secondary linear time interpolation (P0-4 fix: 450 Hz
+      amplitude is identically 1.000 under arbitrary `t_0` offset).
+    - Rational decimation (`target_fs < hw_fs`): slot-aligned hardware grid followed by
+      centered polyphase Kaiser-FIR anti-aliasing decimation (upsampling forbidden).
+    - Three-tier gap handling with bounded zero-fill memory (P1-3 fix):
+      * `1 <= g <= max_interp_slots`: linear interpolation (`0x01`) + compact `SlotGapInterval`.
+      * `max_interp_slots < g <= max_zero_fill_slots`: zero-fill (`0x08`) + filter reset.
+      * `g > max_zero_fill_slots`: never allocates huge zero matrices; splits a new
+        `clock_epoch` with `BIT_AFTER_EPOCH_BREAK (0x40)` + filter reset + compact intervals.
+    """
 
     def __init__(
         self,
         hardware_sample_rate_hz: int,
         config: EmgResamplerConfig = _DEFAULT_CONFIG,
+        *,
+        max_zero_fill_seconds: float = DEFAULT_MAX_ZERO_FILL_SECONDS,
     ) -> None:
         if (
             type(hardware_sample_rate_hz) is not int
@@ -260,14 +249,43 @@ class GridPolyphaseResampler(EmgResampler):
                 f"Resampling hardware rate must be an integer in "
                 f"[{MIN_HARDWARE_SAMPLE_RATE_HZ}, {MAX_HARDWARE_SAMPLE_RATE_HZ}] Hz"
             )
+        if not config.enabled:
+            raise ValueError(
+                "Formal capture requires grid resampling (disabled resampler is unsupported)"
+            )
+        if config.target_sample_rate_hz > hardware_sample_rate_hz:
+            raise ValueError(
+                f"Upsampling is forbidden (DEC-012): "
+                f"target_sample_rate_hz={config.target_sample_rate_hz} "
+                f"> hardware_sample_rate_hz={hardware_sample_rate_hz}"
+            )
+        if (
+            isinstance(max_zero_fill_seconds, bool)
+            or not isinstance(max_zero_fill_seconds, (int, float))
+            or not math.isfinite(max_zero_fill_seconds)
+            or max_zero_fill_seconds <= 0.0
+        ):
+            raise ValueError(
+                f"max_zero_fill_seconds must be finite and > 0, got {max_zero_fill_seconds!r}"
+            )
         config.validate(hardware_sample_rate_hz)
         super().__init__(hardware_sample_rate_hz, config.target_sample_rate_hz)
-        if not config.enabled:
-            raise ValueError("Use PassthroughResampler when grid resampling is disabled")
+
+        self._max_interp_gap_ms = float(config.max_interp_gap_ms)
+        self._max_interp_slots = int(
+            math.floor(self._max_interp_gap_ms * hardware_sample_rate_hz / 1000.0 + 1e-12)
+        )
+        self._max_zero_fill_seconds = float(max_zero_fill_seconds)
+        self._max_zero_fill_slots = max(
+            self._max_interp_slots + 1,
+            int(round(self._max_zero_fill_seconds * hardware_sample_rate_hz)),
+        )
         self._macro_gap_s = (
-            self._period_s + config.max_interp_gap_ms / 1000
+            self._period_s
+            + config.max_interp_gap_ms / 1000.0
             + min(0.25 * self._period_s, 0.0002)
         )
+
         divisor = math.gcd(self.target_sample_rate_hz, hardware_sample_rate_hz)
         self._up = self.target_sample_rate_hz // divisor
         self._down = hardware_sample_rate_hz // divisor
@@ -275,7 +293,6 @@ class GridPolyphaseResampler(EmgResampler):
         self._delay_up = 0 if self._identity_ratio else config.n_half * max(self._up, self._down)
         if not self._identity_ratio:
             self._init_phases(config)
-        self._ticks = _MillisecondTicks(self._period_s)
         self.reset()
 
     def _init_phases(self, config: EmgResamplerConfig) -> None:
@@ -301,19 +318,71 @@ class GridPolyphaseResampler(EmgResampler):
 
     @property
     def lookahead_ms(self) -> float:
-        return self._delay_up / (self.hardware_sample_rate_hz * self._up) * 1000
+        return self._delay_up / (self.hardware_sample_rate_hz * self._up) * 1000.0
 
     @property
     def fir_influence_half_samples(self) -> int:
         return math.ceil(self._delay_up / self._down)
 
+    @property
+    def max_interp_slots(self) -> int:
+        return self._max_interp_slots
+
+    @property
+    def max_zero_fill_slots(self) -> int:
+        return self._max_zero_fill_slots
+
+    @property
+    def active_output_epoch(self) -> int | None:
+        return self._epoch_id
+
+    def raw_slot_segments(self) -> tuple[RawSlotSegmentSpec, ...]:
+        """Return confirmed hardware-slot spans for all observed output clock epochs."""
+        specs = list(self._completed_slot_segments)
+        current = self._current_slot_segment()
+        if current is not None:
+            specs.append(current)
+        return tuple(specs)
+
+    def _current_slot_segment(self) -> RawSlotSegmentSpec | None:
+        if (
+            self._epoch_id is None
+            or self._slot_origin is None
+            or self._last_slot is None
+        ):
+            return None
+        end_slot = self._last_slot + 1
+        return RawSlotSegmentSpec(
+            clock_epoch=self._epoch_id,
+            stream_id=self._stream_id,
+            hardware_sample_rate_hz=float(self.hardware_sample_rate_hz),
+            start_slot=self._slot_origin,
+            end_slot=end_slot,
+            start_s=self._origin_s,
+            end_s=self._origin_s + (end_slot - self._slot_origin) * self._period_s,
+        )
+
+    def _seal_current_slot_segment(self) -> None:
+        current = self._current_slot_segment()
+        if current is not None:
+            self._completed_slot_segments.append(current)
+
     def reset(self) -> None:
         super().reset()
-        self._ticks.clear()
+        self._source_epoch_id: int | None = None
+        self._stream_id: int = 0
         self._origin_s = 0.0
         self._next_k = 0
+        self._slot_origin: int | None = None
+        self._last_slot: int | None = None
+        self._last_uv: np.ndarray | None = None
+        self._last_rate: bool = False
+        self._last_time_s: float | None = None
+        self._slot_mode_active: bool = False
         self._mark_epoch_break = False
         self._reset_before_valid = False
+        self._long_gap_epoch_breaks = 0
+        self._completed_slot_segments: list[RawSlotSegmentSpec] = []
         self._clear_segment()
 
     def _clear_segment(self) -> None:
@@ -326,51 +395,311 @@ class GridPolyphaseResampler(EmgResampler):
         self._grid_interp = np.empty(0, dtype=np.bool_)
         self._grid_rate = np.empty(0, dtype=np.bool_)
 
+    def quality_snapshot(self) -> dict[str, Any]:
+        return {
+            **super().quality_snapshot(),
+            "max_interp_slots": self._max_interp_slots,
+            "max_zero_fill_slots": self._max_zero_fill_slots,
+            "long_gap_epoch_breaks": self._long_gap_epoch_breaks,
+        }
+
     def push(
         self, batch: EmgBatch, *, rate_degraded: bool | np.ndarray = False,
     ) -> EmgResampledBatch | None:
-        self._intervals.clear()
         if not batch.sample_count:
             return None
         rate = _rate_flags(rate_degraded, batch.sample_count)
         times = self._accept(batch)
         blocks: list[_OutputBlock] = []
-        if self._epoch_id != batch.clock_epoch_id:
+        incoming_stream_id = 0 if batch.stream_id is None else int(batch.stream_id)
+
+        if self._source_epoch_id != batch.clock_epoch_id:
             if self._epoch_id is not None:
                 start = float(times[0])
-                previous = self._finish_epoch(blocks, next_epoch_start=start)
-                self._record_epoch_break(previous, start, batch.clock_epoch_id)
+                previous = self._finish_epoch(blocks)
+                new_epoch = max(self._epoch_id + 1, batch.clock_epoch_id)
+                self._record_epoch_break(previous, start, new_epoch)
                 self._mark_epoch_break = True
-            self._epoch_id = batch.clock_epoch_id
+                self._reset_before_valid = True
+                self._epoch_id = new_epoch
+            else:
+                self._epoch_id = batch.clock_epoch_id
+            self._source_epoch_id = batch.clock_epoch_id
+            self._stream_id = incoming_stream_id
             self._origin_s = float(times[0])
             self._next_k = 0
+            self._slot_origin = None
+            self._last_slot = None
+            self._last_uv = None
+            self._last_rate = False
+            self._last_time_s = None
+        elif batch.stream_id is not None:
+            self._stream_id = incoming_stream_id
 
         uv = batch.raw_uv
-        if batch.tick_unit == "ms":
-            times, uv, rate = self._ticks.expand(times, uv, rate)
-        self._consume(times, uv, rate, blocks)
+        if batch.slot_nums is not None:
+            self._slot_mode_active = True
+            self._consume_slot_direct(
+                batch.slot_nums.astype(np.int64, copy=False),
+                times,
+                uv,
+                rate,
+                batch.t_host_mono_ns,
+                blocks,
+            )
+        elif self._identity_ratio:
+            self._slot_mode_active = True
+            self._consume_identity_timestamps(times, uv, rate, batch.t_host_mono_ns, blocks)
+        else:
+            self._slot_mode_active = False
+            self._consume_legacy_decimation_timestamps(times, uv, rate, blocks)
         return self._pack(blocks)
 
     def flush_session(self) -> EmgResampledBatch | None:
-        self._intervals.clear()
         blocks: list[_OutputBlock] = []
         if not self._flushed and self._epoch_id is not None:
             self._finish_epoch(blocks)
         self._flushed = True
         return self._pack(blocks)
 
-    def _finish_epoch(
-        self, blocks: list[_OutputBlock], *, next_epoch_start: float | None = None,
-    ) -> float:
-        pending = self._ticks.drain(next_epoch_start)
-        if pending is not None:
-            self._consume(*pending, blocks)
-        self._ticks.clear()
-        last_time = float(self._raw_times[-1])
+    def _finish_epoch(self, blocks: list[_OutputBlock]) -> float:
+        last_time = (
+            float(self._last_time_s)
+            if self._last_time_s is not None
+            else (float(self._raw_times[-1]) if len(self._raw_times) else self._origin_s)
+        )
         self._finish_segment(blocks)
+        self._seal_current_slot_segment()
         return last_time
 
-    def _consume(
+    # ------------------------------------------------------------------
+    # V5 Slot-Direct Path (1:1 zero-interpolation & slot-aligned FIR)
+    # ------------------------------------------------------------------
+
+    def _append_grid_rows(
+        self,
+        n_start: int,
+        values: np.ndarray,
+        interp: np.ndarray,
+        rate: np.ndarray,
+        blocks: list[_OutputBlock],
+    ) -> None:
+        if not len(values):
+            return
+        if self._segment_n_start is None:
+            self._segment_n_start = n_start
+            self._grid_base = n_start
+        self._grid_values = np.concatenate((self._grid_values, values))
+        self._grid_interp = np.concatenate((self._grid_interp, interp))
+        self._grid_rate = np.concatenate((self._grid_rate, rate))
+        self._emit_grid(blocks, final=False)
+
+    def _consume_slot_direct(
+        self,
+        slots: np.ndarray,
+        times: np.ndarray,
+        uv: np.ndarray,
+        rate: np.ndarray,
+        host_ns: np.ndarray,
+        blocks: list[_OutputBlock],
+    ) -> None:
+        n_samples = len(slots)
+        if n_samples == 0:
+            return
+
+        if self._last_slot is None:
+            if n_samples > 1 and np.any(np.diff(slots) <= 0):
+                raise ValueError("V5 slot numbers must strictly increase within a clock epoch")
+            self._slot_origin = int(slots[0])
+            self._origin_s = float(times[0])
+            self._next_k = 0
+            deltas = np.empty(n_samples, dtype=np.int64)
+            deltas[0] = 1
+            if n_samples > 1:
+                deltas[1:] = np.diff(slots)
+        else:
+            first_delta = int(slots[0]) - self._last_slot
+            if first_delta <= 0 or (n_samples > 1 and np.any(np.diff(slots) <= 0)):
+                raise ValueError("V5 slot numbers must strictly increase within a clock epoch")
+            deltas = np.empty(n_samples, dtype=np.int64)
+            deltas[0] = first_delta
+            if n_samples > 1:
+                deltas[1:] = np.diff(slots)
+
+        assert self._slot_origin is not None and self._epoch_id is not None
+
+        # Hot path: 100% contiguous slots -> zero Python loop, zero interpolation!
+        if np.all(deltas == 1):
+            first_n = int(slots[0]) - self._slot_origin
+            self._append_grid_rows(
+                first_n,
+                uv,
+                np.zeros(n_samples, dtype=np.bool_),
+                rate,
+                blocks,
+            )
+            self._last_slot = int(slots[-1])
+            self._last_uv = uv[-1].copy()
+            self._last_rate = bool(rate[-1])
+            self._last_time_s = float(times[-1])
+            return
+
+        gap_indices = np.flatnonzero(deltas > 1).tolist()
+        cursor = 0
+        for idx in gap_indices:
+            if idx > cursor:
+                first_n = int(slots[cursor]) - self._slot_origin
+                self._append_grid_rows(
+                    first_n,
+                    uv[cursor:idx],
+                    np.zeros(idx - cursor, dtype=np.bool_),
+                    rate[cursor:idx],
+                    blocks,
+                )
+                self._last_slot = int(slots[idx - 1])
+                self._last_uv = uv[idx - 1].copy()
+                self._last_rate = bool(rate[idx - 1])
+                self._last_time_s = float(times[idx - 1])
+
+            assert self._last_slot is not None
+            assert self._last_uv is not None
+            assert self._last_time_s is not None
+            slot_prev = self._last_slot
+            slot_curr = int(slots[idx])
+            g = slot_curr - slot_prev - 1
+            missing_s = g * self._period_s
+            gap_start_s = self._origin_s + (slot_prev - self._slot_origin + 1) * self._period_s
+            gap_end_s = self._origin_s + (slot_curr - self._slot_origin) * self._period_s
+
+            # Always record compact missing-slot interval (DEC-032/033: interp never offsets loss).
+            self._slot_gaps.append(
+                SlotGapInterval(
+                    stream_id=self._stream_id,
+                    start_slot=slot_prev + 1,
+                    end_slot=slot_curr,
+                    settled_host_ns=int(host_ns[idx]),
+                    reason="link_or_late",
+                    clock_epoch=self._epoch_id,
+                    start_s=gap_start_s,
+                    end_s=gap_end_s,
+                )
+            )
+
+            curr_uv = uv[idx]
+            curr_rate = bool(rate[idx])
+            curr_time = float(times[idx])
+
+            if g <= self._max_interp_slots:
+                # Tier 1: micro gap -> linear interpolation across g slots (BIT_DIRECT_INTERPOLATED)
+                self._quality.observe_gap(missing_s * 1000.0, dropout=False)
+                alphas = np.arange(1, g + 1, dtype=np.float64) / float(g + 1)
+                interp_uv = self._last_uv + alphas[:, None] * (curr_uv - self._last_uv)
+                interp_flags = np.ones(g, dtype=np.bool_)
+                interp_rate = np.where(alphas > 0.5, curr_rate, self._last_rate)
+                n_gap_start = (slot_prev + 1) - self._slot_origin
+                self._append_grid_rows(n_gap_start, interp_uv, interp_flags, interp_rate, blocks)
+            elif g <= self._max_zero_fill_slots:
+                # Tier 2: bounded macro gap -> zero-fill (BIT_DROPOUT_FILL) + filter reset
+                self._finish_segment(blocks)
+                self._record_gap(
+                    gap_start_s, gap_end_s, missing_s, dropout=True, epoch=self._epoch_id,
+                )
+                n_curr = slot_curr - self._slot_origin
+                until = (n_curr * self._up + self._down - 1) // self._down
+                self._emit_fill(until, curr_rate, blocks)
+                self._reset_before_valid = True
+            else:
+                # Tier 3: ultra-long gap (P1-3 fix) -> never allocate zero matrix; split epoch.
+                self._finish_segment(blocks)
+                self._seal_current_slot_segment()
+                self._quality.observe_gap(missing_s * 1000.0, dropout=False)
+                self._quality.dropout_total_duration_s += missing_s
+                self._long_gap_epoch_breaks += 1
+                new_epoch = self._epoch_id + 1
+                self._record_epoch_break(
+                    self._last_time_s, curr_time, new_epoch, detail=f"long_gap_slots={g}",
+                )
+                self._epoch_id = new_epoch
+                self._slot_origin = slot_curr
+                self._origin_s = curr_time
+                self._next_k = 0
+                self._mark_epoch_break = True
+                self._reset_before_valid = True
+
+            # Anchor the first recovered sample directly on its exact slot grid position.
+            n_curr = slot_curr - self._slot_origin
+            self._append_grid_rows(
+                n_curr,
+                curr_uv[np.newaxis, :],
+                np.zeros(1, dtype=np.bool_),
+                np.array([curr_rate], dtype=np.bool_),
+                blocks,
+            )
+            self._last_slot = slot_curr
+            self._last_uv = curr_uv.copy()
+            self._last_rate = curr_rate
+            self._last_time_s = curr_time
+            cursor = idx + 1
+
+        if cursor < n_samples:
+            first_n = int(slots[cursor]) - self._slot_origin
+            self._append_grid_rows(
+                first_n,
+                uv[cursor:],
+                np.zeros(n_samples - cursor, dtype=np.bool_),
+                rate[cursor:],
+                blocks,
+            )
+            self._last_slot = int(slots[-1])
+            self._last_uv = uv[-1].copy()
+            self._last_rate = bool(rate[-1])
+            self._last_time_s = float(times[-1])
+
+    def _consume_identity_timestamps(
+        self,
+        times: np.ndarray,
+        uv: np.ndarray,
+        rate: np.ndarray,
+        host_ns: np.ndarray,
+        blocks: list[_OutputBlock],
+    ) -> None:
+        """1:1 fallback when synthetic test batches omit slot_nums: still zero-interpolation."""
+        if not len(times):
+            return
+        previous = self._last_time_s if self._last_time_s is not None else times[0] - self._period_s
+        dt = np.diff(times, prepend=previous)
+        if (dt < 0).any():
+            raise ValueError("EMG sample times must increase within a clock epoch")
+        if (dt == 0).any():
+            keep = dt > 0
+            times, uv, rate, host_ns, dt = (
+                times[keep], uv[keep], rate[keep], host_ns[keep], dt[keep],
+            )
+            if not len(times):
+                return
+
+        n = len(times)
+        step_slots = np.ones(n, dtype=np.int64)
+        gap_mask = dt > 1.5 * self._period_s + _TIME_EPSILON_S
+        if np.any(gap_mask):
+            step_slots[gap_mask] = np.maximum(
+                2, np.rint(dt[gap_mask] / self._period_s).astype(np.int64),
+            )
+            # Keep exact physical tolerance on macro boundary (e.g. 5.0 ms + 0.2 ms jitter).
+            micro_ok = gap_mask & (dt <= self._macro_gap_s + _TIME_EPSILON_S)
+            step_slots[micro_ok] = np.minimum(step_slots[micro_ok], self._max_interp_slots + 1)
+
+        base_slot = 0 if self._last_slot is None else self._last_slot
+        if self._last_slot is None:
+            step_slots[0] = 0
+        inferred_slots = base_slot + np.cumsum(step_slots)
+        self._consume_slot_direct(inferred_slots, times, uv, rate, host_ns, blocks)
+
+    # ------------------------------------------------------------------
+    # Legacy Timestamp-Only Decimation Path (only when slot_nums is None & target < hw)
+    # ------------------------------------------------------------------
+
+    def _consume_legacy_decimation_timestamps(
         self, times: np.ndarray, uv: np.ndarray, rate: np.ndarray, blocks: list[_OutputBlock],
     ) -> None:
         if not len(times):
@@ -380,27 +709,49 @@ class GridPolyphaseResampler(EmgResampler):
         if (dt < 0).any():
             raise ValueError("EMG sample times must increase within a clock epoch")
         if (dt == 0).any():
-            # Coincident microsecond ticks have no interpolable span. Keep the first
-            # grid support; every original row remains available in the raw stream.
             keep = dt > 0
             times, uv, rate, dt = times[keep], uv[keep], rate[keep], dt[keep]
+            if not len(times):
+                return
         start = 0
+        assert self._epoch_id is not None
         for index in np.flatnonzero(dt > 1.5 * self._period_s + _TIME_EPSILON_S):
-            gap_s = dt[index]
+            gap_s = float(dt[index])
+            missing_s = gap_s - self._period_s
             dropout = gap_s > self._macro_gap_s + _TIME_EPSILON_S
-            self._record_gap(float(times[index]), float(gap_s), dropout)
+            end_s = float(times[index])
+            if dropout and missing_s > self._max_zero_fill_seconds:
+                # P1-3 bounded memory guard even for timestamp-only decimation batches
+                self._append_raw(times[start:index], uv[start:index], rate[start:index], blocks)
+                prev_s = float(self._raw_times[-1]) if len(self._raw_times) else end_s - gap_s
+                self._finish_segment(blocks)
+                self._quality.observe_gap(missing_s * 1000.0, dropout=False)
+                self._quality.dropout_total_duration_s += missing_s
+                self._long_gap_epoch_breaks += 1
+                new_epoch = self._epoch_id + 1
+                self._record_epoch_break(
+                    prev_s, end_s, new_epoch, detail=f"long_gap_s={missing_s:.3f}",
+                )
+                self._epoch_id = new_epoch
+                self._origin_s = end_s
+                self._next_k = 0
+                self._mark_epoch_break = True
+                self._reset_before_valid = True
+                start = int(index)
+                continue
+
+            self._record_gap(
+                end_s - missing_s, end_s, missing_s, dropout=dropout, epoch=self._epoch_id,
+            )
             if dropout:
                 self._append_raw(times[start:index], uv[start:index], rate[start:index], blocks)
                 self._finish_segment(blocks)
-                until = self._grid_index(
-                    float(times[index]), self.target_sample_rate_hz, round_up=True,
-                )
+                until = self._grid_index(end_s, self.target_sample_rate_hz, round_up=True)
                 self._emit_fill(until, bool(rate[index]), blocks)
-                # A short dropout can fit between two target ticks. Keep its
-                # boundary until the first valid FIR output, possibly at flush.
                 self._reset_before_valid = True
                 start = int(index)
         self._append_raw(times[start:], uv[start:], rate[start:], blocks)
+        self._last_time_s = float(times[-1])
 
     def _append_raw(
         self, times: np.ndarray, uv: np.ndarray, rate: np.ndarray, blocks: list[_OutputBlock],
@@ -454,12 +805,15 @@ class GridPolyphaseResampler(EmgResampler):
 
     def _grid_index(self, t: float, fs: int, *, round_up: bool = False) -> int:
         index = (t - self._origin_s) * fs
-        # Device time can have a large absolute uptime even in a short session.
         epsilon = max(_GRID_EPSILON, math.ulp(t) * fs)
         return math.ceil(index - epsilon) if round_up else math.floor(index + epsilon)
 
+    # ------------------------------------------------------------------
+    # Shared Segment Finalization & Polyphase FIR Emission
+    # ------------------------------------------------------------------
+
     def _finish_segment(self, blocks: list[_OutputBlock]) -> None:
-        if len(self._raw_times):
+        if len(self._grid_values) or len(self._raw_times):
             self._emit_grid(blocks, final=True)
         self._clear_segment()
 
@@ -477,18 +831,22 @@ class GridPolyphaseResampler(EmgResampler):
         self._next_k = until
 
     def _emit_grid(self, blocks: list[_OutputBlock], *, final: bool) -> None:
-        assert self._segment_n_start is not None
+        if self._segment_n_start is None:
+            return
         assert self._epoch_id is not None
         segment_k_start = (self._segment_n_start * self._up + self._down - 1) // self._down
         first = max(self._next_k, segment_k_start)
         last_n = self._grid_base + len(self._grid_values) - 1
         if final:
-            last = self._grid_index(float(self._raw_times[-1]), self.target_sample_rate_hz)
+            if self._slot_mode_active:
+                last = (last_n * self._up) // self._down
+            else:
+                last = self._grid_index(float(self._raw_times[-1]), self.target_sample_rate_hz)
         else:
             last = ((last_n + 1) * self._up - 1 - self._delay_up) // self._down
 
         if not len(self._grid_values) or last < first:
-            if final:
+            if final and len(self._raw_rate):
                 self._emit_fill(last + 1, bool(self._raw_rate[-1]), blocks)
             return
         self._emit_fill(first, bool(self._grid_rate[0]), blocks)
@@ -538,69 +896,6 @@ class GridPolyphaseResampler(EmgResampler):
             self._grid_interp = self._grid_interp[drop:].copy()
             self._grid_rate = self._grid_rate[drop:].copy()
             self._grid_base += drop
-
-
-class PassthroughResampler(EmgResampler):
-    """Keep every arrival and its raw timestamp, signaling filter resets separately."""
-
-    def __init__(self, hardware_sample_rate_hz: int, *, filter_reset_gap_ms: float = 10.0) -> None:
-        super().__init__(hardware_sample_rate_hz, hardware_sample_rate_hz)
-        if not 2 <= filter_reset_gap_ms <= 100:
-            raise ValueError("Passthrough reset gap must be in [2, 100] ms")
-        self._reset_gap_s = (
-            self._period_s
-            + filter_reset_gap_ms / 1000
-            + min(0.25 * self._period_s, 0.0002)
-        )
-        self.reset()
-
-    @property
-    def lookahead_ms(self) -> float:
-        return 0.0
-
-    @property
-    def fir_influence_half_samples(self) -> int:
-        return 0
-
-    def reset(self) -> None:
-        super().reset()
-        self._last_time: float | None = None
-
-    def push(
-        self, batch: EmgBatch, *, rate_degraded: bool | np.ndarray = False,
-    ) -> EmgResampledBatch | None:
-        self._intervals.clear()
-        if not batch.sample_count:
-            return None
-        rate = _rate_flags(rate_degraded, batch.sample_count)
-        times = self._accept(batch)
-        previous = self._last_time
-        status = rate.astype(np.uint8) * BIT_RATE_DEGRADED
-        if self._epoch_id != batch.clock_epoch_id:
-            if self._epoch_id is not None:
-                assert previous is not None
-                self._record_epoch_break(previous, float(times[0]), batch.clock_epoch_id)
-                status[0] |= BIT_AFTER_EPOCH_BREAK
-            previous = None
-            self._epoch_id = batch.clock_epoch_id
-
-        dt = np.diff(times, prepend=times[0] if previous is None else previous)
-        if dt[0] < 0:
-            raise ValueError("EMG sample times regressed within a clock epoch")
-        resets = (dt > 1.5 * self._period_s + _TIME_EPSILON_S) & (
-            dt > self._reset_gap_s + _TIME_EPSILON_S
-        )
-        for index in np.flatnonzero(dt > 1.5 * self._period_s + _TIME_EPSILON_S):
-            self._record_gap(float(times[index]), float(dt[index]), bool(resets[index]))
-        reset_indices = tuple(np.flatnonzero(resets).tolist())
-        self._last_time = float(times[-1])
-        block = _OutputBlock(times, batch.raw_uv, status, self._epoch_id, reset_indices)
-        return self._pack([block])
-
-    def flush_session(self) -> EmgResampledBatch | None:
-        self._intervals.clear()
-        self._flushed = True
-        return None
 
 
 class SlidingRateMonitor:

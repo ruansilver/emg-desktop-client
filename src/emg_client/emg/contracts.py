@@ -515,6 +515,9 @@ class SlotGapInterval:
     end_slot: int
     settled_host_ns: int
     reason: str = "reorder_timeout"
+    clock_epoch: int = 0
+    start_s: float = 0.0
+    end_s: float = 0.0
 
     @property
     def missing_count(self) -> int:
@@ -976,6 +979,22 @@ class EmgResampledBatch:
         return len(self.t_stream_s)
 
 
+RawQualityIntervalType = Literal[
+    "dropout_gap",
+    "epoch_break",
+    "rail_saturation",
+    "scan_timing_anomaly",
+    "slot_value_conflict",
+]
+RAW_QUALITY_INTERVAL_TYPES: tuple[RawQualityIntervalType, ...] = (
+    "dropout_gap",
+    "epoch_break",
+    "rail_saturation",
+    "scan_timing_anomaly",
+    "slot_value_conflict",
+)
+
+
 @dataclass(slots=True)
 class EmgStandardizedBatch:
     """Session-global output rows from one clock epoch after business filtering."""
@@ -989,6 +1008,8 @@ class EmgStandardizedBatch:
     resampled_uv: np.ndarray
     filtered_uv: np.ndarray | None
     sample_status: np.ndarray
+    output_unit: str = "uV"
+    voltage_scale_to_v: float | None = 1e-6
 
     @property
     def sample_count(self) -> int:
@@ -997,12 +1018,14 @@ class EmgStandardizedBatch:
 
 @dataclass(frozen=True, slots=True)
 class RawQualityInterval:
-    """Physical gap or epoch transition on the raw stream clock."""
+    """Physical gap, epoch transition, or raw anomaly interval on the raw stream clock."""
 
     start_s: float
     end_s: float
     clock_epoch: int
-    interval_type: Literal["dropout_gap", "epoch_break"]
+    interval_type: RawQualityIntervalType
+    detail: str = ""
+    severity: str = ""
 
 
 @dataclass(slots=True)

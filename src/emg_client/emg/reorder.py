@@ -17,7 +17,12 @@ from dataclasses import dataclass, field
 import numpy as np
 
 from emg_client.config.models import EmgConfig
-from emg_client.emg.contracts import BleConstants, EmgBatch, SlotGapInterval
+from emg_client.emg.contracts import (
+    BleConstants,
+    EmgBatch,
+    RawQualityInterval,
+    SlotGapInterval,
+)
 
 _MOD32 = 1 << 32
 
@@ -76,6 +81,7 @@ class ReorderPushResult:
     accepted_unique_count: int
     arrival_host_ns: int
     settled_gaps: tuple[SlotGapInterval, ...] = ()
+    conflict_intervals: tuple[RawQualityInterval, ...] = ()
 
 
 class PacketSeqTracker:
@@ -299,8 +305,9 @@ class EmgReorderBuffer:
 
         self._buffered: dict[int, _BufferedSlot] = {}
         self._slot_heap: list[int] = []
-        self._recent_emitted: set[int] = set()
+        self._recent_emitted: dict[int, tuple[bytes, bool, float]] = {}
         self._recent_order: deque[int] = deque()
+        self._pending_conflicts: list[RawQualityInterval] = []
         self.diagnostics = EmgReorderDiagnostics(self.window_seconds, self.mode, self.capacity)
 
         self._slot_floor = session_start_slot_floor
@@ -396,6 +403,12 @@ class EmgReorderBuffer:
     @property
     def settled_gaps(self) -> tuple[SlotGapInterval, ...]:
         return tuple(self._settled_gaps_history)
+
+    def take_conflict_intervals(self) -> tuple[RawQualityInterval, ...]:
+        """Consume newly detected slot_value_conflict intervals exactly once."""
+        intervals = tuple(self._pending_conflicts)
+        self._pending_conflicts.clear()
+        return intervals
 
     # ------------------------------------------------------------------
     # Independent MARK(RECORD_START / RECORD_END) Tail Drain Control
@@ -636,12 +649,38 @@ class EmgReorderBuffer:
         if self._configured_initial_slot is not None and len(self.diagnostics.clock_epochs) == 0:
             self._next_expected_slot = self._configured_initial_slot
 
-    def _remember_emitted(self, slots: list[int]) -> None:
-        for slot in slots:
-            self._recent_emitted.add(slot)
-            self._recent_order.append(slot)
+    def _remember_emitted(
+        self, entries: list[_BufferedSlot], stream_s: np.ndarray,
+    ) -> None:
+        for entry, ts in zip(entries, stream_s.tolist(), strict=True):
+            has_adc = entry.raw_adc is not None
+            payload = entry.raw_adc.tobytes() if has_adc else entry.raw_uv.tobytes()
+            self._recent_emitted[entry.slot] = (payload, has_adc, float(ts))
+            self._recent_order.append(entry.slot)
         while len(self._recent_order) > self.history_capacity:
-            self._recent_emitted.remove(self._recent_order.popleft())
+            self._recent_emitted.pop(self._recent_order.popleft(), None)
+
+    def _record_slot_conflict(
+        self, slot: int, tick_raw: int, conflicts: list[RawQualityInterval],
+        *, ref_stream_s: float | None = None,
+    ) -> None:
+        self.diagnostics.slot_value_conflicts += 1
+        period_s = 1.0 / self.sample_rate_hz
+        if ref_stream_s is not None:
+            start_s = ref_stream_s
+        elif self._origin_tick is not None:
+            start_s = (tick_raw - self._origin_tick) / 1_000_000.0 + self._origin_stream
+        else:
+            start_s = tick_raw / 1_000_000.0
+        interval = RawQualityInterval(
+            start_s=start_s,
+            end_s=start_s + period_s,
+            clock_epoch=0 if self._epoch is None else self._epoch,
+            interval_type="slot_value_conflict",
+            detail=f"slot={slot};stream_id={self._stream_id or 0}",
+        )
+        conflicts.append(interval)
+        self._pending_conflicts.append(interval)
 
     def _record_gap(
         self, start_slot: int, end_slot: int, settled_host_ns: int, *, reason: str
@@ -770,7 +809,7 @@ class EmgReorderBuffer:
             idx = int(eligible[-1])
             self._last_frontier_stream = float(stream_s[idx])
             self._last_frontier_host = int(hosts_i64[idx])
-        self._remember_emitted(slots_list)
+        self._remember_emitted(entries, stream_s)
         return result
 
     def _emit_contiguous_prefix(self) -> EmgBatch | None:
@@ -932,6 +971,7 @@ class EmgReorderBuffer:
 
         ready: list[EmgBatch] = []
         gaps: list[SlotGapInterval] = []
+        conflicts: list[RawQualityInterval] = []
         accepted_before = self.diagnostics.unique_samples_accepted
 
         if batch.sample_count == 0:
@@ -1040,8 +1080,20 @@ class EmgReorderBuffer:
 
                 # Check slot < next_expected_slot -> duplicate vs late
                 if slot < self._next_expected_slot:
-                    if slot in self._recent_emitted:
+                    emitted_rec = self._recent_emitted.get(slot)
+                    if emitted_rec is not None:
                         d.duplicate_skipped_count += 1
+                        prev_bytes, prev_has_adc, prev_stream_s = emitted_rec
+                        incoming_adc = None if batch.raw_adc is None else batch.raw_adc[i]
+                        if prev_has_adc and incoming_adc is not None:
+                            if incoming_adc.tobytes() != prev_bytes:
+                                self._record_slot_conflict(
+                                    slot, tick_raw, conflicts, ref_stream_s=prev_stream_s,
+                                )
+                        elif not prev_has_adc and batch.raw_uv[i].tobytes() != prev_bytes:
+                            self._record_slot_conflict(
+                                slot, tick_raw, conflicts, ref_stream_s=prev_stream_s,
+                            )
                     else:
                         d.late_dropped_count += 1
                     continue
@@ -1053,9 +1105,9 @@ class EmgReorderBuffer:
                     incoming_adc = None if batch.raw_adc is None else batch.raw_adc[i]
                     if existing.raw_adc is not None and incoming_adc is not None:
                         if not np.array_equal(existing.raw_adc, incoming_adc):
-                            d.slot_value_conflicts += 1
+                            self._record_slot_conflict(slot, existing.tick_raw, conflicts)
                     elif not np.array_equal(existing.raw_uv, batch.raw_uv[i]):
-                        d.slot_value_conflicts += 1
+                        self._record_slot_conflict(slot, existing.tick_raw, conflicts)
                     continue
 
                 # Ensure bounded buffer capacity (evict oldest gap/slot if pathological burst)
@@ -1127,4 +1179,5 @@ class EmgReorderBuffer:
             accepted_unique_count=self.diagnostics.unique_samples_accepted - accepted_before,
             arrival_host_ns=self._arrival_host,
             settled_gaps=tuple(gaps),
+            conflict_intervals=tuple(conflicts),
         )

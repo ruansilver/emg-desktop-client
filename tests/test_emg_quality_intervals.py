@@ -107,3 +107,32 @@ def test_passthrough_gap_splits_equal_flags_and_recovery_keeps_raw_events(tmp_pa
     with pytest.raises(ValueError, match="More emg.csv rows"):
         finalize_quality_intervals(tmp_path, filter_epochs=[], **options)
     assert path.read_bytes() == raw_prefix
+
+
+def test_physical_anomaly_intervals_roundtrip_without_splitting_output_warmups(tmp_path):
+    path, options = _stage(
+        tmp_path,
+        [(0, [1.000, 1.002, 1.004, 1.006], [16, 16, 0, 0])],
+        [
+            RawQualityInterval(1.000, 1.004, 0, "rail_saturation", detail="all_channels;samples=2"),
+            RawQualityInterval(1.004, 1.006, 0, "scan_timing_anomaly", detail="fw_flag;samples=1"),
+            RawQualityInterval(1.006, 1.008, 0, "slot_value_conflict", detail="slot=3;stream_id=1"),
+        ],
+        resampling_enabled=True,
+    )
+    count = finalize_quality_intervals(tmp_path, filter_epochs=[], **options)
+    assert count == 4
+    with path.open(newline="") as stream:
+        rows = list(csv.DictReader(stream))
+    assert [r["interval_type"] for r in rows] == [
+        "rail_saturation",
+        "scan_timing_anomaly",
+        "slot_value_conflict",
+        "filter_warmup",
+    ]
+    assert rows[0]["severity"] == "warning" and rows[0]["source_stage"] == "raw_arrival"
+    assert rows[0]["detail"] == "all_channels;samples=2"
+    assert rows[1]["severity"] == "warning" and rows[1]["source_stage"] == "raw_arrival"
+    assert rows[2]["severity"] == "warning" and rows[2]["source_stage"] == "raw_reorder"
+    assert rows[3]["detail"] == "session_start"
+
