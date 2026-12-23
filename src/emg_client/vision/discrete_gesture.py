@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 import random
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass, field
@@ -28,12 +29,13 @@ SUPPORTED_ASSET_EXTENSIONS = {".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg", 
 
 
 class DiscreteDetectionStatus(StrEnum):
-    """Detection outcome for a single discrete gesture trial action window (DEC-001)."""
+    """Detection outcome for a single discrete gesture trial action window (DEC-001 / DEC-028)."""
 
     DETECTED = "detected"
     TIMEOUT_NO_MOTION = "timeout_no_motion"
     TIMEOUT_TRUNCATED = "timeout_truncated"
     UNCERTAIN = "uncertain"
+    ABORTED = "aborted"
 
 
 def _csv_escape(value: str) -> str:
@@ -264,9 +266,9 @@ class DiscreteTrialPlan:
             raise ConfigValidationError(
                 f"Invalid trial strategy={strategy!r}; expected one of {VALID_TRIAL_STRATEGIES}"
             )
-        if not (1 <= max_actions_per_session <= 20):
+        if type(max_actions_per_session) is not int or max_actions_per_session < 1:
             raise ConfigValidationError(
-                f"max_actions_per_session must be in 1..20 (CTX-008), got {max_actions_per_session}"
+                f"max_actions_per_session must be a positive integer, got {max_actions_per_session}"
             )
 
         raw_items = [
@@ -454,6 +456,16 @@ class DiscreteGestureEvent:
         return self.detection_status == DiscreteDetectionStatus.DETECTED.value
 
     @property
+    def is_complete_detected(self) -> bool:
+        """True iff status is 'detected' with finite end > start (DEC-028 / P0-3)."""
+        return (
+            self.detection_status == DiscreteDetectionStatus.DETECTED.value
+            and math.isfinite(self.start)
+            and math.isfinite(self.end)
+            and self.end > self.start
+        )
+
+    @property
     def has_motion_interval(self) -> bool:
         return self.detection_status in {
             DiscreteDetectionStatus.DETECTED.value,
@@ -461,12 +473,17 @@ class DiscreteGestureEvent:
         }
 
     def should_write_csv_row(self, *, include_no_motion: bool = False) -> bool:
-        """Return True if this event has a valid motion interval for events.csv."""
-        if self.end < self.start:
+        """Return True iff this trial belongs in primary training events.csv (DEC-028 / P0-3).
+
+        Only complete 'detected' trials with finite `end > start` enter events.csv.
+        `timeout_truncated`, `uncertain`, `timeout_no_motion`, and `aborted` are strictly
+        kept in `events_timing.csv` and excluded from `events.csv`.
+        """
+        if not (math.isfinite(self.start) and math.isfinite(self.end) and self.end > self.start):
             return False
         if include_no_motion:
             return True
-        return self.has_motion_interval
+        return self.detection_status == DiscreteDetectionStatus.DETECTED.value
 
     def to_csv_row(self) -> str:
         """Format 4-column events.csv row ('start,end,name,kind') matching BundleWriter.kt:526."""

@@ -472,13 +472,14 @@ def test_timeout_no_motion_and_timeout_truncated_auto_advance() -> None:
     assert ev2.detection_status == DiscreteDetectionStatus.TIMEOUT_TRUNCATED.value
     assert ev2.onset_host_mono_ns is not None
     assert ev2.offset_host_mono_ns == t_win2_end
-    assert ev2.should_write_csv_row(include_no_motion=False) is True
+    # 1.2.1 (DEC-028 / P0-3): timeout_truncated stays in events_timing.csv audit sidecar
+    # and is strictly excluded from primary training events.csv.
+    assert ev2.has_motion_interval is True
+    assert ev2.should_write_csv_row(include_no_motion=False) is False
 
-    # CSV export includes header + only valid motion intervals (Trial 2) by default
+    # CSV export includes only complete 'detected' trials (header only when none detected)
     csv_lines = sm.export_events_csv_lines(include_no_motion=False)
-    assert csv_lines[0] == ",".join(EVENT_CSV_COLUMNS)
-    assert len(csv_lines) == 2
-    assert csv_lines[1].endswith(",右,gesture")
+    assert csv_lines == [",".join(EVENT_CSV_COLUMNS)]
 
 
 def test_emg_bracketed_time_alignment_fixes_android_anchor_bug_and_augmentation_hook() -> None:

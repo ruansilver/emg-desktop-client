@@ -163,27 +163,53 @@ class _EncodedMjpegWriter:
 
 
 class VideoFramePool:
-    """Reusable BGR slots and a compressed-packet reserve within one byte budget.
+    """Lazily-allocated reusable BGR slots and compressed-packet reserve within one byte budget.
 
-    The byte budget is a hard ceiling, never expanded to meet a minimum frame count.
-    Only a finalized recorder may hand this pool to the next session.
+    1.2.1 (DEC-022): no large frame buffers are allocated until raw video recording actually
+    starts (`ensure_allocated()`), and `release()` frees them immediately when disabled or
+    when switching modes (e.g. `emg_only`).
     """
 
     def __init__(self, width: int, height: int, budget_bytes: int, capacity: int = 64) -> None:
+        if width <= 0 or height <= 0:
+            raise ValueError(f"Invalid frame pool dimensions: {width}x{height}")
         frame_bytes = width * height * 3
         # Reserve compressed buffering *inside* the same total byte budget. Keep
         # at least two native slots, including for explicitly tiny test budgets.
         self.encoded_budget_bytes = min(16 * 1024 * 1024, max(0, budget_bytes - 2 * frame_bytes))
-        capacity = min(capacity, (budget_bytes - self.encoded_budget_bytes) // frame_bytes)
-        if capacity < 2:
+        resolved_capacity = min(capacity, (budget_bytes - self.encoded_budget_bytes) // frame_bytes)
+        if resolved_capacity < 2:
             raise ValueError("Video byte budget must hold at least two native frames")
-        self.frames = [np.empty((height, width, 3), dtype=np.uint8) for _ in range(capacity)]
-        self.budget_bytes = budget_bytes
+        self.width = int(width)
+        self.height = int(height)
+        self.shape = (self.height, self.width, 3)
+        self.capacity = int(resolved_capacity)
+        self.planned_bytes = self.capacity * frame_bytes
+        self.frames: list[np.ndarray] = []
+        self.budget_bytes = int(budget_bytes)
         self.in_use = False
+
+    @property
+    def is_allocated(self) -> bool:
+        return bool(self.frames)
 
     @property
     def allocated_bytes(self) -> int:
         return sum(frame.nbytes for frame in self.frames)
+
+    def ensure_allocated(self) -> list[np.ndarray]:
+        """Allocate reusable native BGR slots on first active recording start."""
+        if not self.frames:
+            self.frames = [
+                np.empty(self.shape, dtype=np.uint8) for _ in range(self.capacity)
+            ]
+        return self.frames
+
+    def release(self) -> None:
+        """Explicitly release allocated frame buffers when no recorder holds this pool."""
+        if self.in_use:
+            raise RuntimeError("Cannot release video frame pool while in use")
+        self.frames.clear()
 
 
 @dataclass(slots=True)
@@ -224,7 +250,7 @@ class StreamingVideoRecorder:
         camera_id: str = "cam0",
         width: int = 1920,
         height: int = 1080,
-        target_fps: float = 60.0,
+        target_fps: float = 30.0,
         queue_capacity: int = 64,
         block_timeout_s: float = 0.0,
         buffer_budget_bytes: int = 192 * 1024 * 1024,
@@ -254,12 +280,12 @@ class StreamingVideoRecorder:
         )
         if self.frame_pool.in_use:
             raise RuntimeError("Video frame pool is still held by a recorder")
-        if self.frame_pool.frames[0].shape != (self._height, self._width, 3):
+        if self.frame_pool.shape != (self._height, self._width, 3):
             raise ValueError("Video frame pool dimensions do not match recording")
-        if (self.frame_pool.allocated_bytes + self.frame_pool.encoded_budget_bytes
+        if (self.frame_pool.planned_bytes + self.frame_pool.encoded_budget_bytes
                 > buffer_budget_bytes):
             raise ValueError("Video frame pool exceeds recording budget")
-        self._queue_capacity = len(self.frame_pool.frames)
+        self._queue_capacity = self.frame_pool.capacity
         self._block_timeout_s = max(0.0, float(block_timeout_s))
         self._codec_candidates: tuple[tuple[str, str], ...] = (
             tuple(codec_candidates)
@@ -468,6 +494,8 @@ class StreamingVideoRecorder:
         self._partial_csv_path = self._partial_dir / f"{self._camera_id}_frames.csv.partial"
         self._csv_fh = self._partial_csv_path.open("w", encoding="utf-8", buffering=65536)
         self._csv_fh.write(",".join(FRAME_INDEX_CSV_COLUMNS) + "\n")
+
+        self._slot_frames = self.frame_pool.ensure_allocated()
 
         with self._stats_lock:
             self._is_recording = True
@@ -768,6 +796,7 @@ __all__ = [
     "RAW_FALLBACK_HEADER_STRUCT",
     "RAW_FALLBACK_MAGIC",
     "StreamingVideoRecorder",
+    "VideoFramePool",
     "VideoRecordingSummary",
     "iter_frame_timestamp_records",
     "load_frame_timestamp_records",

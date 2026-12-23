@@ -679,6 +679,14 @@ class P3VisionRuntime:
                 name=f"{self._shm_preview_name}_{uuid.uuid4().hex}", width=w, height=h,
             )
 
+    def release_video_frame_pool(self) -> None:
+        """Explicitly release any idle raw-video VideoFramePool buffers (DEC-022)."""
+        pool = self._recorder_frame_pool
+        if pool is None or pool.in_use:
+            return
+        pool.release()
+        self._recorder_frame_pool = None
+
     def _start_video_recorder_if_enabled(
         self,
         profile: CameraNegotiatedProfile,
@@ -694,6 +702,7 @@ class P3VisionRuntime:
             cmd_payload.get("record_raw_video", self._config.vision.record_raw_video)
         )
         if not record_raw_video:
+            self.release_video_frame_pool()
             return
 
         data_root_dir = Path(str(cmd_payload.get("data_root_dir", self._config.data_root_dir)))
@@ -701,10 +710,10 @@ class P3VisionRuntime:
         pool = self._recorder_frame_pool
         shape = (max(1, profile.actual_height), max(1, profile.actual_width), 3)
         if pool is not None and (
-            pool.frames[0].shape != shape
+            pool.shape != shape
             or pool.budget_bytes != self._config.vision.recording_buffer_bytes
         ):
-            self._recorder_frame_pool = None
+            self.release_video_frame_pool()
             pool = None
         self._video_recorder = StreamingVideoRecorder(
             data_root_dir=data_root_dir,
@@ -934,15 +943,24 @@ class P3VisionRuntime:
             else self._last_recording_summary
         )
         bf_summary = self._last_backfill_summary
+        with self._queue_lock:
+            generated_events = self.discrete_event_accounting.produced
+            enqueued_events = self.discrete_event_accounting.enqueued
+            event_queue_drop_overflow = self.discrete_event_accounting.drop_overflow
         return VisionStreamDiagnostics(
             camera_id=self._source.camera_id,
             source_kind=self._source.source_kind,
             captured_frames=self._captured_frames,
+            submitted_frames=self._runner.submitted_frames,
             preview_published_frames=self._preview_published_frames,
             inferred_frames=self._runner.inferred_frames,
             tracked_hand_frames=self._runner.tracked_hand_frames,
+            hand_detected_frames=self._runner.hand_detected_frames,
             no_hand_frames=self._runner.no_hand_frames,
             skipped_busy_frames=self._runner.skipped_busy_frames,
+            generated_events=generated_events,
+            enqueued_events=enqueued_events,
+            event_queue_drop_overflow=event_queue_drop_overflow,
             capture_errors=self._capture_errors,
             inference_errors=self._runner.inference_errors,
             session_start_count=self._source.session_start_count,
@@ -1023,6 +1041,9 @@ class P3VisionRuntime:
             "tracked_frame_accounting": tracked_acc,
             "gui_accounting": gui_acc,
             "discrete_event_accounting": disc_acc,
+            "generated_events": disc_acc["produced"],
+            "enqueued_events": disc_acc["enqueued"],
+            "event_queue_drop_overflow": disc_acc["drop_overflow"],
             "motion_config": motion_config,
             "motion_feedback": motion_feedback,
             "discrete_snapshot": discrete_snapshot.to_dict(),
@@ -1306,6 +1327,9 @@ class P3VisionRuntime:
                 elif "config" in cmd.payload:
                     new_cfg = AppConfig.from_dict(cmd.payload["config"])
                     self._config = new_cfg
+                    if (not new_cfg.vision.record_raw_video
+                            or new_cfg.collection_mode == "emg_only"):
+                        self.release_video_frame_pool()
                 elif "vision_config" in cmd.payload:
                     raw_vis = cmd.payload["vision_config"]
                     vis_cfg = (
@@ -1313,6 +1337,8 @@ class P3VisionRuntime:
                     )
                     vis_cfg.validate()
                     self._config.vision = vis_cfg
+                    if not vis_cfg.record_raw_video:
+                        self.release_video_frame_pool()
                 elif "discrete_config" in cmd.payload:
                     raw_disc = cmd.payload["discrete_config"]
                     disc_cfg = (
@@ -1415,6 +1441,7 @@ class P3VisionRuntime:
         if self._video_recorder is not None:
             self._last_recording_summary = self._video_recorder.stop_and_finalize(timeout_s=1.0)
             self._video_recorder = None
+        self.release_video_frame_pool()
         if self._source.is_streaming:
             self._source.stop_session()
         if self._backfill_pool is not None:

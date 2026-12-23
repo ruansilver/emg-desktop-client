@@ -288,6 +288,14 @@ class MediaPipeTasksBackend(LandmarkDetectorBackend):
             [[float(lm.x), float(lm.y)] for lm in norm_list],
             dtype=np.float64,
         )
+        if not np.all(np.isfinite(world_arr)) or not np.any(world_arr != 0.0):
+            return RawHandDetection(
+                hand_detected=False,
+                world_landmarks_m=None,
+                norm_landmarks_xy=None,
+                handedness=None,
+                handedness_score=None,
+            )
 
         handedness_name: str | None = None
         handedness_score: float | None = None
@@ -490,6 +498,11 @@ class MediaPipeHandRunner:
             return self._tracked_hand_frames
 
     @property
+    def hand_detected_frames(self) -> int:
+        with self._stats_lock:
+            return self._tracked_hand_frames
+
+    @property
     def no_hand_frames(self) -> int:
         with self._stats_lock:
             return self._no_hand_frames
@@ -580,9 +593,12 @@ class MediaPipeHandRunner:
             self._frame_ready_event.set()
 
         with self._stats_lock:
-            self._submitted_frames += 1
             if overwrote_pending:
+                # Pending frame was dropped before inference; net frames delivered to inference
+                # stay equal to (received - skipped_busy_frames).
                 self._skipped_busy_frames += 1
+            else:
+                self._submitted_frames += 1
 
         return not overwrote_pending
 
@@ -592,11 +608,15 @@ class MediaPipeHandRunner:
         *,
         notify_listener: bool = True,
         video_timestamp_ms: int | None = None,
+        _from_worker: bool = False,
     ) -> HandLandmarkFrame:
         """Synchronously infer a single VisionFramePacket and evaluate CaptureQuality."""
         with self._backend_lock:
             if self._closed:
                 raise RuntimeError("Inference runner is closed")
+            if not _from_worker:
+                with self._stats_lock:
+                    self._submitted_frames += 1
             self._backend_owner = threading.get_ident()
             try:
                 return self._infer_frame(
@@ -689,7 +709,7 @@ class MediaPipeHandRunner:
                     self._active_frame = frame
 
                 try:
-                    self.infer_frame(frame)
+                    self.infer_frame(frame, _from_worker=True)
                 except Exception:
                     with self._stats_lock:
                         self._inference_errors += 1

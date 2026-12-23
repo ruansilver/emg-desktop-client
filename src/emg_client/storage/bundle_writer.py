@@ -101,7 +101,7 @@ _CSV_BUFFER_BYTES = 128 * 1024
 _EMG_ROW_FORMAT = ",".join(["%f"] * len(EMG_CSV_COLUMNS)) + "\n"
 _EMG_BLOCK_FORMAT = _EMG_ROW_FORMAT * _CSV_BLOCK_ROWS
 
-VALID_COLLECTION_MODES = {"continuous", "discrete"}
+VALID_COLLECTION_MODES = {"continuous", "discrete", "emg_only"}
 FORBIDDEN_VIDEO_EXTENSIONS = {".avi", ".mp4", ".mkv", ".mov", ".rawframes"}
 
 
@@ -618,11 +618,14 @@ class SessionBundleWriter:
                 "w", encoding="utf-8", buffering=65536,
             )
 
-        self._alignment = FinalAlignmentSpool(self._partial_dir)
-        self._alignment.anchors(
-            (anchor.t_host_mono_ns, anchor.emg_timestamp_s, None)
-            for anchor in self._time_aligner.snapshot_anchors()
-        )
+        if self._mode != "emg_only":
+            self._alignment = FinalAlignmentSpool(self._partial_dir, mode=self._mode)
+            self._alignment.anchors(
+                (anchor.t_host_mono_ns, anchor.emg_timestamp_s, None)
+                for anchor in self._time_aligner.snapshot_anchors()
+            )
+        else:
+            self._alignment = None
         self._last_flush_mono = time.monotonic()
         self._started = True
 
@@ -717,6 +720,20 @@ class SessionBundleWriter:
             raise
         return raw.sample_count if raw is not None else 0
 
+    def record_clock_probe(self, probe: Any) -> None:
+        """Record a V5 CLOCK_PROBE observation for single-segment joint alignment."""
+        self._ensure_started()
+        if self._mode == "emg_only" or self._alignment is None:
+            return
+        self._alignment.clock_probe(probe)
+
+    def record_clock_probes(self, probes: Iterable[Any]) -> None:
+        """Record multiple V5 CLOCK_PROBE observations (bypassed in emg_only)."""
+        self._ensure_started()
+        if self._mode == "emg_only" or self._alignment is None:
+            return
+        self._alignment.clock_probes(probes)
+
     def _record_raw_anchors(self, batch: EmgBatch) -> None:
         n = batch.sample_count
         if (self._last_raw_epoch == batch.clock_epoch_id
@@ -750,6 +767,9 @@ class SessionBundleWriter:
         self._last_emg_ts = float(t_dev[-1])
         self._last_emg_host_ns = int(t_host[-1])
 
+        if self._mode == "emg_only" or self._alignment is None:
+            return
+
         # Backfilled rows retain their true receive time in emg_timing.csv, but
         # only fresh frontier rows may anchor vision/event clock conversion.
         eligible = (np.arange(n) if batch.anchor_eligible is None
@@ -757,10 +777,21 @@ class SessionBundleWriter:
         if not eligible.size:
             return
         hosts = t_host[eligible]
-        assert self._alignment is not None
+        # 1.2.1 (06 §2.1): use the LAST sample in each shared-host FAD3 packet to remove
+        # variable-length packetization latency.
+        last_positions = chain(
+            (idx - 1 for idx in self._anchor_changes(hosts)),
+            (len(hosts) - 1,),
+        )
+        has_us_ticks = batch.tick_unit == "us" and batch.tick_raw is not None
         self._alignment.anchors(
-            (int(t_host[i]), float(t_dev[i]), batch.seq_start + int(i))
-            for i in (eligible[j] for j in chain((0,), self._anchor_changes(hosts)))
+            (
+                int(t_host[i]),
+                float(t_dev[i]),
+                batch.seq_start + int(i),
+                int(batch.tick_raw[i]) if has_us_ticks else None,
+            )
+            for i in (int(eligible[j]) for j in last_positions)
         )
         first, last = int(eligible[0]), int(eligible[-1])
         self._time_aligner.record_anchor(int(t_host[first]), float(t_dev[first]))
@@ -813,8 +844,8 @@ class SessionBundleWriter:
                 output_pos += count
             if max(self._pending_raw_rows, self._pending_emg_rows) == self._buffer_rows:
                 self._flush_emg_buffers()
-                assert self._alignment is not None
-                self._alignment.flush()
+                if self._alignment is not None:
+                    self._alignment.flush()
 
     def _stage_emg_timing(self, batch: EmgBatch, start: int, end: int) -> None:
         # Epoch and unit are constant within a batch. Escape literal percent signs
@@ -1278,6 +1309,15 @@ class SessionBundleWriter:
             self._final_alignment_quality = self._alignment.finalize(self._partial_dir, self._mode)
             self._alignment.close(remove=True)
             self._alignment = None
+            if (
+                self._mode == "discrete"
+                and "complete_detected_trials" in self._final_alignment_quality
+            ):
+                self._event_rows_written = int(
+                    self._final_alignment_quality["complete_detected_trials"]
+                )
+        elif self._mode == "emg_only":
+            self._final_alignment_quality = FinalAlignmentSpool.bypassed_quality_summary()
 
         video_dict: dict[str, Any] | None = None
         if isinstance(video_recording, VideoRecordingSummary):
@@ -1409,7 +1449,7 @@ class SessionBundleWriter:
                     rows=self._hand_rows_written,
                 )
             )
-        else:
+        elif self._mode == "discrete":
             descriptors.append(
                 BundleFileDescriptor(
                     stream="events",

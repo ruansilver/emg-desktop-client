@@ -83,12 +83,19 @@ class HandLandmarkFrame:
     motion_diagnostics: dict[str, Any] | None = None
 
     def should_write_csv_row(self) -> bool:
-        """Continuous mode skips no-hand frames (no empty rows or forward-filling)."""
-        return (
-            self.hand_detected
-            and self.world_landmarks_m is not None
-            and self.world_landmarks_m.shape == (HAND_LANDMARK_COUNT, 3)
-        )
+        """Continuous mode writes only finite, non-zero detected 21-point hand frames."""
+        if (
+            not self.hand_detected
+            or self.world_landmarks_m is None
+            or self.world_landmarks_m.shape != (HAND_LANDMARK_COUNT, 3)
+        ):
+            return False
+        arr = np.asarray(self.world_landmarks_m, dtype=np.float64)
+        if not np.all(np.isfinite(arr)):
+            return False
+        if not np.any(arr != 0.0):
+            return False
+        return True
 
     def to_csv_row(self) -> str | None:
         """Format 1 timestamp + 63 mediapipe_world meter coordinates matching BundleWriter.kt."""
@@ -128,11 +135,16 @@ class VisionStreamDiagnostics:
     camera_id: str = "cam0"
     source_kind: str = "synthetic"
     captured_frames: int = 0
+    submitted_frames: int = 0
     preview_published_frames: int = 0
     inferred_frames: int = 0
     tracked_hand_frames: int = 0
+    hand_detected_frames: int = 0
     no_hand_frames: int = 0
     skipped_busy_frames: int = 0
+    generated_events: int = 0
+    enqueued_events: int = 0
+    event_queue_drop_overflow: int = 0
     capture_errors: int = 0
     inference_errors: int = 0
     session_start_count: int = 0

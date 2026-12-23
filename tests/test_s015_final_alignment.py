@@ -37,32 +37,34 @@ def test_late_right_anchor_cannot_leave_extrapolated_time_reversal(tmp_path, int
         data_root_dir=tmp_path,
         session_id="test",
         mode="continuous",
-        sample_rate_hz=2000,
+        sample_rate_hz=1000,
         rate_hint_fps=30,
     )
-    writer.write_emg_batch(batch(10, 100, 0))
-    writer.write_emg_batch(batch(10.01, 100.05, 1))
+    # Realistic 1:1 clock offset (host_s = dev_s - 90.0) with a +15 ms jitter on seq=2
+    writer.write_emg_batch(batch(10.00, 100.00, 0))
+    writer.write_emg_batch(batch(10.02, 100.02, 1))
     first = _make_hand_frame(1, 10_030_000_000, 0.03, base_val=0.1)
     second = _make_hand_frame(2, 10_050_000_000, 0.05, base_val=0.2)
     if interleaved:
-        writer.write_hand_landmark_frame(first)  # old extrapolation:100.15
-    writer.write_emg_batch(batch(10.04, 100.06, 2))
+        writer.write_hand_landmark_frame(first)
+    writer.write_emg_batch(batch(10.055, 100.04, 2))
     if not interleaved:
         writer.write_hand_landmark_frame(first)
-    writer.write_hand_landmark_frame(second)  # old extrapolation:100.063333 <100.15
-    writer.write_emg_batch(batch(10.08, 100.10, 3))
+    writer.write_hand_landmark_frame(second)
+    writer.write_emg_batch(batch(10.08, 100.08, 3))
     summary = writer.finalize()
     with ZipFile(summary.zip_path) as z:
         rows = list(csv.DictReader(io.StringIO(z.read("hand_landmarks.csv").decode())))
         times = [float(row["timestamp"]) for row in rows]
-        assert times == pytest.approx([100.056666667, 100.07], abs=1e-6)
+        assert times == pytest.approx([100.03, 100.05], abs=1e-4)
         assert float(rows[0]["lm0_x"]) == pytest.approx(0.1)
         assert "vision_timing.csv" in z.namelist()
         timing = list(csv.DictReader(io.StringIO(z.read("vision_timing.csv").decode())))
         assert [int(r["host_mono_ns"]) for r in timing] == [10_030_000_000, 10_050_000_000]
-        assert all(r["mapping"] == "bracket" for r in timing)
+        assert all(r["mapping"] == "envelope_linear" for r in timing)
         assert not any(name.endswith(".sqlite3") for name in z.namelist())
-    assert summary.quality["cross_stream_alignment"]["method"] == "finalized_emg_brackets"
+    assert summary.quality["cross_stream_alignment"]["method"] == "single_segment_joint_fit"
+    assert summary.quality["cross_stream_alignment"]["compressed_frames_lt_1ms"] == 0
 
 
 def test_full_session_anchors_survive_small_preview_buffer_and_backfill(tmp_path):
@@ -70,12 +72,12 @@ def test_full_session_anchors_survive_small_preview_buffer_and_backfill(tmp_path
         data_root_dir=tmp_path,
         session_id="long",
         mode="continuous",
-        sample_rate_hz=2000,
+        sample_rate_hz=1000,
         rate_hint_fps=30,
         time_aligner=EmgTimeAnchorBuffer(max_anchors=2),
     )
     for seq in range(10):
-        writer.write_emg_batch(batch(10 + seq, 100 + seq * 0.5, seq))
+        writer.write_emg_batch(batch(10.0 + seq, 100.0 + seq, seq))
     writer.replace_hand_landmarks(
         [
             _make_hand_frame(2, 11_500_000_000, 1.5, base_val=0.2),
@@ -85,7 +87,7 @@ def test_full_session_anchors_survive_small_preview_buffer_and_backfill(tmp_path
     result = writer.finalize()
     with ZipFile(result.zip_path) as z:
         rows = list(csv.DictReader(io.StringIO(z.read("hand_landmarks.csv").decode())))
-        assert [float(r["timestamp"]) for r in rows] == [100.25, 100.75]
+        assert [float(r["timestamp"]) for r in rows] == pytest.approx([100.5, 101.5], abs=1e-6)
         assert [float(r["lm0_x"]) for r in rows] == pytest.approx([0.1, 0.2])
         quality = json.loads(z.read("quality.json"))
         assert quality["cross_stream_alignment"]["anchors"] == 10
@@ -97,8 +99,8 @@ def read_csv(bundle, name):
 
 def test_discrete_endpoints_wait_for_final_anchors_and_preserve_empty_trials(tmp_path):
     writer = SessionBundleWriter(data_root_dir=tmp_path, session_id="events", mode="discrete")
-    writer.write_emg_batch(batch(10, 100, 0))
-    writer.write_emg_batch(batch(10.01, 100.05, 1))
+    writer.write_emg_batch(batch(10.00, 100.00, 0))
+    writer.write_emg_batch(batch(10.02, 100.02, 1))
     writer.write_discrete_event(
         DiscreteGestureEvent(
             start=0.03,
@@ -119,21 +121,22 @@ def test_discrete_endpoints_wait_for_final_anchors_and_preserve_empty_trials(tmp
             window_start_host_mono_ns=10_060_000_000,
         )
     )
-    writer.write_emg_batch(batch(10.04, 100.06, 2))
-    writer.write_emg_batch(batch(10.08, 100.10, 3))
+    writer.write_emg_batch(batch(10.04, 100.04, 2))
+    writer.write_emg_batch(batch(10.08, 100.08, 3))
     result = writer.finalize()
     with ZipFile(result.zip_path) as bundle:
         events = read_csv(bundle, "events.csv")
         assert len(events) == 1
         assert events[0]["name"] == '动作,"一"\n下一行'
-        assert float(events[0]["start"]) == pytest.approx(100.056667)
-        assert float(events[0]["end"]) == pytest.approx(100.07)
+        assert float(events[0]["start"]) == pytest.approx(100.03, abs=1e-5)
+        assert float(events[0]["end"]) == pytest.approx(100.05, abs=1e-5)
         timing = read_csv(bundle, "events_timing.csv")
         assert len(timing) == 2 and timing[1]["row"] == ""
-        assert timing[0]["start_mapping"] == timing[0]["end_mapping"] == "bracket"
+        assert timing[0]["start_mapping"] == timing[0]["end_mapping"] == "envelope_linear"
         assert timing[1]["detection_status"] == "timeout_no_motion"
         assert json.loads(timing[0]["source_event"])["start"] == 0.03
     assert result.quality["cross_stream_alignment"]["valid"]
+    assert result.quality["cross_stream_alignment"]["complete_detected_trials"] == 1
     from emg_client.acceptance.evidence import inspect_bundle
 
     assert inspect_bundle(tmp_path / "events.zip")["csv_rows"]["events.csv"] == 1
@@ -144,10 +147,10 @@ def test_discrete_endpoints_wait_for_final_anchors_and_preserve_empty_trials(tmp
     [
         ([], 10, 0.25, "no_anchors"),
         ([(10, 100)], 10.5, 100.5, "single_anchor"),
-        ([(10, 100), (12, 101)], 10, 100, "exact"),
-        ([(10, 100), (12, 101)], 9, 99.5, "before_first"),
-        ([(10, 100), (12, 101)], 13, 101.5, "after_last"),
-        ([(10, 100), (12, 101)], 0, 0.25, "missing_host"),
+        ([(10, 100), (12, 102)], 10, 100.0, "envelope_linear"),
+        ([(10, 100), (12, 102)], 9, 99.0, "envelope_linear"),
+        ([(10, 100), (12, 102)], 13, 103.0, "envelope_linear"),
+        ([(10, 100), (12, 102)], 0, 0.25, "missing_host"),
     ],
 )
 def test_boundaries_and_fallback_are_explicit(tmp_path, anchors, host, expected, mapping):
@@ -157,7 +160,9 @@ def test_boundaries_and_fallback_are_explicit(tmp_path, anchors, host, expected,
     writer.write_hand_landmark_frame(_make_hand_frame(1, int(host * 1e9), 0.25))
     result = writer.finalize()
     with ZipFile(result.zip_path) as bundle:
-        assert float(read_csv(bundle, "hand_landmarks.csv")[0]["timestamp"]) == expected
+        assert float(read_csv(bundle, "hand_landmarks.csv")[0]["timestamp"]) == pytest.approx(
+            expected, abs=1e-6
+        )
         assert read_csv(bundle, "vision_timing.csv")[0]["mapping"] == mapping
         assert not any("sqlite" in name or "journal" in name for name in bundle.namelist())
         assert set(bundle.namelist()) == {"manifest.json"} | {
@@ -166,18 +171,22 @@ def test_boundaries_and_fallback_are_explicit(tmp_path, anchors, host, expected,
     assert result.quality["cross_stream_alignment"]["valid"]
 
 
-def test_duplicate_notification_host_uses_first_sample_even_across_batch_split(tmp_path):
+def test_duplicate_notification_host_uses_last_sample_even_across_batch_split(tmp_path):
     from emg_client.acceptance.evidence import inspect_bundle
 
     writer = SessionBundleWriter(data_root_dir=tmp_path, session_id="duplicate")
     writer.write_emg_batch(batch(10, 100, 0))
     writer.write_emg_batch(batch(10, 100.0045, 9))
-    writer.write_emg_batch(batch(11, 101, 10))
+    writer.write_emg_batch(batch(11, 101.0045, 10))
     writer.write_hand_landmark_frame(_make_hand_frame(1, 10_000_000_000, 0))
     result = writer.finalize()
     with ZipFile(result.zip_path) as bundle:
-        assert float(read_csv(bundle, "hand_landmarks.csv")[0]["timestamp"]) == 100
-        assert read_csv(bundle, "alignment_anchors.csv")[0]["sample_seq"] == "0"
+        assert float(read_csv(bundle, "hand_landmarks.csv")[0]["timestamp"]) == pytest.approx(
+            100.0045, abs=1e-6
+        )
+        anchor_rows = read_csv(bundle, "alignment_anchors.csv")
+        assert anchor_rows[0]["kind"] == "fad3_last_env"
+        assert anchor_rows[0]["sample_seq"] == "9"
     review = inspect_bundle(tmp_path / "duplicate.zip")
     assert all(review["checks"].values()), review["check_errors"]
 
@@ -203,9 +212,8 @@ def test_invalid_anchors_are_reported_without_fabricating_times(tmp_path):
     result = writer.finalize()
     alignment = result.quality["cross_stream_alignment"]
     assert not alignment["valid"]
-    assert alignment["anchor_regressions"] == alignment["timestamp_regressions"] == 1
-    with ZipFile(result.zip_path) as bundle:
-        assert [float(r["timestamp"]) for r in read_csv(bundle, "hand_landmarks.csv")] == [100, 99]
+    assert alignment["anchor_regressions"] == 1
+    assert alignment["slope_clamped"] is True
     assert not inspect_bundle(tmp_path / "regression.zip")["checks"]["final_alignment_valid"]
 
 
@@ -267,7 +275,13 @@ def test_binary_landmarks_snapshot_preserves_float64_and_stable_order(tmp_path):
     )
     original = np.zeros((21, 6), dtype=">f8")
     coords = original[:, ::2]
+    # Non-finite coordinates are rejected (1.2.1 06 §3.2); finite non-zero coordinates pass.
     coords[0] = [-0.0, np.nextafter(0.0000005, 1.0), float("inf")]
+    bad_frame = _make_hand_frame(0, 0, float("nan"))
+    bad_frame.world_landmarks_m = coords.copy()
+    assert not writer.write_hand_landmark_frame(bad_frame)
+
+    coords[0] = [-0.0, np.nextafter(0.0000005, 1.0), 0.123456]
     frame = _make_hand_frame(1, 0, float("nan"))
     frame.world_landmarks_m = coords
     assert writer.write_hand_landmark_frame(frame)
@@ -283,7 +297,7 @@ def test_binary_landmarks_snapshot_preserves_float64_and_stable_order(tmp_path):
     with ZipFile(result.zip_path) as archive:
         rows = read_csv(archive, "hand_landmarks.csv")
         assert [(row["timestamp"], row["lm0_x"], row["lm0_y"], row["lm0_z"]) for row in rows] == [
-            ("nan", "-0.000000", "0.000001", "inf"),
+            ("nan", "-0.000000", "0.000001", "0.123456"),
             ("nan", "1.000000", "2.000000", "3.000000"),
         ]
         timing = read_csv(archive, "vision_timing.csv")

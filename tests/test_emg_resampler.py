@@ -68,14 +68,14 @@ def test_d0_frozen_fir_passband_stopband_center_and_chunk_invariance():
 
     pulse = gabor(t)
     values = np.column_stack((passband(t), stopband(t), pulse.real, pulse.imag))
-    streaming = GridPolyphaseResampler(1000)
+    streaming = GridPolyphaseResampler(1000, EmgResamplerConfig(target_sample_rate_hz=500))
     outputs = _collect(streaming, t, values, batch_size=20)
     tail = streaming.flush_session()
     assert tail is not None and tail.sample_count == 12
     assert streaming.flush_session() is None
     out_t, out, status, _ = _flatten([*outputs, tail])
 
-    whole = GridPolyphaseResampler(1000)
+    whole = GridPolyphaseResampler(1000, EmgResamplerConfig(target_sample_rate_hz=500))
     bulk = _collect(whole, t, values, batch_size=len(t))
     bulk_t, bulk_out, bulk_status, _ = _flatten([*bulk, whole.flush_session()])
     np.testing.assert_array_equal(out_t, bulk_t)
@@ -121,7 +121,7 @@ def test_rate_ratios_preserve_dc_and_exact_output_extent(hardware, target):
 
 
 def test_short_gap_exact_fir_support_and_large_gap_has_zero_isolated_rows():
-    resampler = GridPolyphaseResampler(1000)
+    resampler = GridPolyphaseResampler(1000, EmgResamplerConfig(target_sample_rate_hz=500))
     all_n = np.arange(301)
     kept = (all_n < 81) | ((all_n > 85) & (all_n <= 190)) | (all_n >= 197)
     t = all_n[kept] / 1000
@@ -148,7 +148,7 @@ def test_short_gap_exact_fir_support_and_large_gap_has_zero_isolated_rows():
 @pytest.mark.parametrize(("extra_s", "dropout"), [(0.00019, False), (0.0002, False),
                                                  (0.00021, True)])
 def test_macro_rule_counts_missing_time_and_includes_physical_tolerance(extra_s, dropout):
-    engine = GridPolyphaseResampler(1000)
+    engine = GridPolyphaseResampler(1000, EmgResamplerConfig(target_sample_rate_hz=500))
     times = np.array([0, 0.001, 0.007 + extra_s, 0.008 + extra_s])
     head = engine.push(_raw(times, np.ones(len(times))))
     outputs = [batch for batch in (head, engine.flush_session()) if batch is not None]
@@ -234,7 +234,7 @@ def test_v5_slot_decimation_is_chunk_invariant():
 
 
 def test_epoch_tail_retains_its_rate_flags_when_new_epoch_is_degraded():
-    resampler = GridPolyphaseResampler(1000)
+    resampler = GridPolyphaseResampler(1000, EmgResamplerConfig(target_sample_rate_hz=500))
     t = np.arange(80) / 1000
     previous = resampler.push(_raw(t, np.ones(len(t))))
     mixed = resampler.push(_raw(t + 1, 2 * np.ones(len(t)), epoch=1), rate_degraded=True)
@@ -268,7 +268,7 @@ def test_half_second_arrival_monitor_ignores_bursts_then_detects_sustained_dip()
 def test_device_uptime_does_not_clip_exact_terminal_grid_row():
     start = 100_000.0
     times = start + np.arange(151) / 1000
-    engine = GridPolyphaseResampler(1000)
+    engine = GridPolyphaseResampler(1000, EmgResamplerConfig(target_sample_rate_hz=500))
     outputs = _collect(engine, times, np.ones(len(times)), batch_size=20)
     out_t, values, status, _ = _flatten([*outputs, engine.flush_session()])
     np.testing.assert_array_equal(out_t, start + np.arange(76) / 500)

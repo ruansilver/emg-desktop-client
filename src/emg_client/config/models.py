@@ -12,16 +12,32 @@ from typing import Any
 
 _LOGGER = logging.getLogger(__name__)
 
+CONFIG_SCHEMA_VERSION = "1.2.1"
+
 VALID_EMG_SOURCES = {"mock", "ble"}
 VALID_VISION_SOURCES = {"synthetic", "opencv"}
 VALID_ACCELERATORS = {"auto", "gpu", "cpu"}
 VALID_DISCRETE_SUB_MODES = {"fast_transition", "fixed_window"}
+VALID_COLLECTION_MODES = {"continuous", "discrete", "emg_only"}
 VALID_THEMES = {"light", "dark"}
 
 MIN_HARDWARE_SAMPLE_RATE_HZ = 50
 MAX_HARDWARE_SAMPLE_RATE_HZ = 4000
 MIN_TARGET_SAMPLE_RATE_HZ = 20
 MAX_TARGET_SAMPLE_RATE_HZ = 4000
+MIN_VISION_TARGET_FPS = 15
+MAX_VISION_TARGET_FPS = 120
+MIN_GUI_WAVEFORM_REFRESH_HZ = 15
+MAX_GUI_WAVEFORM_REFRESH_HZ = 60
+DISCRETE_MAX_SESSION_DURATION_SEC = 1800
+
+_LEGACY_EMG_FACTORY_DEFAULTS = {
+    "sample_rate_hz": 1000,
+    "target_sample_rate_hz": 500,
+    "bandpass_low_hz": 20.0,
+    "bandpass_high_hz": 200.0,
+    "reorder_window_seconds": 1.0,
+}
 
 
 class ConfigValidationError(ValueError):
@@ -30,11 +46,11 @@ class ConfigValidationError(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class EmgResamplerConfig:
-    """Configuration for the standardized EMG time grid."""
+    """Configuration for the standardized EMG time grid (1.2.1 V5 slot-direct 1:1 default)."""
 
     enabled: bool = True
     algorithm: str = "grid_polyphase_fir"
-    target_sample_rate_hz: int = 500
+    target_sample_rate_hz: int = 1000
     allow_static_upsampling: bool = False
     n_half: int = 12
     kaiser_beta: float = 7.0
@@ -47,6 +63,14 @@ class EmgResamplerConfig:
         for name in ("enabled", "allow_static_upsampling"):
             if not isinstance(getattr(self, name), bool):
                 raise ConfigValidationError(f"emg.resampler.{name} must be a boolean")
+        if not self.enabled:
+            raise ConfigValidationError(
+                "emg.resampler.enabled must be True in 1.2.1 (formal passthrough is removed)"
+            )
+        if self.allow_static_upsampling:
+            raise ConfigValidationError(
+                "emg.resampler.allow_static_upsampling is prohibited in 1.2.1 (DEC-012)"
+            )
         if self.algorithm != "grid_polyphase_fir" or self.prefill_mode != "linear":
             raise ConfigValidationError(
                 "emg.resampler requires grid_polyphase_fir and linear prefill"
@@ -70,14 +94,10 @@ class EmgResamplerConfig:
                 raise ConfigValidationError(f"emg.resampler.{name} must be in [{low}, {high}]")
         if type(self.cutoff_ratio) not in (int, float) or not 0.35 < self.cutoff_ratio <= 0.49:
             raise ConfigValidationError("emg.resampler.cutoff_ratio must be in (0.35, 0.49]")
-        if (
-            self.enabled
-            and self.target_sample_rate_hz > hardware_sample_rate_hz
-            and not self.allow_static_upsampling
-        ):
+        if self.target_sample_rate_hz > hardware_sample_rate_hz:
             raise ConfigValidationError(
-                "emg.resampler.target_sample_rate_hz above hardware rate requires "
-                "allow_static_upsampling"
+                "emg.resampler.target_sample_rate_hz cannot exceed hardware sample_rate_hz "
+                "(upsampling is prohibited in 1.2.1)"
             )
 
 
@@ -113,7 +133,7 @@ class EmgConfig:
     bluez_adapter: str | None = None
     tick_unit: str = "us"
     bandpass_low_hz: float = 20.0
-    bandpass_high_hz: float = 200.0
+    bandpass_high_hz: float = 450.0
     bandpass_order: int = 4
     notch_freq_hz: float = 50.0
     notch_q: float = 30.0
@@ -236,7 +256,7 @@ class EmgConfig:
 
 @dataclass(slots=True)
 class VisionConfig:
-    """Configuration for P3 single-camera high-FPS capture and MediaPipe pipeline."""
+    """Configuration for P3 single-camera capture and real-time MediaPipe pipeline (DEC-022)."""
 
     source_kind: str = "synthetic"
     camera_id: str = "cam0"
@@ -244,9 +264,9 @@ class VisionConfig:
     device_path: str | None = None
     width: int = 1920
     height: int = 1080
-    target_fps: int = 60
+    target_fps: int = 30
     prefer_mjpeg: bool = True
-    mediapipe_workers: int = 2
+    mediapipe_workers: int = 1
     preview_max_width: int = 960
     preview_max_height: int = 540
     inference_max_width: int = 640
@@ -257,7 +277,7 @@ class VisionConfig:
     model_asset_path: str | None = None
     shm_preview_name: str = "emg_vision_preview_v1"
     record_raw_video: bool = False
-    offline_full_frame_backfill: bool = True
+    offline_full_frame_backfill: bool = False
     enable_augmentation_hook: bool = False
 
     def validate(self) -> None:
@@ -276,9 +296,13 @@ class VisionConfig:
             raise ConfigValidationError(
                 f"vision resolution must be positive, got {self.width}x{self.height}"
             )
-        if not (30 <= self.target_fps <= 120):
+        if (
+            type(self.target_fps) is not int
+            or not (MIN_VISION_TARGET_FPS <= self.target_fps <= MAX_VISION_TARGET_FPS)
+        ):
             raise ConfigValidationError(
-                f"vision.target_fps must be between 30 and 120 Hz, got {self.target_fps}"
+                f"vision.target_fps must be between {MIN_VISION_TARGET_FPS} and "
+                f"{MAX_VISION_TARGET_FPS} Hz, got {self.target_fps}"
             )
         for name in ("preview_max_width", "preview_max_height", "inference_max_width",
                      "inference_max_height", "recording_buffer_bytes"):
@@ -366,6 +390,36 @@ class DiscreteCollectionConfig:
         config.validate()
         return config
 
+    @staticmethod
+    def compute_max_schedulable_actions(
+        *,
+        sub_mode: str,
+        max_session_duration_sec: int,
+        start_pause_sec: float,
+        prepare_countdown_sec: float,
+        action_window_sec: float,
+        fast_transition_delay_sec: float = 0.0,
+    ) -> int:
+        """Compute maximum schedulable trials under current timing parameters (04 §5.2)."""
+        per_trial = float(prepare_countdown_sec) + float(action_window_sec)
+        if sub_mode == "fast_transition":
+            per_trial += float(fast_transition_delay_sec)
+        usable = float(max_session_duration_sec) - float(start_pause_sec)
+        if per_trial <= 0.0 or usable < 0.0:
+            return 0
+        return max(0, int(math.floor((usable + 1e-9) / per_trial)))
+
+    @property
+    def max_schedulable_actions(self) -> int:
+        return self.compute_max_schedulable_actions(
+            sub_mode=self.sub_mode,
+            max_session_duration_sec=self.max_session_duration_sec,
+            start_pause_sec=self.start_pause_sec,
+            prepare_countdown_sec=self.prepare_countdown_sec,
+            action_window_sec=self.action_window_sec,
+            fast_transition_delay_sec=self.fast_transition_delay_sec,
+        )
+
     def validate(self) -> None:
         if self.motion_mode not in {"finger_wrist", "whole_hand"}:
             raise ConfigValidationError("discrete.motion_mode must be finger_wrist or whole_hand")
@@ -394,15 +448,27 @@ class DiscreteCollectionConfig:
             raise ConfigValidationError("discrete pause and countdown durations must be > 0")
         if self.action_window_sec <= 0 or self.fast_transition_delay_sec < 0:
             raise ConfigValidationError("discrete action_window_sec must be > 0")
-        if not (1 <= self.max_actions_per_session <= 20):
+        if (
+            type(self.max_session_duration_sec) is not int
+            or not (1 <= self.max_session_duration_sec <= DISCRETE_MAX_SESSION_DURATION_SEC)
+        ):
             raise ConfigValidationError(
-                f"discrete.max_actions_per_session must be in 1..20 (CTX-008), "
-                f"got {self.max_actions_per_session}"
+                f"discrete.max_session_duration_sec must be in "
+                f"1..{DISCRETE_MAX_SESSION_DURATION_SEC}s, got {self.max_session_duration_sec}"
             )
-        if not (1 <= self.max_session_duration_sec <= 300):
+        max_schedulable = self.max_schedulable_actions
+        if max_schedulable < 1:
             raise ConfigValidationError(
-                f"discrete.max_session_duration_sec must be in 1..300s (CTX-008), "
-                f"got {self.max_session_duration_sec}"
+                f"discrete.max_session_duration_sec={self.max_session_duration_sec}s cannot fit "
+                "even 1 trial under current timing parameters"
+            )
+        if (
+            type(self.max_actions_per_session) is not int
+            or not (1 <= self.max_actions_per_session <= max_schedulable)
+        ):
+            raise ConfigValidationError(
+                f"discrete.max_actions_per_session must be in 1..{max_schedulable} "
+                f"for current session timing, got {self.max_actions_per_session}"
             )
         if not self.labels:
             raise ConfigValidationError("discrete.labels must contain at least one gesture label")
@@ -432,25 +498,29 @@ class GarbageCollectionConfig:
 
 @dataclass(slots=True)
 class GuiConfig:
-    """Configuration for GUI theme (DEC-004) and monitoring refresh policy (DEC-007)."""
+    """Configuration for GUI theme (DEC-004) and monitoring refresh policy (DEC-021)."""
 
     theme: str = "light"
-    waveform_refresh_hz: int = 60
-    preview_unthrottled: bool = True
+    waveform_refresh_hz: int = 30
+    preview_unthrottled: bool = False
 
     def validate(self) -> None:
         if self.theme not in VALID_THEMES:
             raise ConfigValidationError(
                 f"Invalid gui.theme={self.theme!r}; expected one of {VALID_THEMES}"
             )
-        if not (30 <= self.waveform_refresh_hz <= 120):
+        if (
+            type(self.waveform_refresh_hz) is not int
+            or not (MIN_GUI_WAVEFORM_REFRESH_HZ <= self.waveform_refresh_hz
+                    <= MAX_GUI_WAVEFORM_REFRESH_HZ)
+        ):
             raise ConfigValidationError(
-                f"gui.waveform_refresh_hz must be in 30..120, got {self.waveform_refresh_hz}"
+                f"gui.waveform_refresh_hz must be in "
+                f"{MIN_GUI_WAVEFORM_REFRESH_HZ}..{MAX_GUI_WAVEFORM_REFRESH_HZ}, "
+                f"got {self.waveform_refresh_hz}"
             )
-        if not self.preview_unthrottled:
-            raise ConfigValidationError(
-                "gui.preview_unthrottled must remain True per DEC-007 zero-lag requirement"
-            )
+        if not isinstance(self.preview_unthrottled, bool):
+            raise ConfigValidationError("gui.preview_unthrottled must be a boolean")
 
 
 @dataclass(slots=True)
@@ -495,6 +565,17 @@ class AppConfig:
     gui: GuiConfig = field(default_factory=GuiConfig)
     cloud: CloudPlatformConfig = field(default_factory=CloudPlatformConfig)
     data_root_dir: str = "sessions"
+    collection_mode: str = "continuous"
+    emg_only_auto_resume_on_disconnect: bool = False
+    config_schema_version: str = CONFIG_SCHEMA_VERSION
+
+    @property
+    def effective_auto_resume_on_disconnect(self) -> bool:
+        """Auto-resume on BLE disconnect is strictly restricted to emg_only mode (DEC-026)."""
+        return (
+            self.collection_mode == "emg_only"
+            and bool(self.emg_only_auto_resume_on_disconnect)
+        )
 
     def validate(self) -> None:
         self.emg.validate()
@@ -505,6 +586,18 @@ class AppConfig:
         self.cloud.validate()
         if not self.data_root_dir.strip():
             raise ConfigValidationError("data_root_dir must not be empty")
+        if self.collection_mode not in VALID_COLLECTION_MODES:
+            raise ConfigValidationError(
+                f"Invalid collection_mode={self.collection_mode!r}; "
+                f"expected one of {sorted(VALID_COLLECTION_MODES)}"
+            )
+        if not isinstance(self.emg_only_auto_resume_on_disconnect, bool):
+            raise ConfigValidationError("emg_only_auto_resume_on_disconnect must be a boolean")
+        if self.emg_only_auto_resume_on_disconnect and self.collection_mode != "emg_only":
+            raise ConfigValidationError(
+                "emg_only_auto_resume_on_disconnect is only allowed when "
+                "collection_mode == 'emg_only' (DEC-026)"
+            )
 
     def to_dict(self) -> dict[str, Any]:
         self.validate()
@@ -512,14 +605,22 @@ class AppConfig:
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> AppConfig:
+        is_legacy_schema = raw.get("config_schema_version") != CONFIG_SCHEMA_VERSION
+
         emg_raw = dict(raw.get("emg", {}))
-        legacy_emg = "resampler" not in emg_raw
-        if legacy_emg and emg_raw.get("enable_notch") and emg_raw.get("notch_strategy") is None:
+        legacy_pre_v11 = "resampler" not in emg_raw
+        if legacy_pre_v11 and emg_raw.get("enable_notch") and emg_raw.get("notch_strategy") is None:
             emg_raw.setdefault("notch_strategy", None)
+        if is_legacy_schema:
+            cls._migrate_legacy_emg_dict(emg_raw, legacy_pre_v11=legacy_pre_v11)
         emg = EmgConfig(**emg_raw)
-        if legacy_emg:
+        if legacy_pre_v11:
             cls._migrate_emg_bandpass(emg)
-        vision = VisionConfig(**raw.get("vision", {}))
+
+        vision_raw = dict(raw.get("vision", {}))
+        if is_legacy_schema:
+            cls._migrate_legacy_vision_dict(vision_raw)
+        vision = VisionConfig(**vision_raw)
 
         discrete_raw = dict(raw.get("discrete", {}))
         labels_raw = discrete_raw.pop("labels", None)
@@ -533,9 +634,16 @@ class AppConfig:
             discrete = DiscreteCollectionConfig(**discrete_raw)
 
         gc = GarbageCollectionConfig(**raw.get("gc", {}))
-        gui = GuiConfig(**raw.get("gui", {}))
+
+        gui_raw = dict(raw.get("gui", {}))
+        if is_legacy_schema:
+            cls._migrate_legacy_gui_dict(gui_raw)
+        gui = GuiConfig(**gui_raw)
+
         cloud = CloudPlatformConfig(**raw.get("cloud", {}))
         data_root_dir = raw.get("data_root_dir", "sessions")
+        collection_mode = raw.get("collection_mode", "continuous")
+        emg_only_auto_resume = raw.get("emg_only_auto_resume_on_disconnect", False)
 
         cfg = cls(
             emg=emg,
@@ -545,15 +653,132 @@ class AppConfig:
             gui=gui,
             cloud=cloud,
             data_root_dir=data_root_dir,
+            collection_mode=collection_mode,
+            emg_only_auto_resume_on_disconnect=emg_only_auto_resume,
+            config_schema_version=CONFIG_SCHEMA_VERSION,
         )
         cfg.validate()
         return cfg
 
     @staticmethod
+    def _migrate_legacy_emg_dict(emg_raw: dict[str, Any], *, legacy_pre_v11: bool) -> None:
+        """Non-destructive migration from 1.0/1.1 factory defaults to 1.2.1 defaults.
+
+        Explicit user overrides (e.g. bandpass_high_hz=180 or target_sample_rate_hz=250)
+        are never overwritten.
+        """
+        hw_fs = emg_raw.get("sample_rate_hz", 1000)
+        if not isinstance(hw_fs, int) or isinstance(hw_fs, bool):
+            return
+
+        if emg_raw.get("reorder_window_seconds") == _LEGACY_EMG_FACTORY_DEFAULTS[
+            "reorder_window_seconds"
+        ]:
+            emg_raw["reorder_window_seconds"] = 0.15
+            _LOGGER.info(
+                "Migrated legacy default reorder_window_seconds from 1.0s to 0.15s (DEC-017)"
+            )
+
+        if legacy_pre_v11:
+            # 1.0.x config had no resampler section: default to 1:1 up to 1000 Hz (or hw_fs if
+            # explicit filter cutoffs exceed 1000 Hz Nyquist), never leaving resampler disabled.
+            target_fs = min(1000, hw_fs)
+            if "bandpass_high_hz" in emg_raw or "notch_freq_hz" in emg_raw:
+                nyq_1000 = target_fs / 2.0 - 5.0
+                bp_high = emg_raw.get("bandpass_high_hz", 450.0)
+                notch_f = emg_raw.get("notch_freq_hz", 50.0)
+                notch_active = (
+                    emg_raw.get("notch_strategy")
+                    or ("comb" if emg_raw.get("enable_notch") else "none")
+                ) != "none"
+                if (
+                    (isinstance(bp_high, (int, float)) and bp_high > nyq_1000)
+                    or (notch_active and isinstance(notch_f, (int, float)) and notch_f > nyq_1000)
+                ) and hw_fs > target_fs:
+                    target_fs = hw_fs
+            emg_raw["resampler"] = {"enabled": True, "target_sample_rate_hz": target_fs}
+            if "bandpass_high_hz" not in emg_raw and target_fs < 1000:
+                emg_raw["bandpass_high_hz"] = min(450.0, target_fs / 2.0 - 5.0)
+            return
+
+        raw_resampler = emg_raw.get("resampler")
+        if not isinstance(raw_resampler, dict):
+            return
+        resampler_dict = dict(raw_resampler)
+
+        # Legacy passthrough (enabled=False) migrates to lossless 1:1 V5 slot-direct grid.
+        if resampler_dict.get("enabled") is False:
+            resampler_dict["enabled"] = True
+            resampler_dict["target_sample_rate_hz"] = hw_fs
+            resampler_dict["allow_static_upsampling"] = False
+            emg_raw["resampler"] = resampler_dict
+            _LOGGER.info(
+                "Migrated legacy passthrough resampler to 1:1 slot-direct grid",
+                extra={"target_sample_rate_hz": hw_fs},
+            )
+            return
+
+        # Exact match of untouched 1.1.x factory defaults (1000 Hz -> 500 Hz grid, 20-200 Hz).
+        legacy_target = resampler_dict.get("target_sample_rate_hz")
+        legacy_bp_low = emg_raw.get("bandpass_low_hz", 20.0)
+        legacy_bp_high = emg_raw.get("bandpass_high_hz")
+        if (
+            hw_fs == _LEGACY_EMG_FACTORY_DEFAULTS["sample_rate_hz"]
+            and legacy_target == _LEGACY_EMG_FACTORY_DEFAULTS["target_sample_rate_hz"]
+            and legacy_bp_low == _LEGACY_EMG_FACTORY_DEFAULTS["bandpass_low_hz"]
+            and legacy_bp_high == _LEGACY_EMG_FACTORY_DEFAULTS["bandpass_high_hz"]
+            and resampler_dict.get("enabled", True) is True
+        ):
+            resampler_dict["target_sample_rate_hz"] = 1000
+            emg_raw["resampler"] = resampler_dict
+            emg_raw["bandpass_high_hz"] = 450.0
+            _LOGGER.info(
+                "Migrated untouched 1.1.x EMG defaults (500Hz/200Hz) to 1.2.1 (1000Hz/450Hz)"
+            )
+            return
+
+        # If a legacy config specified a custom low target_sample_rate_hz without bandpass_high_hz,
+        # avoid failing Nyquist with the new 450 Hz default.
+        if (
+            "bandpass_high_hz" not in emg_raw
+            and isinstance(legacy_target, int)
+            and not isinstance(legacy_target, bool)
+            and legacy_target < 1000
+        ):
+            emg_raw["bandpass_high_hz"] = min(200.0, legacy_target / 2.0 - 5.0)
+        emg_raw["resampler"] = resampler_dict
+
+    @staticmethod
+    def _migrate_legacy_vision_dict(vision_raw: dict[str, Any]) -> None:
+        if vision_raw.get("target_fps") == 60:
+            vision_raw["target_fps"] = 30
+            _LOGGER.info("Migrated legacy default vision.target_fps from 60 to 30 (DEC-022)")
+        record_raw = bool(vision_raw.get("record_raw_video", False))
+        if not record_raw and vision_raw.get("offline_full_frame_backfill") is True:
+            vision_raw["offline_full_frame_backfill"] = False
+            _LOGGER.info(
+                "Migrated legacy default vision.offline_full_frame_backfill to False (DEC-022)"
+            )
+        if not record_raw and vision_raw.get("mediapipe_workers") == 2:
+            vision_raw["mediapipe_workers"] = 1
+
+    @staticmethod
+    def _migrate_legacy_gui_dict(gui_raw: dict[str, Any]) -> None:
+        if (
+            gui_raw.get("waveform_refresh_hz") == 60
+            and gui_raw.get("preview_unthrottled", True) is True
+        ):
+            gui_raw["waveform_refresh_hz"] = 30
+            gui_raw["preview_unthrottled"] = False
+            _LOGGER.info(
+                "Migrated legacy default GUI refresh (60Hz/unthrottled) to 30Hz/throttled (DEC-021)"
+            )
+
+    @staticmethod
     def _migrate_emg_bandpass(emg: EmgConfig) -> None:
         nyquist_limit = emg.effective_sample_rate_hz / 2.0 - 5.0
         notch = emg.notch_strategy or ("comb" if emg.enable_notch else "none")
-        high = min(emg.bandpass_high_hz, emg.effective_sample_rate_hz * 0.40)
+        high = min(emg.bandpass_high_hz, emg.effective_sample_rate_hz * 0.45)
         if (
             (emg.enable_bandpass and emg.bandpass_low_hz >= nyquist_limit)
             or (notch != "none" and emg.notch_freq_hz > nyquist_limit)
@@ -563,11 +788,13 @@ class AppConfig:
                 and emg.bandpass_high_hz > nyquist_limit
                 and emg.notch_freq_hz > high
             )
-        ):
-            # Retain explicit legacy frequency settings when the 500 Hz grid cannot represent them.
-            emg.resampler = replace(emg.resampler, enabled=False)
+        ) and emg.sample_rate_hz > emg.effective_sample_rate_hz:
+            # Retain explicit legacy frequency settings via 1:1 hardware slot-direct grid.
+            emg.resampler = replace(
+                emg.resampler, enabled=True, target_sample_rate_hz=emg.sample_rate_hz
+            )
             _LOGGER.info(
-                "Legacy EMG filter settings require the hardware sample rate",
+                "Legacy EMG filter settings require 1:1 hardware slot grid",
                 extra={"target_sample_rate_hz": emg.effective_sample_rate_hz},
             )
             nyquist_limit = emg.effective_sample_rate_hz / 2.0 - 5.0

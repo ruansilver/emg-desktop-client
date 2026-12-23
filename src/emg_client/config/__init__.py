@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 from emg_client.config.models import (
+    CONFIG_SCHEMA_VERSION,
+    DISCRETE_MAX_SESSION_DURATION_SEC,
+    MAX_GUI_WAVEFORM_REFRESH_HZ,
     MAX_HARDWARE_SAMPLE_RATE_HZ,
     MAX_TARGET_SAMPLE_RATE_HZ,
+    MAX_VISION_TARGET_FPS,
+    MIN_GUI_WAVEFORM_REFRESH_HZ,
     MIN_HARDWARE_SAMPLE_RATE_HZ,
     MIN_TARGET_SAMPLE_RATE_HZ,
+    MIN_VISION_TARGET_FPS,
+    VALID_COLLECTION_MODES,
     AppConfig,
     CloudPlatformConfig,
     ConfigValidationError,
@@ -20,10 +27,17 @@ from emg_client.config.models import (
 )
 
 __all__ = [
+    "CONFIG_SCHEMA_VERSION",
+    "DISCRETE_MAX_SESSION_DURATION_SEC",
+    "MAX_GUI_WAVEFORM_REFRESH_HZ",
     "MAX_HARDWARE_SAMPLE_RATE_HZ",
     "MAX_TARGET_SAMPLE_RATE_HZ",
+    "MAX_VISION_TARGET_FPS",
+    "MIN_GUI_WAVEFORM_REFRESH_HZ",
     "MIN_HARDWARE_SAMPLE_RATE_HZ",
     "MIN_TARGET_SAMPLE_RATE_HZ",
+    "MIN_VISION_TARGET_FPS",
+    "VALID_COLLECTION_MODES",
     "AppConfig",
     "CloudPlatformConfig",
     "ConfigValidationError",

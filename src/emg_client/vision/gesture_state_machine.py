@@ -262,8 +262,12 @@ class DiscreteGestureStateMachine:
         return list(self._events)
 
     @property
+    def generated_events_count(self) -> int:
+        return len(self._events)
+
+    @property
     def detected_events(self) -> list[DiscreteGestureEvent]:
-        """Return events that have a valid motion interval (detected or timeout_truncated)."""
+        """Return complete 'detected' trials eligible for events.csv (DEC-028 / P0-3)."""
         return [ev for ev in self._events if ev.should_write_csv_row(include_no_motion=False)]
 
     def get_current_trial(self) -> DiscreteTrialItem | None:

@@ -112,8 +112,17 @@ def test_full_queue_is_nonblocking_and_timeout_keeps_writer_owned(tmp_path):
 def test_pool_hard_byte_limit(width, height):
     budget = 192 * 1024 * 1024
     pool = VideoFramePool(width, height, budget)
+    # 1.2.1 lazy allocation: 0 bytes allocated until recording starts
+    assert pool.allocated_bytes == 0
+    assert pool.is_allocated is False
+    expected_cap = min(64, (budget - pool.encoded_budget_bytes) // (width * height * 3))
+    assert pool.capacity == expected_cap
+    pool.ensure_allocated()
     assert pool.allocated_bytes + pool.encoded_budget_bytes <= budget
-    assert len(pool.frames) == min(64, (budget - pool.encoded_budget_bytes) // (width * height * 3))
+    assert len(pool.frames) == expected_cap
+    pool.release()
+    assert pool.allocated_bytes == 0
+    assert pool.is_allocated is False
     with pytest.raises(ValueError, match="at least two"):
         VideoFramePool(width, height, width * height * 3)
 

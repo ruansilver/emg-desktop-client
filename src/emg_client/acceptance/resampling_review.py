@@ -107,7 +107,7 @@ def _raw_timing(bundle: ZipFile, descriptor: dict, quality: dict,
     epochs: dict[int, _Epoch] = {}
     previous = None
     audit_unit = quality.get("emg_quality_metrics", {}).get("tick_unit")
-    compact = (BleConstants.WIRE_PROTOCOL_V3, BleConstants.WIRE_PROTOCOL_V4)
+    compact = (BleConstants.WIRE_PROTOCOL_V5,)
     protocol = quality.get("wire_protocol")
     expected_unit = ("us" if protocol in compact else
                      expected_emg.tick_unit if expected_emg is not None else audit_unit)
@@ -330,33 +330,40 @@ def _intervals(bundle: ZipFile, descriptor: dict, audit: dict, counts: dict, rat
 
 def _alignment_anchors(bundle: ZipFile, descriptors: dict, quality: dict) -> None:
     audit = quality["cross_stream_alignment"]
+    if audit.get("method") == "bypassed_emg_only":
+        return
     _check(audit["valid"] is True and audit["anchor_regressions"] == 0,
            "Invalid final alignment or regressing frontier anchors")
     previous = None
     last_seq = None
     count = 0
+    fad3_count = 0
     with (_csv_rows(bundle, "alignment_anchors.csv", ANCHOR_COLUMNS) as rows,
           _csv_rows(bundle, "emg_timing.csv", EMG_TIMING_COLUMNS) as timing):
         raw = next(timing, None)
-        for host, stamp, seq in rows:
+        for kind, host, _dev_us, _rtt_us, stamp, seq in rows:
             host, stamp = int(host), float(stamp)
-            _check(host >= 0 and math.isfinite(stamp) and (
-                previous is None or (host > previous[0] and stamp >= previous[1])),
-                "Frontier alignment anchor regressed or is nonfinite")
-            if seq:
-                seq = int(seq)
-                _check(seq >= 0 and (last_seq is None or seq > last_seq),
-                       "Frontier anchor sequence regressed")
-                while raw is not None and int(raw[0]) < seq:
-                    raw = next(timing, None)
-                _check(raw is not None and int(raw[0]) == seq and int(raw[1]) == host
-                       and math.isclose(float(raw[6]), stamp, rel_tol=0, abs_tol=1.1e-9),
-                       "Frontier anchor does not match its raw timing row")
-                last_seq = seq
-            previous = host, stamp
+            _check(kind in ("fad3_last_env", "clock_probe"), f"Unknown anchor kind: {kind}")
+            _check(host >= 0 and math.isfinite(stamp), "Alignment anchor is nonfinite")
+            if kind == "fad3_last_env":
+                _check(previous is None or (host > previous[0] and stamp >= previous[1]),
+                       "Frontier alignment anchor regressed or is nonfinite")
+                if seq:
+                    seq_int = int(seq)
+                    _check(seq_int >= 0 and (last_seq is None or seq_int > last_seq),
+                           "Frontier anchor sequence regressed")
+                    while raw is not None and int(raw[0]) < seq_int:
+                        raw = next(timing, None)
+                    _check(raw is not None and int(raw[0]) == seq_int and int(raw[1]) == host
+                           and math.isclose(float(raw[6]), stamp, rel_tol=0, abs_tol=1.1e-9),
+                           "Frontier anchor does not match its raw timing row")
+                    last_seq = seq_int
+                previous = host, stamp
+                fad3_count += 1
             count += 1
-    _check(count == descriptors["alignment_anchors.csv"]["rows"] == audit["anchors"]
-           == audit["sidecar_rows"]["alignment_anchors.csv"], "Anchor row counts disagree")
+    _check(count == descriptors["alignment_anchors.csv"]["rows"]
+           == audit["sidecar_rows"]["alignment_anchors.csv"]
+           and fad3_count == audit["anchors"], "Anchor row counts disagree")
 
 
 def _reorder_audit(manifest: dict, quality: dict, counts: dict,
@@ -373,8 +380,7 @@ def _reorder_audit(manifest: dict, quality: dict, counts: dict,
            and manifest["reorder_window_seconds"] == window and manifest["reorder_mode"] == mode,
            "Reorder manifest and quality configuration disagree")
     if expected_emg is not None:
-        if manifest.get("wire_protocol") in (BleConstants.WIRE_PROTOCOL_V3,
-                                            BleConstants.WIRE_PROTOCOL_V4):
+        if manifest.get("wire_protocol") == BleConstants.WIRE_PROTOCOL_V5:
             expected_emg = replace(expected_emg, tick_unit="us")
         _check(window == expected_emg.reorder_window_seconds and mode == expected_emg.reorder_mode,
                "Reorder configuration differs from settings")
@@ -384,8 +390,7 @@ def _reorder_audit(manifest: dict, quality: dict, counts: dict,
            "Reorder pool was not drained or raw row totals disagree")
     protocol = manifest.get("wire_protocol")
     if protocol is not None:
-        _check(protocol in (BleConstants.WIRE_PROTOCOL_V2, BleConstants.WIRE_PROTOCOL_V3,
-                            BleConstants.WIRE_PROTOCOL_V4), "Unknown wire protocol")
+        _check(protocol == BleConstants.WIRE_PROTOCOL_V5, "Unknown wire protocol")
         _check(protocol == quality.get("wire_protocol") == audit.get("wire_protocol"),
                "Wire protocol declarations disagree")
         _check(manifest.get("effective_tick_unit") == quality.get("effective_tick_unit")
@@ -393,7 +398,7 @@ def _reorder_audit(manifest: dict, quality: dict, counts: dict,
         packet = quality.get("packet_seq_quality")
         _check(isinstance(packet, dict) and packet == audit.get("packet_seq_quality"),
                "Packet sequence audits disagree")
-        supported = protocol == BleConstants.WIRE_PROTOCOL_V3
+        supported = protocol == BleConstants.WIRE_PROTOCOL_V5
         _check(packet.get("supported") is supported, "Packet sequence applicability disagrees")
         missing = packet.get("confirmed_missing_packets")
         if not supported or not packet.get("tracking_complete"):
