@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import array
 import logging
+import math
 import queue
 import struct
 import sys
@@ -33,11 +35,83 @@ from emg_client.emg.ble_source import (
     SimulatedBleGattTransport,
     filter_and_rank_discovered_devices,
 )
-from emg_client.emg.contracts import BleConstants, BleDeviceConfig, EmgBatch, EmgRecordedPacket
+from emg_client.emg.contracts import (
+    BleConstants,
+    BleDeviceConfig,
+    EmgBatch,
+    EmgRecordedPacket,
+    V5DeviceInfo,
+    V5DeviceStatsSnapshot,
+)
 from emg_client.emg.mock_source import MockEmgSource
 from emg_client.platform_adapters.base import normalize_ble_device_id
 from emg_client.platform_adapters.clock import host_monotonic_ns
 from emg_client.processes.p2_emg import P2EmgRuntime
+
+_RHS_REG_NAMES: tuple[str, ...] = ("R0", "R1", "R4", "R5", "R6", "R7")
+_MOCK_LARGE_PKT_MTU: int = 498
+
+
+def _serialize_device_info(info: V5DeviceInfo | None) -> dict[str, Any] | None:
+    if info is None:
+        return None
+    regs = [int(v) for v in info.rhs_regs]
+    regs_hex = [f"0x{v:04X}" for v in regs]
+    return {
+        "device_uid_hex": info.device_uid_hex,
+        "git_commit_hex": info.git_commit_hex,
+        "board_type": int(info.board_type),
+        "hw_rev": int(info.hw_rev),
+        "fw_version": [int(v) for v in info.fw_version],
+        "fw_version_str": info.fw_version_str,
+        "build_flags": int(info.build_flags),
+        "build_flags_hex": f"0x{int(info.build_flags):02X}",
+        "build_date": info.build_date,
+        "tx_phy": int(info.tx_phy),
+        "rx_phy": int(info.rx_phy),
+        "dle_tx_len": int(info.dle_tx_len),
+        "dle_rx_len": int(info.dle_rx_len),
+        "conn_interval_1250us": int(info.conn_interval_1250us),
+        "conn_interval_ms": float(info.conn_interval_ms),
+        "rhs_regs": regs,
+        "rhs_regs_hex": regs_hex,
+        "rhs_regs_named": {
+            name: {"dec": dec_val, "hex": hex_val}
+            for name, dec_val, hex_val in zip(_RHS_REG_NAMES, regs, regs_hex, strict=True)
+        },
+        "reg_flags": int(info.reg_flags),
+        "reg_flags_hex": f"0x{int(info.reg_flags):02X}",
+        "hw_ready_mask": int(info.hw_ready_mask),
+        "hw_ready_mask_hex": f"0x{int(info.hw_ready_mask):02X}",
+    }
+
+
+def _serialize_device_stats(snap: V5DeviceStatsSnapshot) -> dict[str, Any]:
+    return {
+        "stream_id": int(snap.stream_id),
+        "snapshot_id": int(snap.snapshot_id),
+        "page0": asdict(snap.page0),
+        "page1": asdict(snap.page1),
+        "page2": asdict(snap.page2),
+    }
+
+
+def _empty_interval_summary() -> dict[str, Any]:
+    return {"count": 0, "p50": None, "p95": None, "p99": None, "max": None}
+
+
+def _summarize_intervals_ms(intervals: array.array | None) -> dict[str, Any]:
+    if not intervals:
+        return _empty_interval_summary()
+    arr = np.frombuffer(intervals, dtype=np.float64)
+    p50, p95, p99 = np.percentile(arr, [50.0, 95.0, 99.0])
+    return {
+        "count": int(arr.size),
+        "p50": round(float(p50), 4),
+        "p95": round(float(p95), 4),
+        "p99": round(float(p99), 4),
+        "max": round(float(arr.max()), 4),
+    }
 
 
 @dataclass(frozen=True)
@@ -46,6 +120,9 @@ class LinkOptions:
     device_id: str | None = None
     device_name: str = "wristband2"
     sample_rate: int = 2000
+    max_pkt_n: int = BleConstants.FAD3_DEFAULT_MAX_N
+    notch_mode: str = "none"
+    notch_freq: float = 50.0
     scan_seconds: float = 30
     duration_seconds: float = 300
     restart_seconds: float = 10
@@ -55,6 +132,30 @@ class LinkOptions:
     scan_adapter: str | None = None
     tick_unit: str = "us"
     mock_wire_protocol: str = "0x05"
+
+    def __post_init__(self) -> None:
+        if (
+            isinstance(self.max_pkt_n, bool)
+            or not isinstance(self.max_pkt_n, int)
+            or not (BleConstants.FAD3_MIN_N <= self.max_pkt_n <= BleConstants.FAD3_ABS_MAX_N)
+        ):
+            raise ValueError(
+                f"max_pkt_n must be an int in "
+                f"{BleConstants.FAD3_MIN_N}..{BleConstants.FAD3_ABS_MAX_N}, "
+                f"got {self.max_pkt_n!r}"
+            )
+        if self.notch_mode not in ("none", "single", "comb"):
+            raise ValueError(
+                f"notch_mode must be 'none', 'single', or 'comb', got {self.notch_mode!r}"
+            )
+        if (
+            isinstance(self.notch_freq, bool)
+            or not isinstance(self.notch_freq, (int, float))
+            or not (math.isfinite(self.notch_freq) and self.notch_freq >= 1.0)
+        ):
+            raise ValueError(
+                f"notch_freq must be finite and >= 1.0 Hz, got {self.notch_freq!r}"
+            )
 
 
 class VirtualClock:
@@ -161,6 +262,11 @@ class LinkAcceptance:
         if options.mode == "mock":
             if transport is not None and not isinstance(transport, SimulatedBleGattTransport):
                 raise ValueError("Mock mode only accepts SimulatedBleGattTransport")
+            mock_mtu = (
+                _MOCK_LARGE_PKT_MTU
+                if options.max_pkt_n > BleConstants.FAD3_DEFAULT_MAX_N
+                else BleConstants.REQUEST_MTU
+            )
             self.transport = (
                 transport
                 if transport is not None
@@ -174,6 +280,7 @@ class LinkAcceptance:
                             raw_device=object(),
                         )
                     ],
+                    negotiated_mtu=mock_mtu,
                 )
             )
         else:
@@ -207,6 +314,11 @@ class LinkAcceptance:
         self._raw_packets_count = 0
         self._raw_capture_epoch: int | None = None
         self._recovery_window_active = False
+        self._active_packet_intervals_ms: array.array | None = None
+        self._active_packet_prev_ns: int | None = None
+        self._active_packet_prev_epoch: int | None = None
+        self._active_packet_count: int = 0
+        self._phase_exp_summaries: dict[str, dict[str, Any]] = {}
 
     @contextmanager
     def _backend_logging(self):
@@ -264,11 +376,24 @@ class LinkAcceptance:
 
     def _record_packet(self, received_ns: int, payload: bytes) -> None:
         assert self._raw_packets_file is not None
-        if self.source is not None and self._raw_capture_epoch != self.source.clock_epoch_id:
-            self._raw_capture_epoch = self.source.clock_epoch_id
+        curr_epoch = self.source.clock_epoch_id if self.source is not None else None
+        if self.source is not None and self._raw_capture_epoch != curr_epoch:
+            self._raw_capture_epoch = curr_epoch
             self.evidence.report["raw_fad3_capture"]["source_epoch_starts"].append({
                 "packet_index": self._raw_packets_count,
                 "source_epoch_id": self._raw_capture_epoch})
+        if self._active_packet_intervals_ms is not None:
+            self._active_packet_count += 1
+            if (
+                self._active_packet_prev_ns is not None
+                and self._active_packet_prev_epoch == curr_epoch
+                and received_ns >= self._active_packet_prev_ns
+            ):
+                self._active_packet_intervals_ms.append(
+                    (received_ns - self._active_packet_prev_ns) / 1_000_000.0
+                )
+            self._active_packet_prev_ns = received_ns
+            self._active_packet_prev_epoch = curr_epoch
         self._raw_packets_file.write(struct.pack("<QI", received_ns, len(payload)))
         self._raw_packets_file.write(payload)
         self._raw_packets_count += 1
@@ -276,11 +401,14 @@ class LinkAcceptance:
     def snapshot(self) -> dict[str, Any]:
         if self.source is None:
             return {}
-        result = {
+        result: dict[str, Any] = {
             "stream": asdict(self.source.diagnostics),
             "link": self.source.link_snapshot(),
             "notifications": self.source.notification_accounting(),
         }
+        info = _serialize_device_info(self.source.device_info)
+        if info is not None:
+            result["device_info"] = info
         if self.runtime:
             result["p2_samples"] = asdict(self.runtime.sample_accounting)
             telemetry = self.runtime.build_telemetry_payload(live_rate=False)
@@ -288,6 +416,135 @@ class LinkAcceptance:
             result["resampling_quality"] = telemetry["resampling_quality"]
             result["recovered_stream"] = telemetry["quality_metrics"]
         return result
+
+    def _capture_device_stats(self, phase_name: str, phase: dict[str, Any]) -> dict[str, Any]:
+        if self.source is None:
+            entry: dict[str, Any] = {"error": "BLE source not initialized"}
+        elif not self.source.is_connected or not self.transport.is_connected():
+            entry = {"error": "BLE link disconnected before GET_STATS"}
+        elif (self.source.active_stream_id or self.source.last_stream_id) == 0:
+            entry = {"error": "No active or recently stopped stream_id for GET_STATS"}
+        else:
+            try:
+                snap = self.source.get_device_stats()
+                entry = _serialize_device_stats(snap)
+            except Exception as exc:
+                entry = {"error": f"{type(exc).__name__}: {exc}"}
+        phase["device_stats"] = entry
+        stats_map = self.evidence.report.setdefault("device_stats", {})
+        stats_map[phase_name] = entry
+        return entry
+
+    def _build_phase_exp_summary(
+        self,
+        *,
+        packet_count: int,
+        packet_interval_ms: dict[str, Any],
+        backfilled_samples_count: int,
+        max_backfill_lateness_ms: float,
+        late_dropped_count: int,
+        confirmed_missing_slots: int,
+        settled_gap_count: int,
+        max_slot_gap: int,
+        unique_accepted: int,
+        output_samples: int,
+        standardized_output_samples: int,
+        pending_micro_batch_samples: int,
+        elapsed_s: float,
+        arrival_hz: float,
+        max_host_gap_ms: float,
+        max_tick_gap_ms: float,
+        stable_rate_window: bool,
+        device_stats: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        page0 = device_stats.get("page0") if isinstance(device_stats, dict) else None
+        page1 = device_stats.get("page1") if isinstance(device_stats, dict) else None
+        page2 = device_stats.get("page2") if isinstance(device_stats, dict) else None
+        has_stats = isinstance(page0, dict) and isinstance(page1, dict) and isinstance(page2, dict)
+        s_total = int(page0["total_sched_slots"]) if has_stats else None
+        u_total = int(unique_accepted)
+        w_total = int(output_samples)
+        u_over_s = round(u_total / s_total, 6) if s_total is not None and s_total > 0 else None
+        w_over_s = round(w_total / s_total, 6) if s_total is not None and s_total > 0 else None
+        return {
+            "packet_count": int(packet_count),
+            "packet_interval_ms": packet_interval_ms,
+            "backfilled_samples_count": int(backfilled_samples_count),
+            "max_backfill_lateness_ms": round(float(max_backfill_lateness_ms), 4),
+            "late_dropped_count": int(late_dropped_count),
+            "confirmed_missing_slots": int(confirmed_missing_slots),
+            "settled_gap_count": int(settled_gap_count),
+            "max_slot_gap": int(max_slot_gap),
+            "S": s_total,
+            "U": u_total,
+            "W": w_total,
+            "u_over_s": u_over_s,
+            "w_over_s": w_over_s,
+            "standardized_output_samples": int(standardized_output_samples),
+            "pending_micro_batch_samples": int(pending_micro_batch_samples),
+            "ring_high_watermark": int(page2["ring_high_watermark"]) if has_stats else None,
+            "ring_drop_slots": int(page1["ring_drop_slots"]) if has_stats else None,
+            "spi_error_slots": int(page0["spi_error_slots"]) if has_stats else None,
+            "missed_period_slots": int(page0["missed_period_slots"]) if has_stats else None,
+            "tx_discard_slots": int(page1["tx_discard_slots"]) if has_stats else None,
+            "oldest_age_ms": int(page2["oldest_age_ms"]) if has_stats else None,
+            "timing_anomaly_slots": int(page2["timing_anomaly_slots"]) if has_stats else None,
+            "first_submit_samples": int(page1["first_submit_samples"]) if has_stats else None,
+            "tx_packets_submitted": int(page2["tx_packets_submitted"]) if has_stats else None,
+            "pending_samples_device": int(page2["pending_samples"]) if has_stats else None,
+            "elapsed_s": float(elapsed_s),
+            "arrival_hz": float(arrival_hz),
+            "max_host_gap_ms": float(max_host_gap_ms),
+            "max_tick_gap_ms": float(max_tick_gap_ms),
+            "stable_rate_window": bool(stable_rate_window),
+        }
+
+    def _build_report_exp_summary(self) -> dict[str, Any]:
+        primary_name: str | None = None
+        if "stable_stream" in self._phase_exp_summaries:
+            primary_name = "stable_stream"
+        elif self._phase_exp_summaries:
+            primary_name = next(iter(self._phase_exp_summaries))
+        primary = self._phase_exp_summaries.get(primary_name) if primary_name else None
+        return {
+            "sample_rate_hz": int(self.options.sample_rate),
+            "requested_max_pkt_n": int(self.options.max_pkt_n),
+            "effective_n_max": (
+                int(self.source.link_diagnostics.effective_n_max)
+                if self.source is not None and self.source.link_diagnostics.effective_n_max > 0
+                else None
+            ),
+            "negotiated_mtu": (
+                self.source.link_diagnostics.negotiated_mtu if self.source is not None else None
+            ),
+            "notch_mode": self.options.notch_mode,
+            "notch_freq_hz": float(self.options.notch_freq),
+            "primary_phase": primary_name,
+            "packet_interval_ms": (
+                primary["packet_interval_ms"] if primary else _empty_interval_summary()
+            ),
+            "backfilled_samples_count": primary["backfilled_samples_count"] if primary else 0,
+            "max_backfill_lateness_ms": primary["max_backfill_lateness_ms"] if primary else 0.0,
+            "late_dropped_count": primary["late_dropped_count"] if primary else 0,
+            "confirmed_missing_slots": primary["confirmed_missing_slots"] if primary else 0,
+            "settled_gap_count": primary["settled_gap_count"] if primary else 0,
+            "max_slot_gap": primary["max_slot_gap"] if primary else 0,
+            "S": primary["S"] if primary else None,
+            "U": primary["U"] if primary else 0,
+            "W": primary["W"] if primary else 0,
+            "u_over_s": primary["u_over_s"] if primary else None,
+            "w_over_s": primary["w_over_s"] if primary else None,
+            "ring_high_watermark": primary["ring_high_watermark"] if primary else None,
+            "ring_drop_slots": primary["ring_drop_slots"] if primary else None,
+            "spi_error_slots": primary["spi_error_slots"] if primary else None,
+            "missed_period_slots": primary["missed_period_slots"] if primary else None,
+            "tx_discard_slots": primary["tx_discard_slots"] if primary else None,
+            "oldest_age_ms": primary["oldest_age_ms"] if primary else None,
+            "final_stop_device_stats": (
+                self.evidence.report.get("device_stats", {}).get("final_stop")
+            ),
+            "phases": dict(self._phase_exp_summaries),
+        }
 
     @contextmanager
     def phase(self, name: str):
@@ -371,7 +628,12 @@ class LinkAcceptance:
     def read(self, samples: WindowSamples) -> None:
         assert self.source is not None and self.runtime is not None
         if self.clock:
-            count = BleConstants.FAD3_DEFAULT_MAX_N
+            eff_n = self.source.link_diagnostics.effective_n_max
+            count = (
+                eff_n
+                if BleConstants.FAD3_MIN_N <= eff_n <= BleConstants.FAD3_ABS_MAX_N
+                else self.options.max_pkt_n
+            )
             self.sleep(count / self.options.sample_rate)
             if self.emit_mock_packets and self.transport.is_connected():
                 assert isinstance(self.transport, SimulatedBleGattTransport)
@@ -444,7 +706,19 @@ class LinkAcceptance:
         with self.phase(name) as phase:
             assert self.source is not None and self.runtime is not None
             samples = WindowSamples()
-            ingress_start = self.runtime._reorder.diagnostics.unique_samples_accepted
+            reorder_diag = self.runtime._reorder.diagnostics
+            ingress_start = reorder_diag.unique_samples_accepted
+            backfilled_start = reorder_diag.backfilled_samples_count
+            late_dropped_start = reorder_diag.late_dropped_count
+            confirmed_missing_start = reorder_diag.confirmed_missing_slots
+            settled_gap_start = reorder_diag.settled_gap_count
+            gaps_start_idx = len(self.runtime._reorder.settled_gaps)
+            std_out_start = self.runtime.standardized_accounting.consumed
+            self._active_packet_intervals_ms = array.array("d")
+            self._active_packet_prev_ns = None
+            self._active_packet_prev_epoch = None
+            self._active_packet_count = 0
+
             def accepted():
                 return self.runtime._reorder.diagnostics.unique_samples_accepted - ingress_start
             started = self.now()
@@ -520,6 +794,12 @@ class LinkAcceptance:
                     self.source.set_reconnect_deadline(None)
                     self._recovery_window_active = False
                 elapsed = (self.now() - started) / 1e9
+                intervals = self._active_packet_intervals_ms
+                packet_count = self._active_packet_count
+                self._active_packet_intervals_ms = None
+                self._active_packet_prev_ns = None
+                self._active_packet_prev_epoch = None
+                self._active_packet_count = 0
                 phase.update(vars(samples))
                 phase["output_samples"] = samples.samples
                 phase["samples"] = accepted()
@@ -557,6 +837,41 @@ class LinkAcceptance:
                             else 0
                         ),
                     )
+                device_stats: dict[str, Any] | None = None
+                if name in ("stable_stream", "restart_stream", "recovered_stream"):
+                    device_stats = self._capture_device_stats(name, phase)
+                curr_diag = self.runtime._reorder.diagnostics
+                phase_gaps = self.runtime._reorder.settled_gaps[gaps_start_idx:]
+                backfilled_delta = int(curr_diag.backfilled_samples_count - backfilled_start)
+                phase_summary = self._build_phase_exp_summary(
+                    packet_count=packet_count,
+                    packet_interval_ms=_summarize_intervals_ms(intervals),
+                    backfilled_samples_count=backfilled_delta,
+                    max_backfill_lateness_ms=(
+                        float(curr_diag.max_backfill_lateness_ms) if backfilled_delta > 0 else 0.0
+                    ),
+                    late_dropped_count=int(curr_diag.late_dropped_count - late_dropped_start),
+                    confirmed_missing_slots=int(
+                        curr_diag.confirmed_missing_slots - confirmed_missing_start
+                    ),
+                    settled_gap_count=int(curr_diag.settled_gap_count - settled_gap_start),
+                    max_slot_gap=max((int(g.missing_count) for g in phase_gaps), default=0),
+                    unique_accepted=phase["samples"],
+                    output_samples=phase["output_samples"],
+                    standardized_output_samples=int(
+                        self.runtime.standardized_accounting.consumed - std_out_start
+                    ),
+                    pending_micro_batch_samples=int(self.runtime._micro_batcher.sample_count),
+                    elapsed_s=elapsed,
+                    arrival_hz=phase["arrival_hz"],
+                    max_host_gap_ms=samples.max_host_gap_ms,
+                    max_tick_gap_ms=samples.max_tick_gap_ms,
+                    stable_rate_window=phase["stable_rate_window"],
+                    device_stats=device_stats,
+                )
+                phase["exp_summary"] = phase_summary
+                self._phase_exp_summaries[name] = phase_summary
+                self.evidence.report["exp_summary"] = self._build_report_exp_summary()
 
     def _scan_event(self, name: str, details: dict[str, Any]) -> None:
         scan = self.evidence.report["scan"]
@@ -747,7 +1062,9 @@ class LinkAcceptance:
                 transport=self.transport,
                 source_kind="mock" if self.options.mode == "mock" else "ble",
                 ble_config=BleDeviceConfig(
-                    sampling_rate=self.options.sample_rate, tick_unit=self.options.tick_unit
+                    sampling_rate=self.options.sample_rate,
+                    max_pkt_n=self.options.max_pkt_n,
+                    tick_unit=self.options.tick_unit,
                 ),
                 event_callback=self._link_event,
                 packet_observer=self._record_packet,
@@ -765,6 +1082,10 @@ class LinkAcceptance:
             if config.emg.bandpass_high_hz > nyquist_cap:
                 config.emg.bandpass_high_hz = max(config.emg.bandpass_low_hz + 10.0, nyquist_cap)
             config.emg.tick_unit = self.options.tick_unit
+            config.emg.enable_notch = self.options.notch_mode != "none"
+            config.emg.notch_strategy = self.options.notch_mode
+            config.emg.notch_freq_hz = float(self.options.notch_freq)
+            config.emg.validate()
             self.runtime = P2EmgRuntime(
                 config,
                 queue.Queue(),
@@ -774,11 +1095,35 @@ class LinkAcceptance:
                 ble_transport=self.transport,
             )
             self.evidence.report["ble_config"] = asdict(self.source.ble_config)
+            self.evidence.report["emg_processing"] = {
+                "sample_rate_hz": config.emg.sample_rate_hz,
+                "effective_sample_rate_hz": config.emg.effective_sample_rate_hz,
+                "enable_bandpass": config.emg.enable_bandpass,
+                "bandpass_low_hz": config.emg.bandpass_low_hz,
+                "bandpass_high_hz": config.emg.bandpass_high_hz,
+                "bandpass_order": config.emg.bandpass_order,
+                "enable_notch": config.emg.enable_notch,
+                "notch_mode": self.options.notch_mode,
+                "notch_strategy": config.emg.notch_strategy,
+                "notch_freq_hz": config.emg.notch_freq_hz,
+                "notch_q": config.emg.notch_q,
+                "comb_exclude_highcut_edge": config.emg.comb_exclude_highcut_edge,
+                "reorder_window_seconds": config.emg.reorder_window_seconds,
+                "filter_epoch_initial": (
+                    self.runtime._pipeline.epoch_history[0].to_dict()
+                    if self.runtime._pipeline.epoch_history
+                    else None
+                ),
+            }
             self.evidence.report["link_scope"] = (
                 "BLE state machine + in-process P2; P4 in product suite"
             )
             with self.phase("connect_start"):
                 self.command(ControlCommandType.START_SESSION)
+            info = _serialize_device_info(self.source.device_info)
+            if info is not None:
+                self.evidence.report["device_info"] = info
+                self.evidence.save()
             print(
                 f"稳定采集 {self.options.duration_seconds:g} 秒，自动记录心跳与逐阶段统计。",
                 flush=True,
@@ -788,6 +1133,7 @@ class LinkAcceptance:
                 self.command(ControlCommandType.STOP_SESSION)
                 phase["stop_ack_required"] = False
                 phase["local_collection_stopped"] = not self.source.is_streaming
+                self._capture_device_stats("stop_hold", phase)
                 start = self.now()
                 while (self.now() - start) / 1e9 < self.options.stop_seconds:
                     if not self.transport.is_connected():
@@ -807,8 +1153,9 @@ class LinkAcceptance:
                 self.collect("recovered_stream", self.options.restart_seconds)
             else:
                 self.evidence.report["recovery_validation"] = "skipped_by_operator"
-            with self.phase("final_stop"):
+            with self.phase("final_stop") as phase:
                 self.command(ControlCommandType.STOP_SESSION)
+                self._capture_device_stats("final_stop", phase)
             return selected.device_id
         finally:
             active_error = sys.exc_info()[0] is not None
@@ -852,6 +1199,11 @@ class LinkAcceptance:
                 self._raw_packets_file.close()
                 self._raw_packets_file = None
                 self.evidence.report["raw_fad3_capture"]["packet_count"] = self._raw_packets_count
+            if self.source is not None:
+                info = _serialize_device_info(self.source.device_info)
+                if info is not None:
+                    self.evidence.report["device_info"] = info
+                self.evidence.report["exp_summary"] = self._build_report_exp_summary()
             self.evidence.report["link_final"] = self.snapshot()
             self.evidence.report["cleanup"]["ble"] = {
                 "disconnected": not self.transport.is_connected(),

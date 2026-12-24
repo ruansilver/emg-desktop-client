@@ -23,7 +23,7 @@ from emg_client.emg.ble_source import (
     BleDiscoveredDevice,
     SimulatedBleGattTransport,
 )
-from emg_client.emg.contracts import BleConstants
+from emg_client.emg.contracts import BleConstants, V5ErrCode, V5Opcode
 from emg_client.emg.mock_source import MockEmgSource
 from emg_client.processes.p2_emg import P2EmgRuntime
 
@@ -369,3 +369,306 @@ def test_cli_help_and_invalid_duration_from_path_with_spaces(tmp_path):
         check=False,
     )
     assert invalid.returncode == 2 and "finite" in invalid.stderr
+
+
+@pytest.mark.parametrize("max_pkt_n", [6, 14])
+def test_max_pkt_n_default_and_large_packet_mock_with_device_info_and_stats(
+    tmp_path, monkeypatch, max_pkt_n
+):
+    code, report, _ = run_link(
+        tmp_path,
+        monkeypatch,
+        extra=(
+            "--sample-rate",
+            "1000",
+            "--max-pkt-n",
+            str(max_pkt_n),
+            "--duration-seconds",
+            "1",
+            "--restart-seconds",
+            "0.5",
+            "--stop-seconds",
+            "0.2",
+            "--skip-disconnect",
+        ),
+    )
+    assert code == 0
+    assert report["outcome"] == "completed"
+    assert report["ble_config"]["max_pkt_n"] == max_pkt_n
+    expected_mtu = 498 if max_pkt_n > BleConstants.FAD3_DEFAULT_MAX_N else BleConstants.REQUEST_MTU
+    assert report["link_final"]["link"]["negotiated_mtu"] == expected_mtu
+    assert report["link_final"]["link"]["effective_n_max"] == max_pkt_n
+    assert report["link_final"]["link"]["max_notification_bytes"] == 18 + 34 * max_pkt_n
+
+    info = report["device_info"]
+    assert info == report["link_final"]["device_info"]
+    assert info["fw_version_str"] == "1.2.1"
+    assert info["device_uid_hex"] == "1122334455667788"
+    assert info["rhs_regs"] == [0x00C6, 0x0010, 0x0000, 0x0000, 0x0000, 0x00A8]
+    assert info["rhs_regs_hex"] == ["0x00C6", "0x0010", "0x0000", "0x0000", "0x0000", "0x00A8"]
+    assert set(info["rhs_regs_named"]) == {"R0", "R1", "R4", "R5", "R6", "R7"}
+    assert info["rhs_regs_named"]["R0"]["hex"] == "0x00C6"
+    assert info["rhs_regs_named"]["R7"]["hex"] == "0x00A8"
+    assert info["conn_interval_1250us"] == 6
+    assert info["conn_interval_ms"] == pytest.approx(7.5)
+
+    for phase_name in ("stable_stream", "stop_hold", "restart_stream", "final_stop"):
+        stats = report["device_stats"][phase_name]
+        assert "error" not in stats
+        assert stats["stream_id"] >= 1 and stats["snapshot_id"] >= 1
+        assert set(stats["page0"]) == {
+            "total_sched_slots",
+            "missed_period_slots",
+            "spi_error_slots",
+        }
+        assert set(stats["page1"]) == {
+            "ring_drop_slots",
+            "tx_discard_slots",
+            "first_submit_samples",
+        }
+        assert set(stats["page2"]) == {
+            "tx_packets_submitted",
+            "ring_high_watermark",
+            "pending_samples",
+            "oldest_age_ms",
+            "timing_anomaly_slots",
+        }
+
+    phases = {item["name"]: item for item in report["phases"]}
+    assert phases["stable_stream"]["device_stats"] == report["device_stats"]["stable_stream"]
+    assert phases["final_stop"]["device_stats"] == report["device_stats"]["final_stop"]
+
+    summary = report["exp_summary"]
+    assert summary["requested_max_pkt_n"] == max_pkt_n
+    assert summary["effective_n_max"] == max_pkt_n
+    assert summary["primary_phase"] == "stable_stream"
+    assert summary["S"] == summary["U"] == summary["W"]
+    assert summary["S"] >= 1000
+    assert summary["u_over_s"] == pytest.approx(1.0)
+    assert summary["w_over_s"] == pytest.approx(1.0)
+    assert summary["ring_high_watermark"] >= 6
+    assert summary["ring_drop_slots"] == 0
+    assert summary["spi_error_slots"] == 0
+    assert summary["missed_period_slots"] == 0
+    assert summary["tx_discard_slots"] == 0
+    assert summary["oldest_age_ms"] == 0
+    assert summary["backfilled_samples_count"] == 0
+    assert summary["max_backfill_lateness_ms"] == 0.0
+    assert summary["late_dropped_count"] == 0
+    assert summary["confirmed_missing_slots"] == 0
+    assert summary["settled_gap_count"] == 0
+    assert summary["max_slot_gap"] == 0
+
+    interval = summary["packet_interval_ms"]
+    assert interval["count"] >= 70
+    assert interval["p50"] == pytest.approx(float(max_pkt_n))
+    assert interval["p95"] == pytest.approx(float(max_pkt_n))
+    assert interval["p99"] == pytest.approx(float(max_pkt_n))
+    assert interval["max"] == pytest.approx(float(max_pkt_n))
+    assert summary["phases"]["stable_stream"] == phases["stable_stream"]["exp_summary"]
+    assert summary["phases"]["restart_stream"] == phases["restart_stream"]["exp_summary"]
+
+
+def test_max_pkt_n_respects_explicit_small_mtu_clamp(tmp_path, monkeypatch):
+    transport = SimulatedBleGattTransport(negotiated_mtu=BleConstants.REQUEST_MTU)
+    code, report, _ = run_link(
+        tmp_path,
+        monkeypatch,
+        transport=transport,
+        extra=(
+            "--sample-rate",
+            "1000",
+            "--max-pkt-n",
+            "14",
+            "--duration-seconds",
+            "0.5",
+            "--restart-seconds",
+            "0.2",
+            "--stop-seconds",
+            "0.1",
+            "--skip-disconnect",
+        ),
+    )
+    assert code == 0
+    assert report["ble_config"]["max_pkt_n"] == 14
+    assert report["exp_summary"]["effective_n_max"] == 6
+    assert report["link_final"]["link"]["max_notification_bytes"] == 18 + 34 * 6
+
+
+@pytest.mark.parametrize(
+    "notch_mode, expected_enabled",
+    [("none", False), ("single", True), ("comb", True)],
+)
+def test_notch_modes_populate_emg_processing_and_summary(
+    tmp_path, monkeypatch, notch_mode, expected_enabled
+):
+    code, report, _ = run_link(
+        tmp_path,
+        monkeypatch,
+        extra=(
+            "--sample-rate",
+            "1200",
+            "--notch-mode",
+            notch_mode,
+            "--notch-freq",
+            "50",
+            "--duration-seconds",
+            "0.5",
+            "--restart-seconds",
+            "0.2",
+            "--stop-seconds",
+            "0.1",
+            "--skip-disconnect",
+        ),
+    )
+    assert code == 0
+    proc = report["emg_processing"]
+    assert proc["sample_rate_hz"] == 1200
+    assert proc["bandpass_low_hz"] == pytest.approx(20.0)
+    assert proc["bandpass_high_hz"] == pytest.approx(450.0)
+    assert proc["enable_notch"] is expected_enabled
+    assert proc["notch_mode"] == notch_mode
+    assert proc["notch_strategy"] == notch_mode
+    assert proc["notch_freq_hz"] == pytest.approx(50.0)
+    assert proc["filter_epoch_initial"]["config_snapshot"]["notch_strategy"] == notch_mode
+    assert proc["filter_epoch_initial"]["config_snapshot"]["notch_freq_hz"] == pytest.approx(50.0)
+    assert report["exp_summary"]["notch_mode"] == notch_mode
+    assert report["exp_summary"]["notch_freq_hz"] == pytest.approx(50.0)
+
+
+def test_cli_validates_duration_3600_max_pkt_n_and_notch_constraints():
+    parser = cli.build_parser()
+    parsed = parser.parse_args(
+        [
+            "--duration-seconds",
+            "1800",
+            "--max-pkt-n",
+            "14",
+            "--notch-mode",
+            "comb",
+            "--notch-freq",
+            "60",
+        ]
+    )
+    assert parsed.duration_seconds == 1800.0
+    assert parsed.max_pkt_n == 14
+    assert parsed.notch_mode == "comb"
+    assert parsed.notch_freq == 60.0
+    assert parser.parse_args(["--duration-seconds", "3600"]).duration_seconds == 3600.0
+
+    for bad_argv in (
+        ["--duration-seconds", "3601"],
+        ["--duration-seconds", "0"],
+        ["--restart-seconds", "301"],
+        ["--max-pkt-n", "0"],
+        ["--max-pkt-n", "15"],
+        ["--notch-mode", "invalid"],
+        ["--notch-freq", "0"],
+        ["--notch-freq", "nan"],
+        ["--sample-rate", "250", "--notch-mode", "comb", "--notch-freq", "150"],
+    ):
+        with pytest.raises(SystemExit) as exc:
+            cli.main(bad_argv)
+        assert exc.value.code == 2
+
+
+def test_device_stats_error_does_not_break_cleanup_and_yields_none_ratios(tmp_path, monkeypatch):
+    transport = SimulatedBleGattTransport()
+    transport.reject_opcodes[V5Opcode.GET_STATS] = V5ErrCode.NO_SUCH_PAGE
+    code, report, _ = run_link(
+        tmp_path,
+        monkeypatch,
+        transport=transport,
+        extra=(
+            "--sample-rate",
+            "1000",
+            "--duration-seconds",
+            "0.5",
+            "--restart-seconds",
+            "0.2",
+            "--stop-seconds",
+            "0.1",
+            "--skip-disconnect",
+        ),
+    )
+    assert code == 0
+    assert report["outcome"] == "completed"
+    assert report["cleanup"]["ble"] == {"disconnected": True, "errors": []}
+    assert "error" in report["device_stats"]["stable_stream"]
+    assert "error" in report["device_stats"]["final_stop"]
+    summary = report["exp_summary"]
+    assert summary["S"] is None
+    assert summary["u_over_s"] is None
+    assert summary["w_over_s"] is None
+    assert summary["ring_high_watermark"] is None
+    assert summary["U"] > 0 and summary["W"] > 0
+    assert summary["packet_interval_ms"]["count"] > 0
+
+
+def test_exp_summary_captures_packet_stall_backfill_and_confirmed_slot_gap(tmp_path, monkeypatch):
+    class FaultyStreamTransport(SimulatedBleGattTransport):
+        def __init__(self) -> None:
+            super().__init__()
+            self.capture_active = False
+            self.seen = 0
+            self.held_packet: bytes | None = None
+            self.clock: VirtualClock | None = None
+
+        def push_fad3_packet(self, packet: bytes) -> None:
+            if not self.capture_active:
+                super().push_fad3_packet(packet)
+                return
+            self.seen += 1
+            if self.seen == 10:
+                # Simulate one lost packet (6 slots) while device still scheduled them.
+                self._next_slot += BleConstants.FAD3_DEFAULT_MAX_N
+                self.tx_packets_submitted += 1
+                self.first_submit_samples += BleConstants.FAD3_DEFAULT_MAX_N
+                return
+            if self.seen == 50:
+                # Hold packet #50 briefly to exercise gap-only backfill lateness (< 150 ms).
+                self.held_packet = packet
+                return
+            if self.seen == 70 and self.clock is not None:
+                # Inject a 50 ms packet arrival stall into the host clock.
+                self.clock.sleep(0.05)
+            super().push_fad3_packet(packet)
+            if self.seen == 53 and self.held_packet is not None:
+                delayed = self.held_packet
+                self.held_packet = None
+                super().push_fad3_packet(delayed)
+
+    transport = FaultyStreamTransport()
+
+    def hook(phase: str, runner: LinkAcceptance) -> None:
+        transport.clock = runner.clock
+        transport.capture_active = phase == "stable_stream"
+
+    code, report, _ = run_link(
+        tmp_path,
+        monkeypatch,
+        transport=transport,
+        phase_hook=hook,
+        extra=(
+            "--sample-rate",
+            "1000",
+            "--duration-seconds",
+            "1",
+            "--restart-seconds",
+            "0.2",
+            "--stop-seconds",
+            "0.1",
+            "--skip-disconnect",
+        ),
+    )
+    assert code == 0
+    summary = report["exp_summary"]
+    assert summary["confirmed_missing_slots"] == BleConstants.FAD3_DEFAULT_MAX_N
+    assert summary["settled_gap_count"] == 1
+    assert summary["max_slot_gap"] == BleConstants.FAD3_DEFAULT_MAX_N
+    assert summary["backfilled_samples_count"] == BleConstants.FAD3_DEFAULT_MAX_N
+    assert summary["max_backfill_lateness_ms"] > 0.0
+    assert summary["S"] > summary["U"]
+    assert 0.9 < summary["u_over_s"] < 1.0
+    assert summary["packet_interval_ms"]["p50"] == pytest.approx(6.0)
+    assert summary["packet_interval_ms"]["max"] >= 50.0

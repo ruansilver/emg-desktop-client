@@ -15,7 +15,7 @@ from pathlib import Path
 from emg_client.acceptance.ble import LinkAcceptance, LinkOptions
 from emg_client.acceptance.evidence import EvidenceRun, review_run, write_json
 from emg_client.acceptance.host_scan import HciMonitor, host_bluetooth_snapshot, inspect_hci_trace
-from emg_client.emg.contracts import BleDeviceConfig
+from emg_client.emg.contracts import BleConstants, BleDeviceConfig
 from emg_client.platform_adapters.base import HostPlatform
 from emg_client.platform_adapters.registry import detect_host_platform
 
@@ -24,6 +24,13 @@ def positive_seconds(value: str) -> float:
     number = float(value)
     if not math.isfinite(number) or number <= 0 or number > 300:
         raise argparse.ArgumentTypeError("duration must be finite and in (0, 300] seconds")
+    return number
+
+
+def positive_collection_seconds(value: str) -> float:
+    number = float(value)
+    if not math.isfinite(number) or number <= 0 or number > 3600:
+        raise argparse.ArgumentTypeError("duration must be finite and in (0, 3600] seconds")
     return number
 
 
@@ -45,6 +52,27 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--device-name", default="wristband2")
     parser.add_argument("--sample-rate", type=int, default=2000)
+    parser.add_argument(
+        "--max-pkt-n",
+        type=int,
+        default=BleConstants.FAD3_DEFAULT_MAX_N,
+        help=(
+            f"V5 SET_CONFIG max_pkt_n ({BleConstants.FAD3_MIN_N}..{BleConstants.FAD3_ABS_MAX_N}; "
+            f"default {BleConstants.FAD3_DEFAULT_MAX_N})"
+        ),
+    )
+    parser.add_argument(
+        "--notch-mode",
+        choices=("none", "single", "comb"),
+        default="none",
+        help="P2 EMG notch filter mode (default: none)",
+    )
+    parser.add_argument(
+        "--notch-freq",
+        type=float,
+        default=50.0,
+        help="P2 EMG notch fundamental frequency in Hz (default: 50.0)",
+    )
     parser.add_argument("--tick-unit", choices=("us",), default="us",
                         help="Pure V5 (0x05) timestamp unit (always us)")
     parser.add_argument("--mock-wire-protocol", choices=("0x05",), default="0x05",
@@ -56,7 +84,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Real Linux: capture scan/connect/link or an automatically closed product run",
     )
-    parser.add_argument("--duration-seconds", type=positive_seconds, default=300)
+    parser.add_argument("--duration-seconds", type=positive_collection_seconds, default=300)
     parser.add_argument("--restart-seconds", type=positive_seconds, default=10)
     parser.add_argument("--stop-seconds", type=positive_seconds, default=5)
     parser.add_argument("--recovery-seconds", type=positive_seconds, default=90,
@@ -152,6 +180,18 @@ def main(argv: list[str] | None = None) -> int:
         args.scan_adapter = args.scan_adapter or "hci0"
     if args.sample_rate not in (250, 500, 1000, 1200, 2000):
         parser.error("--sample-rate must be one of V5 supported rates: 250, 500, 1000, 1200, 2000")
+    if not (BleConstants.FAD3_MIN_N <= args.max_pkt_n <= BleConstants.FAD3_ABS_MAX_N):
+        parser.error(
+            f"--max-pkt-n must be in {BleConstants.FAD3_MIN_N}..{BleConstants.FAD3_ABS_MAX_N}"
+        )
+    if not math.isfinite(args.notch_freq) or args.notch_freq < 1.0:
+        parser.error("--notch-freq must be finite and >= 1.0 Hz")
+    nyquist_limit = args.sample_rate / 2.0 - 5.0
+    if args.notch_mode != "none" and args.notch_freq > nyquist_limit:
+        parser.error(
+            f"--notch-freq {args.notch_freq:g} Hz exceeds Nyquist limit {nyquist_limit:g} Hz "
+            f"for sample rate {args.sample_rate} Hz"
+        )
     if args.mock_wire_protocol != "0x05" and (args.mode != "mock" or args.suite != "link"):
         parser.error("--mock-wire-protocol requires --mode mock --suite link")
     options = LinkOptions(
