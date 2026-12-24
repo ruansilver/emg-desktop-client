@@ -112,7 +112,7 @@ class WorkbenchController(QObject):
         self._camera_status_at_ns = 0
 
         self._poll = QTimer(self)
-        self._poll.setInterval(50)
+        self._poll.setInterval(33)
         self._poll.timeout.connect(self.poll)
         self._save_timer = QTimer(self)
         self._save_timer.setInterval(350)
@@ -327,10 +327,15 @@ class WorkbenchController(QObject):
         self._camera_status_at_ns = now_ns
         self.window.camera_panel.update_status(payload)
 
+    @property
+    def last_waveform_paint_mono_ns(self) -> int:
+        return self.window.waveform_monitor.last_paint_completed_mono_ns
+
     def _drain_monitor_updates(self) -> None:
         monitor = self.window.waveform_monitor
         active_source = self.config.emg.source_kind
         expected_rate = self.config.emg.effective_sample_rate_hz
+        expected_raw_rate = self.config.emg.sample_rate_hz
         session_accepting = self._state in ("active", "stopping") or (
             self._state == "starting" and self._p2_session_started
         )
@@ -341,13 +346,29 @@ class WorkbenchController(QObject):
             and not self._emg_preview_pending
             and self._emg_preview_request is None
         )
-        for batch, warmup_samples in self.supervisor.drain_emg_gui_batches():
-            if session_accepting:
-                monitor.append_batch(batch, warmup_samples=warmup_samples)
-            elif preview_accepting and batch.source_kind == active_source:
-                if hasattr(batch, "sample_rate_hz") and batch.sample_rate_hz != expected_rate:
-                    continue
-                monitor.append_batch(batch, warmup_samples=warmup_samples)
+        if hasattr(self.supervisor, "drain_emg_waveform_snapshot"):
+            snapshot = self.supervisor.drain_emg_waveform_snapshot()
+            raw_rate = snapshot.raw_sample_rate_hz or expected_raw_rate
+            for batch, _warmup in snapshot.raw_batches:
+                if session_accepting or (preview_accepting and batch.source_kind == active_source):
+                    monitor.append_raw_batch(batch, sample_rate_hz=raw_rate)
+            for batch, warmup_samples in snapshot.std_batches:
+                if session_accepting:
+                    monitor.append_std_batch(batch, warmup_samples=warmup_samples)
+                elif preview_accepting and batch.source_kind == active_source:
+                    if batch.sample_rate_hz != expected_rate:
+                        continue
+                    monitor.append_std_batch(batch, warmup_samples=warmup_samples)
+            monitor.note_shm_snapshot(snapshot)
+        else:
+            for batch, warmup_samples in self.supervisor.drain_emg_gui_batches():
+                if session_accepting:
+                    monitor.append_batch(batch, warmup_samples=warmup_samples)
+                elif preview_accepting and batch.source_kind == active_source:
+                    if hasattr(batch, "sample_rate_hz") and batch.sample_rate_hz != expected_rate:
+                        continue
+                    monitor.append_batch(batch, warmup_samples=warmup_samples)
+            monitor.refresh_stream_status()
         for update in self.supervisor.drain_vision_gui_updates():
             if isinstance(update, HandLandmarkFrame):
                 self.window.camera_monitor.set_landmarks(update)

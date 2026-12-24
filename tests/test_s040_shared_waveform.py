@@ -149,7 +149,7 @@ def test_dense_columns_never_combine_values_across_a_standardized_break(app, mod
 def test_envelopes_match_legacy_every_bin_across_wrap_warmup_and_views(
     app, mode, channels, seconds,
 ):
-    model = EmgRingBufferModel()
+    model = EmgRingBufferModel(sample_rate_hz=2000)
     for seq, count, warm in [(0, 6501, 130), (6510, 900, 600), (7410, 7500, 30)]:
         model.append_batch(batch(seq, count), warmup_samples=warm)
     # NaNs/infinities and narrow peaks have the same legacy finite reduction semantics.
@@ -188,7 +188,7 @@ def test_short_missing_filtered_all_warmup_empty_and_nondivisible_flags(app):
 
 
 def test_cache_shares_results_invalidates_and_keeps_old_outputs_stable(app):
-    model = EmgRingBufferModel(history_seconds=0.01)
+    model = EmgRingBufferModel(sample_rate_hz=2000, history_seconds=0.01)
     model.append_batch(batch(0, 20))
     result = model.decimator.envelope(0, 20, 3, "raw", (3,))
     old = tuple(a.copy() for a in result)

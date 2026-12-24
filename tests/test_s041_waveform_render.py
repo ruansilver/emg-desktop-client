@@ -41,7 +41,7 @@ def dispose(w):
 
 @pytest.fixture
 def monitor(app):
-    m = EmgWaveformMonitor()
+    m = EmgWaveformMonitor(sample_rate_hz=2000)
     m.resize(760, 540)
     m.append_batch(batch())
     m.show()
@@ -314,7 +314,7 @@ def test_idle_hidden_page_and_zoom_have_independent_scheduling(app):
     m.append_batch(batch(12240, 40))
     assert not m._timer.isActive()
     m.start()
-    assert m._timer.isActive() and m._timer.interval() == 17
+    assert m._timer.isActive() and m._timer.interval() == round(1000 / m.refresh_hz)
     zoom.close()
     assert not zoom.monitor._timer.isActive() and not zoom.monitor._meta_timer.isActive()
     assert zoom.monitor._renderer.stats()["cache_bytes"] == 0

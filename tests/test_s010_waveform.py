@@ -111,13 +111,13 @@ def test_dropped_sequence_does_not_draw_across_gap(monitor: EmgWaveformMonitor) 
 
 
 def test_60hz_paint_batches_without_repainting_each_batch(monitor: EmgWaveformMonitor) -> None:
-    assert monitor._timer.interval() == 17
+    assert monitor._timer.interval() == round(1000 / monitor.refresh_hz)
     raw = np.zeros((20, 16))
     for batch in range(20):
         monitor.append_batch(_batch(batch * 20, raw, raw))
     app = QApplication.instance()
     assert app is not None
-    QTest.qWait(30)
+    QTest.qWait(50)
     app.processEvents()
     assert monitor.painted_frames <= 4
     assert monitor.last_paint_sample_count == monitor.sample_count == 400

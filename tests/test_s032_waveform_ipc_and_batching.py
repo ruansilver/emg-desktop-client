@@ -89,7 +89,7 @@ def test_ring_slow_reader_limit_identity_epoch_and_session_reset(shm):
     assert second[0][0].clock_epoch_id == 2 and second[0][1] == 2
     writer.publish(_batch(12, 4))
     switched = _batch(0, 3, source_kind="ble", device_id="AA:BB:CC:DD:EE:01",
-                      tick_unit="ms", filtered_uv=None)
+                      tick_unit="us", filtered_uv=None)
     writer.publish(switched)
     _assert_equal(reader.read()[0][0], switched)
     assert reader.overwritten_samples == 4
@@ -250,7 +250,7 @@ def test_spawn_concurrent_wrap_and_conservation():
 
 
 @pytest.mark.parametrize("boundary", [
-    {"clock_epoch_id": 3}, {"device_id": "mock:new"}, {"tick_unit": "ms"},
+    {"clock_epoch_id": 3}, {"device_id": "mock:new"},
     {"source_kind": "ble", "device_id": "AA:BB:CC:DD:EE:01"}, {"seq_start": 20},
 ])
 def test_micro_batches_never_cross_clock_source_or_sequence_boundary(boundary):
@@ -300,7 +300,7 @@ def _runtime(*, spec=None, config=None):
     data, status = queue.Queue(), queue.Queue()
     cfg = config or AppConfig()
     cfg.emg.sample_rate_hz = 2000
-    cfg.emg.resampler = replace(cfg.emg.resampler, enabled=False)
+    cfg.emg.resampler = replace(cfg.emg.resampler, enabled=True, target_sample_rate_hz=2000)
     runtime = P2EmgRuntime(cfg, queue.Queue(), status, emg_data_queue=data,
                            emg_waveform_spec=spec, micro_batch_seconds=.02,
                            realtime_mock_pacing=False)
@@ -318,27 +318,30 @@ def test_runtime_config_stop_shutdown_flush_and_warmup(shm):
             "pipeline_config": {"rectify_mode": "full_wave"},
         }))
         packet = data.get_nowait()
-        assert packet.raw_batch.sample_count == packet.standardized_batch.sample_count == 10
-        shown, warm = reader.read()[0]
+        n = packet.raw_batch.sample_count
+        assert n == packet.standardized_batch.sample_count == 6
+        shown, warm = reader.read_std()[0]
         assert shown.sample_rate_hz == packet.standardized_batch.sample_rate_hz == 2000
         np.testing.assert_array_equal(shown.sample_status, packet.standardized_batch.sample_status)
-        np.testing.assert_array_equal(shown.filtered_uv, packet.standardized_batch.filtered_uv)
-        assert warm == 10
-        assert runtime.pipeline.latest_epoch.sample_seq_at_change == 10
+        np.testing.assert_allclose(
+            shown.filtered_uv, packet.standardized_batch.filtered_uv, rtol=1e-6, atol=1e-5,
+        )
+        assert warm == n
+        assert runtime.pipeline.latest_epoch.sample_seq_at_change == n
         runtime.acquire_and_process_once(0)
         runtime.handle_command(_command(ControlCommandType.STOP_SESSION))
         tail = data.get_nowait().standardized_batch
-        assert tail.seq_start == 10 and tail.sample_count == 10
+        assert tail.seq_start == n and tail.sample_count == n
         assert np.all(tail.filtered_uv >= 0)
-        assert reader.read()[0][1] == 10
+        assert reader.read_std()[0][1] == n
         runtime.handle_command(_command(ControlCommandType.START_SESSION, {"reset_pipeline": True}))
         runtime.acquire_and_process_once(0)
         runtime.handle_command(_command(ControlCommandType.SHUTDOWN))
         assert data.get_nowait().standardized_batch.seq_start == 0
         assert runtime.pipeline.latest_epoch.sample_seq_at_change == 0
-        assert reader.read()[0][1] == 10
+        assert reader.read_std()[0][1] == n
         assert data.empty()
-        assert runtime.sample_accounting.produced == 30
+        assert runtime.sample_accounting.produced == 3 * n
     finally:
         runtime._waveform.close()
 
@@ -351,14 +354,17 @@ def test_gui_contention_does_not_drop_recording(shm):
             for _ in range(4):
                 runtime.acquire_and_process_once(0)
             runtime.flush_pending_samples()
-        assert runtime.sample_accounting.enqueued == 40
+        expected = 24
+        assert runtime.sample_accounting.enqueued == expected
         assert runtime.sample_accounting.drop_overflow == 0
         assert runtime.gui_accounting.drop_overflow >= 1
         packets = [data.get_nowait() for _ in range(data.qsize())]
-        assert sum(p.raw_batch.sample_count for p in packets) == 40
-        assert sum(p.standardized_batch.sample_count for p in packets) == 40
-        assert runtime.build_telemetry_payload()["waveform_transport"][
-            "contention_dropped_samples"] == 40
+        assert sum(p.raw_batch.sample_count for p in packets) == expected
+        assert sum(p.standardized_batch.sample_count for p in packets) == expected
+        transport = runtime.build_telemetry_payload()["waveform_transport"]
+        assert transport["raw_contention_dropped_samples"] == expected
+        assert transport["std_contention_dropped_samples"] == expected
+        assert transport["contention_dropped_samples"] == 2 * expected
     finally:
         runtime.handle_command(_command(ControlCommandType.SHUTDOWN))
 
@@ -377,21 +383,21 @@ def test_micro_window_5min_2000hz_equivalent_no_loss():
             standardized += packet.standardized_batch.sample_count
             batches += 1
 
-    for i in range(60_000):
+    for i in range(100_000):
         runtime.process_pending_commands()  # polling must not flush each tiny packet
         runtime.acquire_and_process_once(0)
-        if i == 30_001:
+        if i == 50_001:
             runtime.handle_command(_command(ControlCommandType.UPDATE_CONFIG, {
                 "pipeline_config": {"rectify_mode": "full_wave"},
             }))
-            assert runtime.pipeline.latest_epoch.sample_seq_at_change == 300_020
+            assert runtime.pipeline.latest_epoch.sample_seq_at_change == 300_012
         drain()
     runtime.handle_command(_command(ControlCommandType.STOP_SESSION))
     drain()
     runtime.sample_accounting.record_get(consumed)
     runtime.data_accounting.record_get(batches)
     assert consumed == standardized == 600_000
-    assert 15_000 <= batches < 16_000
+    assert 14_000 <= batches < 16_000
     assert runtime.sample_accounting.is_conserved()
     assert runtime.data_accounting.is_conserved()
     assert runtime.sample_accounting.drop_overflow == 0

@@ -473,10 +473,8 @@ class BleDevicePanel(CollapsibleSectionCard):
         self._refresh_protocol_hints()
 
     def _refresh_protocol_hints(self) -> None:
-        compact = self._wire_protocol in (
-            BleConstants.WIRE_PROTOCOL_V3, BleConstants.WIRE_PROTOCOL_V4,
-        )
-        unit = "us" if compact else self._effective_tick_unit or self.config.tick_unit
+        is_v5 = self._wire_protocol == BleConstants.WIRE_PROTOCOL_V5
+        unit = "us" if is_v5 else self._effective_tick_unit or self.config.tick_unit
         limited = (
             self._reorder_mode == "bypassed_coarse_ms_high_rate"
             if self._reorder_mode is not None
@@ -489,11 +487,10 @@ class BleDevicePanel(CollapsibleSectionCard):
             tone="warning",
         )
         self.protocol_rate_hint.set_message(
-            ("当前协议" if compact else "若设备使用 0x03 / 0x04，")
-            + "固定 7 组的 2B 时间差上限为 65,535 µs（约 92 Hz 以上适用）。"
-            "当前硬件采样率低于 100 Hz，存在时间差溢出风险；非法包将丢弃并计入线缆错包。"
-            if self.config.sample_rate_hz < 100 and (compact or self._wire_protocol is None)
-            else "", tone="warning",
+            "当前采样率低于 100 Hz，存在相邻样本时间差偏大风险。"
+            if self.config.sample_rate_hz < 100 and not is_v5
+            else "",
+            tone="warning",
         )
         link = self._mtu_diagnostics
         required, mtu = link.get("required_att_mtu"), link.get("negotiated_mtu")

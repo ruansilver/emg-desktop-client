@@ -22,7 +22,11 @@ from emg_client.contracts.ipc import (
     StatusEventType,
 )
 from emg_client.emg.contracts import EmgBatch, EmgRecordedPacket, EmgStandardizedBatch
-from emg_client.emg.ring_ipc import EmgWaveformShmReader, EmgWaveformShmWriter
+from emg_client.emg.ring_ipc import (
+    EmgWaveformDualSnapshot,
+    EmgWaveformShmReader,
+    EmgWaveformShmWriter,
+)
 from emg_client.processes.workers import worker_entrypoint
 from emg_client.vision.contracts import HandLandmarkFrame
 from emg_client.vision.preview_signal import PreviewFrameSignal
@@ -64,6 +68,10 @@ class ProcessSupervisor:
         self._waveform_reader: EmgWaveformShmReader | None = None
         self._waveform_previous_consumed = 0
         self._waveform_previous_overwritten = 0
+        self._waveform_previous_raw_consumed = 0
+        self._waveform_previous_raw_overwritten = 0
+        self._waveform_previous_std_consumed = 0
+        self._waveform_previous_std_overwritten = 0
         self._vision_gui_queue: Any = self._ctx.Queue(maxsize=16)
         self.preview_ready_event = PreviewFrameSignal(self._ctx)
         self.enable_gui_streams = False
@@ -102,6 +110,14 @@ class ProcessSupervisor:
                 reader.consumed_samples if reader else 0),
             "overwritten_samples": self._waveform_previous_overwritten + (
                 reader.overwritten_samples if reader else 0),
+            "raw_consumed_samples": self._waveform_previous_raw_consumed + (
+                reader.raw_consumed_samples if reader else 0),
+            "raw_overwritten_samples": self._waveform_previous_raw_overwritten + (
+                reader.raw_overwritten_samples if reader else 0),
+            "std_consumed_samples": self._waveform_previous_std_consumed + (
+                reader.std_consumed_samples if reader else 0),
+            "std_overwritten_samples": self._waveform_previous_std_overwritten + (
+                reader.std_overwritten_samples if reader else 0),
             "busy_reads": reader.busy_reads if reader else 0,
         }
 
@@ -109,6 +125,14 @@ class ProcessSupervisor:
         if self._waveform_reader is not None:
             self._waveform_previous_consumed += self._waveform_reader.consumed_samples
             self._waveform_previous_overwritten += self._waveform_reader.overwritten_samples
+            self._waveform_previous_raw_consumed += self._waveform_reader.raw_consumed_samples
+            self._waveform_previous_raw_overwritten += (
+                self._waveform_reader.raw_overwritten_samples
+            )
+            self._waveform_previous_std_consumed += self._waveform_reader.std_consumed_samples
+            self._waveform_previous_std_overwritten += (
+                self._waveform_reader.std_overwritten_samples
+            )
             self._waveform_reader.close()
             self._waveform_reader = None
         if self._waveform_owner is not None:
@@ -118,6 +142,12 @@ class ProcessSupervisor:
     @property
     def vision_gui_queue(self) -> Any:
         return self._vision_gui_queue
+
+    def drain_emg_waveform_snapshot(self, max_items: int = 500) -> EmgWaveformDualSnapshot:
+        """Read bounded v3 dual-ring SHM snapshots; GUI overwrite never blocks recording."""
+        if self._waveform_reader is None:
+            return EmgWaveformDualSnapshot([], [])
+        return self._waveform_reader.read_dual(max_items)
 
     def drain_emg_gui_batches(
         self, max_items: int = 500,

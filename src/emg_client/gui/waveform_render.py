@@ -158,7 +158,9 @@ class WaveformRenderer:
         painter.setFont(self.font)
         dpr = painter.device().devicePixelRatioF()
         view = (width, height, dpr, self._style_key, m.current_unit,
-                m.sample_rate_hz, m._display_mode, m._rectify_mode, m._fixed_scale,
+                m.sample_rate_hz, m.model.raw_sample_rate_hz,
+                m._display_mode, m._effective_layers(), m.is_preprocessing_disabled,
+                m.stream_status_badge_text, m._rectify_mode, m._fixed_scale,
                 tuple(m._channels_to_draw()), m._visible_channels, m._compare_layout,
                 m._per_channel_scale, m._visible_count(), m.pan_offset_samples)
         key = (id(m.model), m.model.generation, view)
@@ -227,12 +229,38 @@ class WaveformRenderer:
             and transform.dx().is_integer() and transform.dy().is_integer()
         )
 
+    def _layer_style(
+        self, layer: str, ch: int, *, multi_layer: bool, compare: bool, single_channel: bool,
+    ) -> tuple[QColor, int, float | None, Qt.PenStyle]:
+        m, c = self.monitor, self.colors
+        if multi_layer:
+            color = m._layer_color(layer)
+            if layer == "raw_arrival":
+                col = QColor(color)
+                col.setAlpha(205)
+                return col, 16 if single_channel else 0, 1.15, Qt.PenStyle.SolidLine
+            if layer == "unfiltered_grid":
+                col = QColor(color)
+                col.setAlpha(200)
+                return col, 0, 1.15, Qt.PenStyle.DashLine
+            return (
+                color,
+                34 if single_channel else 22,
+                1.45 if single_channel else 1.25,
+                Qt.PenStyle.SolidLine,
+            )
+        base = m._layer_color(layer) if layer != "filtered" else c["signal"]
+        color = m._channel_trace_color(ch, compare, base)
+        fill = 46 if single_channel else 36
+        return color, fill, None, Qt.PenStyle.SolidLine
+
     def _render(self, target, width, height, view, dpr) -> None:
         m, c = self.monitor, self.colors
         x, y, w, h = m._plot_geometry(width, height)
         channels = m._channels_to_draw()
-        minima, maxima, gaps, warmup = m.envelope(int(w), channels=channels)
-        finite = np.isfinite(minima).any() or np.isfinite(maxima).any()
+        envelopes = m.layer_envelopes(int(w), channels=channels)
+        minima, maxima = m._combine_layer_extrema(envelopes, channels)
+        finite = bool(minima.size and (np.isfinite(minima).any() or np.isfinite(maxima).any()))
         bounds, scale = m._compute_layout_bounds(minima, maxima, channels) if finite else ({}, 0)
         self._bounds = bounds
         m._last_y_bounds = {ch: (b[0], b[1]) for ch, b in bounds.items()}
@@ -272,10 +300,15 @@ class WaveformRenderer:
             if not finite:
                 if static_dirty:
                     self._message(bg, width, height, message)
+                    m._draw_stream_status_overlay(
+                        labels, x, y, w, c["surface"], c["warning"], c["text"],
+                    )
             else:
                 self.trace_builds += 1
                 compare = len(channels) > 1 and (
                     m._visible_channels is not None or m._compare_layout == "overlay")
+                active_envs = list(envelopes.items())
+                multi_layer = len(active_envs) > 1
                 if static_dirty:
                     bg.setRenderHint(QPainter.RenderHint.Antialiasing, True)
                     bg.setPen(QPen(c["border_subtle"], 1))
@@ -286,15 +319,16 @@ class WaveformRenderer:
                 inner_y, inner_h = y + 3, max(24., h - 6)
                 if compare and m._compare_layout == "overlay":
                     self._overlay(guides, trace, labels, x, w, inner_y, inner_h,
-                                  minima, maxima, gaps, warmup, channels, bounds, static_dirty)
+                                  active_envs, channels, bounds, static_dirty)
                 else:
                     row_h = max(12., inner_h / len(channels))
+                    single_ch = len(channels) == 1
                     for i, ch in enumerate(channels):
                         top = inner_y + i * row_h
                         bottom, center = top + row_h, top + row_h/2
-                        half = max(2., row_h * (.42 if len(channels) == 1 else .39))
+                        half = max(2., row_h * (.42 if single_ch else .39))
                         lo, hi, mid, sym = bounds[ch]
-                        color = m._channel_trace_color(ch, compare, c["signal"])
+                        gutter_color = m._channel_trace_color(ch, compare, c["signal"])
                         if static_dirty:
                             if not cached and m._hovered_channel == ch and len(channels) > 1:
                                 hover = QColor(c["accent_soft"])
@@ -303,8 +337,8 @@ class WaveformRenderer:
                             elif not cached and i % 2 == 1 and len(channels) > 1:
                                 bg.fillRect(QRectF(x+2, top, max(1., w-4), row_h), c["surface"])
                             self._guides(guides, x, w, center, half, lo, hi, mid, sym,
-                                         len(channels) == 1 or (compare and row_h >= 54),
-                                         len(channels) == 1, len(channels) == 1 or compare)
+                                         single_ch or (compare and row_h >= 54),
+                                         single_ch, single_ch or compare)
                             if i < len(channels)-1:
                                 # The next alternating fill may cover this fractional edge,
                                 # as in the original per-row painter order.
@@ -312,20 +346,36 @@ class WaveformRenderer:
                                 bg.drawLine(QPointF(4, bottom), QPointF(x+w-2, bottom))
                             if cached:
                                 self._gutter(labels, x, top, bottom, center, len(channels),
-                                             row_h, ch, False, compare, lo, hi, color)
-                        m._draw_markers(trace, x, w, top, bottom, len(minima), gaps,
-                                        warmup, c["warning"])
-                        m._draw_channel_trace(trace, x, w, len(minima), minima[:, ch],
-                            maxima[:, ch], gaps, center, half, lo, hi, color,
-                            smooth=len(channels) == 1 or (compare and row_h >= 40),
-                            fill_alpha=46 if len(channels) == 1 else 36)
+                                             row_h, ch, False, compare, lo, hi, gutter_color)
+                        smooth = single_ch or (compare and row_h >= 40)
+                        for layer_name, env in active_envs:
+                            m._draw_time_layer_markers(
+                                trace, x, w, top, bottom, env, c["warning"],
+                            )
+                            color, fill_alpha, pen_w, pen_style = self._layer_style(
+                                layer_name,
+                                ch,
+                                multi_layer=multi_layer,
+                                compare=compare,
+                                single_channel=single_ch,
+                            )
+                            m._draw_time_layer_trace(
+                                trace, x, w, env, ch, center, half, lo, hi, color,
+                                smooth=smooth,
+                                fill_alpha=fill_alpha,
+                                pen_width=pen_w,
+                                pen_style=pen_style,
+                            )
                         if not cached:
                             self._gutter(labels, x, top, bottom, center, len(channels),
                                          row_h, ch, m._hovered_channel == ch,
-                                         compare, lo, hi, color)
+                                         compare, lo, hi, gutter_color)
                 if static_dirty:
                     m._draw_time_axis(labels, x, y+h, w, m._visible_count(),
                                       c["muted"], c["text"])
+                    m._draw_stream_status_overlay(
+                        labels, x, y, w, c["surface"], c["warning"], c["text"],
+                    )
         finally:
             if cached:
                 for p in (bg, guides, labels, trace):
@@ -362,18 +412,29 @@ class WaveformRenderer:
             ch, hover, compare, lo, hi, color, c["accent"], c["accent_soft"],
             c["border_subtle"], c["surface"], c["text"], c["muted"])
 
-    def _overlay(self, guides, trace, labels, x, w, y, h, minima, maxima, gaps,
-                 warmup, channels, bounds, static_dirty):
+    def _overlay(self, guides, trace, labels, x, w, y, h, active_envs,
+                 channels, bounds, static_dirty):
         m, c = self.monitor, self.colors
         lo, hi, mid, sym = bounds[channels[0]]
         center, half = y + h/2, max(2., h*.42)
         if static_dirty:
             self._guides(guides, x, w, center, half, lo, hi, mid, sym, True, False, True)
-        m._draw_markers(trace, x, w, y, y+h, len(minima), gaps, warmup, c["warning"])
-        for ch in channels:
-            m._draw_channel_trace(trace, x, w, len(minima), minima[:, ch], maxima[:, ch],
-                gaps, center, half, lo, hi, m._channel_trace_color(ch, True, c["text"]),
-                smooth=True, fill_alpha=24)
+        for layer_name, env in active_envs:
+            m._draw_time_layer_markers(trace, x, w, y, y+h, env, c["warning"])
+            pen_style = (
+                Qt.PenStyle.DashLine if layer_name == "unfiltered_grid"
+                else Qt.PenStyle.SolidLine
+            )
+            for ch in channels:
+                base_col = m._channel_trace_color(ch, True, c["text"])
+                if len(active_envs) > 1 and layer_name != "filtered":
+                    base_col = QColor(base_col)
+                    base_col.setAlpha(155)
+                m._draw_time_layer_trace(
+                    trace, x, w, env, ch, center, half, lo, hi, base_col,
+                    smooth=True, fill_alpha=24 if layer_name == "filtered" else 0,
+                    pen_style=pen_style,
+                )
         if static_dirty:
             m._draw_overlay_labels(labels, x, w, y, h, channels,
                 lo, hi, c["surface"], c["text"], c["muted"], c["accent"], c["accent_soft"])
@@ -382,15 +443,24 @@ class WaveformRenderer:
         m = self.monitor
         if not m.sample_count:
             return "empty"
-        end = m.sample_count - m.pan_offset_samples
-        start = max(0, end - m._visible_count())
+        eff_layers = m._effective_layers()
+        if not m.visible_layers:
+            return "no_layers"
+        if eff_layers == ("filtered",) and m.is_preprocessing_disabled:
+            return "preprocessing_disabled"
+        if not m._count:
+            return "empty"
+        end = m._count - min(m._count, m.pan_offset_samples)
+        start = max(0, end - min(m._count, m._visible_count()))
+        if start >= end:
+            return "empty"
         spans = [span for span, _ in m.model.spans(start, end)]
         if all(np.all(m.model.sample_status[span] & BIT_DROPOUT_FILL) for span in spans):
             return "dropout"
-        missing = m.display_mode == "filtered" and not any(
+        missing = "filtered" in eff_layers and len(eff_layers) == 1 and not any(
             np.isfinite(m._filtered[span]).any() for span in spans)
         if not missing and any(m.model.break_before[span].any() for span in spans):
-            if m.display_mode == "raw" or any(
+            if "filtered" not in eff_layers or any(
                 np.any(np.isfinite(m._filtered[span]) & ~m.model.warmup[span, None])
                 for span in spans
             ):
@@ -405,6 +475,18 @@ class WaveformRenderer:
                 "连接 Mock 或蓝牙腕带后即在此实时预览 16 通道信号，无需先点击“开始采集”。",
                 c["text"],
             )
+        elif state == "no_layers":
+            title, subtitle, color = (
+                "未勾选波形图层",
+                "请在上方勾选“原始到包”“未滤波网格”或“最终滤波输出”以查看信号。",
+                c["muted"],
+            )
+        elif state == "preprocessing_disabled":
+            title, subtitle, color = (
+                "预处理已停用",
+                "当前带通、陷波、整流与归一化均已关闭，未生成滤波输出；可勾选“原始到包”或“未滤波网格”查看。",
+                c["warning"],
+            )
         elif state == "dropout":
             title, subtitle, color = ("当前时间窗全部为缺失样本",
                 "收到有效样本后，波形将从新的一段继续绘制。", c["warning"])
@@ -414,8 +496,11 @@ class WaveformRenderer:
         else:
             missing = state == "missing"
             title = "滤波数据等待中" if missing else "滤波预热中（暂不绘制伪平线）"
-            subtitle = ("当前仅收到原始通道样本；可切换上方“显示 -> 原始波形”查看。" if missing else
-                        "可切换“原始波形”核对未滤波信号，预热完成后自动恢复滤波曲线。")
+            subtitle = (
+                "当前仅收到原始通道样本；可勾选上方“原始到包”或“未滤波网格”查看。"
+                if missing
+                else "可勾选“原始到包”核对未滤波信号，预热完成后自动恢复滤波曲线。"
+            )
             color = c["text"] if missing else c["warning"]
         m._draw_message(p, width, height, c["border"], c["surface_subtle"], color,
                         c["muted"], title, subtitle)

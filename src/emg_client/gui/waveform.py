@@ -7,6 +7,7 @@ import struct
 import time
 from collections.abc import Sequence
 from functools import lru_cache
+from typing import TYPE_CHECKING
 
 import numpy as np
 from PySide6.QtCore import (
@@ -22,6 +23,7 @@ from PySide6.QtCore import (
 )
 from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen, QPolygonF, QRegion, QWheelEvent
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QHBoxLayout,
     QLabel,
@@ -33,8 +35,17 @@ from PySide6.QtWidgets import (
 
 from emg_client.emg.contracts import BleConstants, EmgBatch, EmgStandardizedBatch
 from emg_client.gui.theme import get_theme_tokens
-from emg_client.gui.waveform_model import DEFAULT_WAVEFORM_SAMPLE_RATE_HZ, EmgRingBufferModel
+from emg_client.gui.waveform_model import (
+    DEFAULT_WAVEFORM_SAMPLE_RATE_HZ,
+    WAVEFORM_LAYERS,
+    EmgRingBufferModel,
+    TimeAxisLayerEnvelope,
+)
 from emg_client.gui.waveform_render import WaveformRenderer
+from emg_client.platform_adapters.clock import host_monotonic_ns
+
+if TYPE_CHECKING:
+    from emg_client.emg.ring_ipc import EmgWaveformDualSnapshot
 
 _LEFT_GUTTER_PX = 86
 _RIGHT_PAD_PX = 12
@@ -44,6 +55,19 @@ _TRACE_RASTER_CHUNK_BINS = 64
 _UV_SCALE_STEPS = (10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2000.0)
 _NORM_SCALE_STEPS = (0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0)
 _VIEW_WINDOW_STEPS = (6.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.1, 0.05, 0.025)
+_DEFAULT_VISIBLE_LAYERS: tuple[str, ...] = ("raw_arrival", "filtered")
+_DEFAULT_STALL_THRESHOLD_MS = 300.0
+_CATCHUP_HOLD_NS = 600_000_000
+_LAYER_COLORS_LIGHT: dict[str, str] = {
+    "raw_arrival": "#2563EB",
+    "unfiltered_grid": "#D97706",
+    "filtered": "#1E6B7B",
+}
+_LAYER_COLORS_DARK: dict[str, str] = {
+    "raw_arrival": "#60A5FA",
+    "unfiltered_grid": "#FBBF24",
+    "filtered": "#4EB8CC",
+}
 _COMPARE_COLORS_LIGHT = (
     "#1E6B7B",
     "#5746B2",
@@ -195,7 +219,7 @@ def _raster_trace_parts(
 
 
 class EmgWaveformMonitor(QWidget):
-    """Display a rolling raw or filtered waveform without dropping narrow peaks."""
+    """Display rolling three-layer EMG waveforms on a true timeline without dropping peaks."""
 
     channel_focus_changed = Signal(object)
     visible_channels_changed = Signal(object)
@@ -209,6 +233,9 @@ class EmgWaveformMonitor(QWidget):
     processing_changed = Signal(str, bool)
     acquisition_active_changed = Signal(bool)
     preview_active_changed = Signal(bool)
+    layers_changed = Signal(tuple)
+    refresh_hz_changed = Signal(int)
+    preprocessing_enabled_changed = Signal(bool)
 
     def __init__(
         self,
@@ -216,8 +243,9 @@ class EmgWaveformMonitor(QWidget):
         *,
         channels: int = BleConstants.EMG_CHANNEL_COUNT,
         sample_rate_hz: int = DEFAULT_WAVEFORM_SAMPLE_RATE_HZ,
+        raw_sample_rate_hz: int | None = None,
         history_seconds: float = 6.0,
-        refresh_hz: int = 60,
+        refresh_hz: int = 30,
         model: EmgRingBufferModel | None = None,
     ) -> None:
         super().__init__(parent)
@@ -228,12 +256,19 @@ class EmgWaveformMonitor(QWidget):
 
         self.refresh_hz = int(refresh_hz)
         self.model = model if model is not None else EmgRingBufferModel(
-            channels=channels, sample_rate_hz=sample_rate_hz, history_seconds=history_seconds,
+            channels=channels,
+            sample_rate_hz=sample_rate_hz,
+            raw_sample_rate_hz=raw_sample_rate_hz,
+            history_seconds=history_seconds,
         )
         self._owns_model_writes = model is None
         self._model_attached = False
         self._theme = "light"
         self._display_mode = "filtered"
+        self._legacy_raw_mode = False
+        self._visible_layers: tuple[str, ...] = _DEFAULT_VISIBLE_LAYERS
+        self._preprocessing_enabled: bool | None = None
+        self._last_reported_preproc_disabled: bool = False
         self._view_seconds: float | None = None
         self._fixed_scale: float | None = None
         self._focused_channel: int | None = None
@@ -245,7 +280,13 @@ class EmgWaveformMonitor(QWidget):
         self._rectify_mode = "none"
         self._acquisition_active = False
         self._preview_active = False
-        self._has_received_data = self.model.count > 0
+        self._has_received_data = self.model.has_any_data
+        self._last_data_arrival_ns: int | None = None
+        self._stall_threshold_ms: float = _DEFAULT_STALL_THRESHOLD_MS
+        self._stall_ms: int = 0
+        self._catchup_until_ns: int = 0
+        self._manual_catching_up: bool = False
+        self._stream_status_badge: str = ""
         self._last_scale_value = 0.0
         self._last_y_bounds: dict[int, tuple[float, float]] = {}
         self._last_bounds_symmetric: bool = True
@@ -256,17 +297,56 @@ class EmgWaveformMonitor(QWidget):
         self.painted_frames = 0
         self.last_paint_duration_ms = 0.0
         self.last_paint_sample_count = 0
+        self.last_paint_completed_mono_ns = 0
         self._dirty = True
         self._dirty_region: QRegion | None = None
         self._render_enabled = True
         self._meta_dirty = True
         self._renderer = WaveformRenderer(self)
 
+        # Compatibility proxy combo (hidden; three-layer checkboxes are the primary 1.2.1 control).
         self.mode_combo = QComboBox(self)
         self.mode_combo.setAccessibleName("波形信号类型")
         self.mode_combo.addItem("滤波波形", userData="filtered")
         self.mode_combo.addItem("原始波形", userData="raw")
         self.mode_combo.currentIndexChanged.connect(self._mode_changed)
+        self.mode_combo.hide()
+
+        self.raw_layer_check = QCheckBox("原始到包", self)
+        self.raw_layer_check.setAccessibleName("显示原始到包曲线")
+        self.raw_layer_check.setToolTip(
+            "来自 EmgWaveformShm.raw_ring 的真实到达点，按真实设备时间绘制，缺槽与断连处留白。"
+        )
+        self.raw_layer_check.setChecked("raw_arrival" in self._visible_layers)
+        self.raw_layer_check.toggled.connect(
+            lambda checked: self._on_layer_check_toggled("raw_arrival", checked)
+        )
+
+        self.grid_layer_check = QCheckBox("未滤波网格", self)
+        self.grid_layer_check.setAccessibleName("显示未滤波网格曲线")
+        self.grid_layer_check.setToolTip(
+            "来自标准网格层的未滤波重采样信号（默认关闭，按需核查插值与降采效果）。"
+        )
+        self.grid_layer_check.setChecked("unfiltered_grid" in self._visible_layers)
+        self.grid_layer_check.toggled.connect(
+            lambda checked: self._on_layer_check_toggled("unfiltered_grid", checked)
+        )
+
+        self.filtered_layer_check = QCheckBox("最终滤波输出", self)
+        self.filtered_layer_check.setAccessibleName("显示最终滤波输出曲线")
+        self.filtered_layer_check.setToolTip(
+            "经过带通/陷波/整流/归一化后的标准流输出；全部预处理关闭时显示“预处理已停用”。"
+        )
+        self.filtered_layer_check.setChecked("filtered" in self._visible_layers)
+        self.filtered_layer_check.toggled.connect(
+            lambda checked: self._on_layer_check_toggled("filtered", checked)
+        )
+        self._layer_checks: dict[str, QCheckBox] = {
+            "raw_arrival": self.raw_layer_check,
+            "unfiltered_grid": self.grid_layer_check,
+            "filtered": self.filtered_layer_check,
+        }
+        self._refresh_layer_check_styles()
 
         self.window_combo = QComboBox(self)
         self.window_combo.setAccessibleName("波形时间窗")
@@ -365,10 +445,12 @@ class EmgWaveformMonitor(QWidget):
         controls = QHBoxLayout()
         controls.setContentsMargins(0, 0, 0, 4)
         controls.setSpacing(6)
-        display_lbl = QLabel("显示", self)
+        display_lbl = QLabel("图层", self)
         display_lbl.setProperty("role", "caption")
         controls.addWidget(display_lbl)
-        controls.addWidget(self.mode_combo)
+        controls.addWidget(self.raw_layer_check)
+        controls.addWidget(self.grid_layer_check)
+        controls.addWidget(self.filtered_layer_check)
         controls.addWidget(self.window_combo)
         scale_lbl = QLabel("幅度", self)
         scale_lbl.setProperty("role", "caption")
@@ -479,6 +561,8 @@ class EmgWaveformMonitor(QWidget):
 
     def _attach_history(self) -> None:
         self.model.appended.connect(self._history_appended)
+        self.model.raw_appended.connect(self._history_raw_appended)
+        self.model.std_cleared.connect(self._history_std_cleared)
         self.model.cleared.connect(self._history_cleared)
         self.model.sample_rate_changed.connect(self._history_sample_rate_changed)
         self._model_attached = True
@@ -490,6 +574,8 @@ class EmgWaveformMonitor(QWidget):
         self._model_attached = False
         for signal, slot in (
             (self.model.appended, self._history_appended),
+            (self.model.raw_appended, self._history_raw_appended),
+            (self.model.std_cleared, self._history_std_cleared),
             (self.model.cleared, self._history_cleared),
             (self.model.sample_rate_changed, self._history_sample_rate_changed),
         ):
@@ -502,8 +588,22 @@ class EmgWaveformMonitor(QWidget):
         return self._display_mode
 
     @property
+    def visible_layers(self) -> tuple[str, ...]:
+        return self._visible_layers
+
+    @property
+    def is_preprocessing_disabled(self) -> bool:
+        if self._preprocessing_enabled is False:
+            return True
+        return self.model.last_std_has_filtered is False
+
+    @property
+    def stream_status_badge_text(self) -> str:
+        return self._stream_status_badge
+
+    @property
     def sample_count(self) -> int:
-        return self._count
+        return self.model.total_sample_count
 
     @property
     def focused_channel(self) -> int | None:
@@ -535,9 +635,156 @@ class EmgWaveformMonitor(QWidget):
 
     @property
     def current_unit(self) -> str:
-        if self._display_mode == "filtered" and self._signal_normalized:
+        eff = self._effective_layers()
+        normalized = self._signal_normalized or self.model.output_unit == "dimensionless"
+        if eff == ("filtered",) and not self.is_preprocessing_disabled and normalized:
             return "归一化"
         return "µV"
+
+    def _layer_color(self, layer: str) -> QColor:
+        palette = _LAYER_COLORS_DARK if self._theme == "dark" else _LAYER_COLORS_LIGHT
+        return QColor(palette[layer])
+
+    def _refresh_layer_check_styles(self) -> None:
+        palette = _LAYER_COLORS_DARK if self._theme == "dark" else _LAYER_COLORS_LIGHT
+        for layer, cb in self._layer_checks.items():
+            color = palette[layer]
+            cb.setStyleSheet(
+                f"QCheckBox {{ color: {color}; font-weight: 600; }}"
+                f"QCheckBox::indicator:checked {{ background-color: {color}; "
+                f"border: 1px solid {color}; }}"
+            )
+
+    def _effective_layers(self) -> tuple[str, ...]:
+        layers = self._visible_layers
+        if (
+            self._legacy_raw_mode
+            and layers == ("raw_arrival",)
+            and self.model._has_dedicated_std
+            and not self.model._has_dedicated_raw
+        ):
+            # Legacy callers using set_display_mode("raw") with EmgStandardizedBatch only.
+            return ("unfiltered_grid",)
+        if (
+            not self.model._has_dedicated_raw
+            and "raw_arrival" in layers
+            and "filtered" in layers
+        ):
+            # Legacy single-stream callers push only EmgBatch into the primary ring;
+            # do not duplicate model.raw as raw_arrival when filtered is also checked.
+            return tuple(layer for layer in layers if layer != "raw_arrival")
+        return layers
+
+    def is_layer_visible(self, layer: str) -> bool:
+        if layer not in WAVEFORM_LAYERS:
+            raise ValueError(f"Unknown waveform layer {layer!r}; expected one of {WAVEFORM_LAYERS}")
+        return layer in self._visible_layers
+
+    def set_layer_visible(self, layer: str, enabled: bool) -> None:
+        if layer not in WAVEFORM_LAYERS:
+            raise ValueError(f"Unknown waveform layer {layer!r}; expected one of {WAVEFORM_LAYERS}")
+        current = set(self._visible_layers)
+        if enabled:
+            current.add(layer)
+        else:
+            current.discard(layer)
+        self.set_visible_layers([item for item in WAVEFORM_LAYERS if item in current])
+
+    def set_visible_layers(self, layers: Sequence[str]) -> None:
+        ordered = tuple(layer for layer in WAVEFORM_LAYERS if layer in set(layers))
+        invalid = [layer for layer in layers if layer not in WAVEFORM_LAYERS]
+        if invalid:
+            raise ValueError(
+                f"Unknown waveform layer(s) {invalid!r}; expected subset of {WAVEFORM_LAYERS}"
+            )
+        if ordered == self._visible_layers:
+            return
+        self._legacy_raw_mode = False
+        self._visible_layers = ordered
+        self._display_mode = "filtered" if "filtered" in ordered else "raw"
+        for layer, cb in self._layer_checks.items():
+            should_check = layer in ordered
+            if cb.isChecked() != should_check:
+                with QSignalBlocker(cb):
+                    cb.setChecked(should_check)
+        combo_idx = self.mode_combo.findData(self._display_mode)
+        if combo_idx >= 0 and self.mode_combo.currentIndex() != combo_idx:
+            with QSignalBlocker(self.mode_combo):
+                self.mode_combo.setCurrentIndex(combo_idx)
+        self._last_y_bounds.clear()
+        if self.sample_count > 0:
+            self.display_y_bounds()
+        self._refresh_processing_label()
+        self._refresh_meta_labels()
+        self._request_repaint()
+        self.layers_changed.emit(self._visible_layers)
+
+    def _on_layer_check_toggled(self, layer: str, checked: bool) -> None:
+        self.set_layer_visible(layer, checked)
+
+    def set_refresh_hz(self, refresh_hz: int) -> None:
+        hz = int(refresh_hz)
+        if not 1 <= hz <= 240:
+            raise ValueError("refresh_hz must be between 1 and 240")
+        if hz == self.refresh_hz:
+            return
+        self.refresh_hz = hz
+        self._timer.setInterval(max(1, round(1000 / self.refresh_hz)))
+        self.refresh_hz_changed.emit(self.refresh_hz)
+
+    def set_preprocessing_enabled(self, enabled: bool | None) -> None:
+        new_val = None if enabled is None else bool(enabled)
+        if new_val == self._preprocessing_enabled:
+            return
+        self._preprocessing_enabled = new_val
+        self._last_y_bounds.clear()
+        self._refresh_processing_label()
+        self._refresh_meta_labels()
+        self._request_repaint()
+        if new_val is not None:
+            self.preprocessing_enabled_changed.emit(new_val)
+
+    def set_catching_up(self, active: bool, *, now_ns: int | None = None) -> None:
+        self._manual_catching_up = bool(active)
+        if not active:
+            self._catchup_until_ns = 0
+        self.refresh_stream_status(now_ns=now_ns)
+
+    def note_shm_snapshot(
+        self, snapshot: EmgWaveformDualSnapshot, *, now_ns: int | None = None,
+    ) -> None:
+        now = host_monotonic_ns() if now_ns is None else int(now_ns)
+        if snapshot.has_data:
+            self._last_data_arrival_ns = now
+            self._stall_ms = 0
+        if snapshot.has_catchup_pressure:
+            self._catchup_until_ns = max(self._catchup_until_ns, now + _CATCHUP_HOLD_NS)
+        self.refresh_stream_status(now_ns=now)
+
+    def refresh_stream_status(self, *, now_ns: int | None = None) -> str:
+        now = host_monotonic_ns() if now_ns is None else int(now_ns)
+        active_stream = self._acquisition_active or self._preview_active
+        stall_ms = 0
+        if active_stream and self._last_data_arrival_ns is not None:
+            elapsed_ms = (now - self._last_data_arrival_ns) / 1_000_000.0
+            if elapsed_ms >= self._stall_threshold_ms:
+                stall_ms = int(round(elapsed_ms))
+        catching = self._manual_catching_up or (now < self._catchup_until_ns)
+        if stall_ms > 0 and catching:
+            badge = f"已停更 {stall_ms} ms · 追赶中"
+        elif stall_ms > 0:
+            badge = f"已停更 {stall_ms} ms"
+        elif catching:
+            badge = "追赶中"
+        else:
+            badge = ""
+        changed = (badge != self._stream_status_badge) or (stall_ms != self._stall_ms)
+        self._stall_ms = stall_ms
+        self._stream_status_badge = badge
+        if changed:
+            self._meta_dirty = True
+            self._request_repaint()
+        return badge
 
     def set_signal_normalized(self, normalized: bool) -> None:
         normalized = bool(normalized)
@@ -560,20 +807,35 @@ class EmgWaveformMonitor(QWidget):
         self.processing_changed.emit(self._rectify_mode, self._signal_normalized)
 
     def _refresh_processing_label(self) -> None:
-        name = {"none": "滤波波形", "full_wave": "全波整流", "rms": "RMS 波形"}[
+        name = {"none": "最终滤波输出", "full_wave": "全波整流输出", "rms": "RMS 输出"}[
             self._rectify_mode
         ]
         self.mode_combo.setItemText(self.mode_combo.findData("filtered"), name)
-        if self._display_mode == "raw":
-            text = "原始波形：未滤波、未整流。"
+        self.filtered_layer_check.setText(name)
+        parts: list[str] = []
+        if "raw_arrival" in self._visible_layers:
+            parts.append("原始到包（µV，真实到包空洞留白）")
+        if "unfiltered_grid" in self._visible_layers:
+            parts.append("未滤波网格（µV）")
+        if "filtered" in self._visible_layers:
+            if self.is_preprocessing_disabled:
+                parts.append("预处理已停用（未生成滤波输出）")
+            else:
+                filt_desc = {
+                    "none": "最终滤波输出：保留正负值",
+                    "full_wave": "全波整流：取绝对值，负半波翻至零线上方",
+                    "rms": "RMS：显示窗口均方根，为非负幅值",
+                }[self._rectify_mode]
+                if self._signal_normalized or self.model.output_unit == "dimensionless":
+                    filt_desc += "（无量纲归一化）"
+                else:
+                    filt_desc += "（µV）"
+                parts.append(filt_desc)
+        if not parts:
+            text = "未勾选任何波形图层；请在上方勾选“原始到包”“未滤波网格”或“最终滤波输出”。"
         else:
-            text = {
-                "none": "滤波波形：未整流，保留正负值。",
-                "full_wave": "全波整流：取绝对值，负半波翻至零线上方。",
-                "rms": "RMS：显示窗口均方根，为非负幅值。",
-            }[self._rectify_mode]
-            if self._signal_normalized:
-                text += " 后续已归一化，最终正负与尺度取决于归一化方式。"
+            text = " · ".join(parts)
+        self._last_reported_preproc_disabled = self.is_preprocessing_disabled
         self.processing_label.setText(text)
         self.mode_combo.setToolTip(text)
 
@@ -692,20 +954,21 @@ class EmgWaveformMonitor(QWidget):
         return result
 
     def _max_pan_offset(self, visible_count: int | None = None) -> int:
+        total = self.sample_count
         vis = self._visible_count() if visible_count is None else visible_count
-        if self._scrub_active and self._view_seconds is None and self._count > 1:
-            min_keep = min(self._count, max(16, self._count // 4))
-            return max(0, self._count - min_keep)
-        return max(0, self._count - vis)
+        if self._scrub_active and self._view_seconds is None and total > 1:
+            min_keep = min(total, max(16, total // 4))
+            return max(0, total - min_keep)
+        return max(0, total - vis)
 
     def _clamped_pan_offset(self, visible_count: int | None = None) -> int:
         return min(max(0, self._pan_offset_samples), self._max_pan_offset(visible_count))
 
     def begin_scrub(self, cursor_frac: float | None = None) -> None:
         """Freeze the inspected moment while the left mouse button is held down."""
-        if self._count <= 0:
+        if self.sample_count <= 0:
             return
-        if self._view_seconds is None and self._count < self.capacity:
+        if self._view_seconds is None and self.sample_count < self.capacity:
             self._scrub_window_samples = self._visible_count()
         if cursor_frac is not None:
             self._scrub_cursor_frac = min(1.0, max(0.0, float(cursor_frac)))
@@ -806,15 +1069,25 @@ class EmgWaveformMonitor(QWidget):
         if mode not in {"raw", "filtered"}:
             raise ValueError("display mode must be 'raw' or 'filtered'")
         self._display_mode = mode
+        self._legacy_raw_mode = mode == "raw"
+        target_layers = ("raw_arrival",) if mode == "raw" else ("filtered",)
+        self._visible_layers = target_layers
+        for layer, cb in self._layer_checks.items():
+            should_check = layer in target_layers
+            if cb.isChecked() != should_check:
+                with QSignalBlocker(cb):
+                    cb.setChecked(should_check)
         index = self.mode_combo.findData(mode)
         if index >= 0 and self.mode_combo.currentIndex() != index:
             with QSignalBlocker(self.mode_combo):
                 self.mode_combo.setCurrentIndex(index)
         self._last_y_bounds.clear()
-        if self._count > 0:
+        if self.sample_count > 0:
             self.display_y_bounds()
+        self._refresh_processing_label()
         self._refresh_meta_labels()
         self._request_repaint()
+        self.layers_changed.emit(self._visible_layers)
 
     def set_view_seconds(self, seconds: float | None) -> None:
         if seconds is None or float(seconds) >= self.history_seconds - 1e-6:
@@ -933,12 +1206,19 @@ class EmgWaveformMonitor(QWidget):
             self._attach_history()
             self.start()
         self._has_received_data = source._has_received_data
+        self._last_data_arrival_ns = source._last_data_arrival_ns
+        self._stall_ms = source._stall_ms
+        self._catchup_until_ns = source._catchup_until_ns
+        self._manual_catching_up = source._manual_catching_up
+        self._stream_status_badge = source._stream_status_badge
         self.set_theme(source._theme)
+        self.set_refresh_hz(source.refresh_hz)
+        self.set_preprocessing_enabled(source._preprocessing_enabled)
         self.set_signal_normalized(source._signal_normalized)
         self.set_rectify_mode(source._rectify_mode)
         self.set_acquisition_active(source._acquisition_active)
         self.set_preview_active(source._preview_active)
-        self.set_display_mode(source._display_mode)
+        self.set_visible_layers(source._visible_layers)
         self.set_view_seconds(source._view_seconds)
         self.set_fixed_scale(source._fixed_scale)
         self.set_compare_layout(source._compare_layout)
@@ -949,13 +1229,7 @@ class EmgWaveformMonitor(QWidget):
         self._request_repaint()
 
     def _mode_changed(self, index: int) -> None:
-        self._display_mode = str(self.mode_combo.itemData(index))
-        self._last_y_bounds.clear()
-        if self._count > 0:
-            self.display_y_bounds()
-        self._refresh_processing_label()
-        self._refresh_meta_labels()
-        self._request_repaint()
+        self.set_display_mode(str(self.mode_combo.itemData(index)))
 
     def _window_changed(self, index: int) -> None:
         self.set_view_seconds(self.window_combo.itemData(index))
@@ -966,6 +1240,22 @@ class EmgWaveformMonitor(QWidget):
     def _channel_changed(self, index: int) -> None:
         self.set_focused_channel(self.channel_combo.itemData(index))
 
+    def append_raw_batch(
+        self, batch: EmgBatch, *, sample_rate_hz: int | None = None,
+    ) -> None:
+        """Write real arrived raw samples to shared model's independent raw_arrival ring."""
+        if not self._owns_model_writes:
+            raise RuntimeError("append to the source monitor, not a shared observer")
+        self.model.append_raw_batch(batch, sample_rate_hz=sample_rate_hz)
+
+    def append_std_batch(
+        self, batch: EmgStandardizedBatch, *, warmup_samples: int = 0,
+    ) -> None:
+        """Write standardized grid & filtered rows to shared model's std ring."""
+        if not self._owns_model_writes:
+            raise RuntimeError("append to the source monitor, not a shared observer")
+        self.model.append_std_batch(batch, warmup_samples=warmup_samples)
+
     def append_batch(
         self, batch: EmgBatch | EmgStandardizedBatch, *, warmup_samples: int = 0,
     ) -> None:
@@ -974,16 +1264,44 @@ class EmgWaveformMonitor(QWidget):
             raise RuntimeError("append to the source monitor, not a shared observer")
         self.model.append_batch(batch, warmup_samples=warmup_samples)
 
+    @Slot(object)
+    def _history_raw_appended(self, batch: EmgBatch) -> None:
+        self._has_received_data = True
+        self._last_data_arrival_ns = host_monotonic_ns()
+        self._stall_ms = 0
+        if self._scrub_active and not self.model._has_dedicated_std:
+            size = min(batch.sample_count, self.model.raw_arrival_capacity)
+            self._pan_offset_samples = min(
+                self._max_pan_offset(), self._pan_offset_samples + size
+            )
+        self._meta_dirty = True
+        self._request_repaint()
+
+    @Slot()
+    def _history_std_cleared(self) -> None:
+        self._last_scale_value = 0.0
+        self._last_y_bounds.clear()
+        self._last_bounds_symmetric = True
+        self._refresh_processing_label()
+        self._meta_dirty = True
+        self._request_repaint()
+
     @Slot(object, int)
     def _history_appended(
         self, batch: EmgBatch | EmgStandardizedBatch, warmup_samples: int,
     ) -> None:
         self._has_received_data = True
+        self._last_data_arrival_ns = host_monotonic_ns()
+        self._stall_ms = 0
         size = min(batch.sample_count, self.capacity)
         if self._scrub_active:
             self._pan_offset_samples = min(
                 self._max_pan_offset(), self._pan_offset_samples + size
             )
+        disabled_now = self.is_preprocessing_disabled
+        if disabled_now != self._last_reported_preproc_disabled:
+            self._last_reported_preproc_disabled = disabled_now
+            self._refresh_processing_label()
         self._meta_dirty = True
         self._request_repaint()
         self.batch_appended.emit(batch, int(warmup_samples))
@@ -994,6 +1312,11 @@ class EmgWaveformMonitor(QWidget):
     @Slot()
     def _history_cleared(self) -> None:
         self._has_received_data = False
+        self._last_data_arrival_ns = None
+        self._stall_ms = 0
+        self._catchup_until_ns = 0
+        self._manual_catching_up = False
+        self._stream_status_badge = ""
         self._last_scale_value = 0.0
         self._last_y_bounds.clear()
         self._last_bounds_symmetric = True
@@ -1002,6 +1325,7 @@ class EmgWaveformMonitor(QWidget):
         self._pan_offset_samples = 0
         self._scrub_window_samples = None
         self._scrub_cursor_frac = None
+        self._refresh_processing_label()
         self._request_repaint()
         self._refresh_meta_labels()
         if was_scrubbing:
@@ -1011,22 +1335,41 @@ class EmgWaveformMonitor(QWidget):
     def _refresh_meta_labels(self) -> None:
         # Never called from paint: explicit controls refresh immediately, batches at 12.5Hz.
         self._meta_dirty = False
-        if self._count:
+        self._refresh_processing_label()
+        total_samples = self.sample_count
+        if total_samples:
             self.display_y_bounds()
-        if not self._count:
-            self.sample_label.setText("等待 EMG 数据")
+        if not total_samples:
+            base_msg = "等待 EMG 数据"
+            if self._stream_status_badge:
+                base_msg = f"{base_msg} · {self._stream_status_badge}"
+            self.sample_label.setText(base_msg)
             self.scale_label.setText(f"单位 {self.current_unit}")
             return
-        visible = self._visible_count()
+        rate = self.sample_rate_hz if self._count > 0 else self.model.raw_sample_rate_hz
+        visible = self._visible_count() if self._count > 0 else (
+            min(
+                self.model.raw_arrival_count,
+                max(1, round(rate * self._view_seconds)),
+            )
+            if self._view_seconds is not None
+            else self.model.raw_arrival_count
+        )
         offset = self._clamped_pan_offset(visible)
-        duration_s = visible / max(1, self.sample_rate_hz)
+        bounds = self.visible_time_bounds()
+        duration_s = (
+            max(0.001, bounds[1] - bounds[0])
+            if bounds is not None
+            else visible / max(1, rate)
+        )
         dur_text = _format_duration_compact(duration_s)
+        status_suffix = f" · {self._stream_status_badge}" if self._stream_status_badge else ""
         if self._scrub_active or offset > 0:
-            right_s = offset / max(1, self.sample_rate_hz)
-            left_s = (offset + visible) / max(1, self.sample_rate_hz)
+            right_s = offset / max(1, rate)
+            left_s = right_s + duration_s
             self.sample_label.setText(
-                f"冻结回看 · {self.sample_rate_hz} Hz · "
-                f"-{left_s:.2f}~-{right_s:.2f} s ({visible:,} / {self._count:,} 样本)"
+                f"冻结回看 · {rate} Hz · "
+                f"-{left_s:.2f}~-{right_s:.2f} s ({visible:,} / {total_samples:,} 样本)"
                 " · 松开恢复最新"
             )
         else:
@@ -1035,14 +1378,14 @@ class EmgWaveformMonitor(QWidget):
                 if self._acquisition_active
                 else ("实时预览" if self._preview_active else "末段")
             )
-            if visible < self._count:
+            if visible < total_samples:
                 self.sample_label.setText(
-                    f"{state} · {self.sample_rate_hz} Hz · 最近 {dur_text} "
-                    f"({visible:,} / {self._count:,} 样本)"
+                    f"{state} · {rate} Hz · 最近 {dur_text} "
+                    f"({visible:,} / {total_samples:,} 样本){status_suffix}"
                 )
             else:
                 self.sample_label.setText(
-                    f"{state} · {self.sample_rate_hz} Hz · {dur_text} ({self._count:,} 样本)"
+                    f"{state} · {rate} Hz · {dur_text} ({total_samples:,} 样本){status_suffix}"
                 )
         channels = self._channels_to_draw()
         if self._focused_channel is not None:
@@ -1078,11 +1421,13 @@ class EmgWaveformMonitor(QWidget):
         return self.model.ordered_indices()
 
     def _visible_count(self) -> int:
+        total = self.sample_count
+        rate = self.sample_rate_hz if self._count > 0 else self.model.raw_sample_rate_hz
         if self._view_seconds is None:
             if self._scrub_active and self._scrub_window_samples is not None:
-                return min(self._count, max(1, self._scrub_window_samples))
-            return self._count
-        return min(self._count, max(1, round(self.sample_rate_hz * self._view_seconds)))
+                return min(total, max(1, self._scrub_window_samples))
+            return total
+        return min(total, max(1, round(rate * self._view_seconds)))
 
     def _visible_indices(self) -> np.ndarray:
         ordered = self._ordered_indices()
@@ -1183,19 +1528,76 @@ class EmgWaveformMonitor(QWidget):
         rep_scale = 0.5 * (shared[1] - shared[0]) if not shared[3] else shared[1]
         return {ch: shared for ch in channels_to_draw}, rep_scale
 
+    def visible_time_bounds(self) -> tuple[float, float] | None:
+        """Return active true-timeline window `(t_start, t_end)` across visible layers."""
+        eff_layers = self._effective_layers()
+        bounds = self.model.time_bounds(eff_layers if eff_layers else None)
+        if bounds is None:
+            return None
+        t_min, t_max = bounds
+        rate = max(1, self.sample_rate_hz if self._count > 0 else self.model.raw_sample_rate_hz)
+        offset_s = self._clamped_pan_offset() / rate
+        t_end = t_max - offset_s
+        if self._view_seconds is not None:
+            span_s = max(1.0 / rate, float(self._view_seconds))
+        elif self._scrub_active and self._scrub_window_samples is not None:
+            span_s = max(1.0 / rate, self._scrub_window_samples / rate)
+        else:
+            span_s = min(self.history_seconds, max(1.0 / rate, t_max - t_min))
+        return (t_end - span_s, t_end)
+
+    def layer_envelopes(
+        self, width: int, *, channels: Sequence[int] | None = None,
+    ) -> dict[str, TimeAxisLayerEnvelope]:
+        """Return immutable true-timeline envelopes for each active display layer."""
+        eff_layers = self._effective_layers()
+        if not eff_layers:
+            return {}
+        bounds = self.visible_time_bounds()
+        if bounds is None:
+            return {}
+        t0, t1 = bounds
+        result: dict[str, TimeAxisLayerEnvelope] = {}
+        for layer in eff_layers:
+            if layer == "filtered" and self.is_preprocessing_disabled:
+                continue
+            result[layer] = self.model.decimator.layer_envelope(
+                layer, t0, t1, width, channels,
+            )
+        return result
+
+    def _combine_layer_extrema(
+        self,
+        envelopes: dict[str, TimeAxisLayerEnvelope],
+        channels_to_draw: list[int],
+    ) -> tuple[np.ndarray, np.ndarray]:
+        mins: list[np.ndarray] = []
+        maxs: list[np.ndarray] = []
+        for env in envelopes.values():
+            if env.minima.size:
+                mins.append(env.minima)
+                maxs.append(env.maxima)
+        if not mins:
+            empty = np.empty((0, self.channels), dtype=np.float64)
+            return empty, empty
+        if len(mins) == 1:
+            return mins[0], maxs[0]
+        return np.vstack(mins), np.vstack(maxs)
+
     def display_y_bounds(self, channel: int | None = None) -> tuple[float, float]:
         """Return currently active vertical bounds `(y_low, y_high)` for a channel."""
         channels_to_draw = self._channels_to_draw()
         ch = channels_to_draw[0] if channel is None else int(channel)
-        if not self._count:
+        if not self.sample_count:
             scale = self._fixed_scale if self._fixed_scale is not None else 1.0
             return (-scale, scale)
         _x0, _y0, plot_w, _h = self._plot_geometry(
             max(160, self.canvas.width()), max(160, self.canvas.height())
         )
         requested = channels_to_draw if ch in channels_to_draw else [*channels_to_draw, ch]
-        minima, maxima, _gaps, _warmup = self.envelope(int(plot_w), channels=requested)
-        if not minima.size:
+        envelopes = self.layer_envelopes(int(plot_w), channels=requested)
+        minima, maxima = self._combine_layer_extrema(envelopes, channels_to_draw)
+        if not minima.size or not (np.isfinite(minima).any() or np.isfinite(maxima).any()):
             scale = self._fixed_scale if self._fixed_scale is not None else 1.0
             return (-scale, scale)
         bounds_map, rep_scale = self._compute_layout_bounds(minima, maxima, channels_to_draw)
@@ -1212,7 +1614,7 @@ class EmgWaveformMonitor(QWidget):
         self, width: int, *, channels: Sequence[int] | None = None,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Return immutable peak envelopes; omitted channels preserve the legacy full view."""
-        keep = self._visible_count()
+        keep = self._visible_count() if self._count > 0 else 0
         end = max(0, self._count - self._clamped_pan_offset(keep))
         start = max(0, end - keep)
         return self.model.decimator.envelope(start, end, width, self._display_mode, channels)
@@ -1229,6 +1631,7 @@ class EmgWaveformMonitor(QWidget):
 
     def set_theme(self, theme: str) -> None:
         self._theme = "dark" if theme == "dark" else "light"
+        self._refresh_layer_check_styles()
         self._request_repaint()
 
     def _theme_tokens(self) -> dict[str, str]:
@@ -1340,6 +1743,186 @@ class EmgWaveformMonitor(QWidget):
             for bin_index in np.flatnonzero(gaps):
                 gx = plot_x0 + bin_index * plot_w / bins
                 painter.drawLine(QPointF(gx, top + 1), QPointF(gx, bottom - 1))
+
+    def _draw_time_layer_markers(
+        self,
+        painter: QPainter,
+        plot_x0: float,
+        plot_w: float,
+        top: float,
+        bottom: float,
+        env: TimeAxisLayerEnvelope,
+        warning_color: QColor,
+    ) -> None:
+        if not env.point_count:
+            return
+        if env.layer == "filtered" and env.warmup_bins.any():
+            marker = QColor(warning_color)
+            marker.setAlpha(150)
+            painter.setPen(_pen(marker, 2.5))
+            half_w = 0.5 * env.bin_width_frac * plot_w
+            for idx in np.flatnonzero(env.warmup_bins):
+                cx = plot_x0 + float(env.x_frac[idx]) * plot_w
+                x0 = max(plot_x0, cx - half_w)
+                x1 = min(plot_x0 + plot_w, cx + half_w)
+                painter.drawLine(QPointF(x0, top + 3), QPointF(max(x0 + 1.0, x1), top + 3))
+        if env.gaps.any():
+            painter.setPen(_pen(warning_color, 1.0, Qt.PenStyle.DashLine))
+            half_w = 0.5 * env.bin_width_frac * plot_w if env.is_binned else 0.0
+            for idx in np.flatnonzero(env.gaps):
+                gx = max(plot_x0, plot_x0 + float(env.x_frac[idx]) * plot_w - half_w)
+                painter.drawLine(QPointF(gx, top + 1), QPointF(gx, bottom - 1))
+
+    def _draw_time_layer_trace(
+        self,
+        painter: QPainter,
+        plot_x0: float,
+        plot_w: float,
+        env: TimeAxisLayerEnvelope,
+        channel: int,
+        center: float,
+        half_height: float,
+        y_low: float,
+        y_high: float,
+        wave: QColor,
+        *,
+        smooth: bool,
+        fill_alpha: int,
+        pen_width: float | None = None,
+        pen_style: Qt.PenStyle = Qt.PenStyle.SolidLine,
+    ) -> None:
+        if not env.point_count:
+            return
+        ch_min = env.minima[:, channel]
+        ch_max = env.maxima[:, channel]
+        valid = np.isfinite(ch_min) & np.isfinite(ch_max)
+        valid_indices = np.flatnonzero(valid)
+        if not valid_indices.size:
+            return
+        y_mid_val = 0.5 * (y_low + y_high)
+        y_half_val = max(1e-9, 0.5 * (y_high - y_low))
+        split_points = (
+            np.flatnonzero((np.diff(valid_indices) != 1) | env.gaps[valid_indices[1:]]) + 1
+        )
+        px_per_bin = max(0.5, env.bin_width_frac * plot_w) if env.bin_width_frac > 0 else (
+            plot_w / max(1, env.point_count)
+        )
+        for segment in np.split(valid_indices, split_points):
+            if not segment.size:
+                continue
+            x_coords = plot_x0 + env.x_frac[segment] * plot_w
+            max_norm = np.clip((ch_max[segment] - y_mid_val) / y_half_val, -1.0, 1.0)
+            min_norm = np.clip((ch_min[segment] - y_mid_val) / y_half_val, -1.0, 1.0)
+            y_max = center - max_norm * half_height
+            y_min = center - min_norm * half_height
+            if smooth:
+                is_single_sample_bins = bool(np.allclose(y_max, y_min, atol=1e-6))
+                for first, last in _raster_trace_parts(
+                    painter, x_coords, dense=px_per_bin < 2.0,
+                    y=center - half_height - 3, height=2 * half_height + 6,
+                ):
+                    part_x = x_coords[first:last]
+                    top_part = _point_polygon(part_x, y_max[first:last])
+                    bot_part = top_part if is_single_sample_bins else _point_polygon(
+                        part_x, y_min[first:last],
+                    )
+                    if not is_single_sample_bins and fill_alpha > 0:
+                        fill = QColor(wave)
+                        fill.setAlpha(fill_alpha)
+                        painter.setPen(Qt.PenStyle.NoPen)
+                        painter.setBrush(fill)
+                        painter.drawPolygon(_point_polygon(
+                            np.concatenate((part_x, part_x[::-1])),
+                            np.concatenate((y_max[first:last], y_min[first:last][::-1])),
+                        ))
+                    if px_per_bin >= 2.0:
+                        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                    width_val = (
+                        pen_width
+                        if pen_width is not None
+                        else (1.45 if px_per_bin >= 2.0 else 1.15)
+                    )
+                    painter.setPen(_pen(wave, width_val, pen_style))
+                    painter.setBrush(Qt.BrushStyle.NoBrush)
+                    if len(top_part) == 1:
+                        if is_single_sample_bins:
+                            painter.drawEllipse(top_part[0], 2.0, 2.0)
+                        else:
+                            painter.drawLine(top_part[0], bot_part[0])
+                    elif is_single_sample_bins:
+                        painter.drawPolyline(top_part)
+                    else:
+                        painter.drawPolyline(top_part)
+                        painter.drawPolyline(bot_part)
+                    if is_single_sample_bins and px_per_bin >= 6.0:
+                        painter.setPen(Qt.PenStyle.NoPen)
+                        painter.setBrush(wave)
+                        for pt in top_part:
+                            painter.drawEllipse(pt, 2.2, 2.2)
+                    painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            else:
+                width_val = pen_width if pen_width is not None else 1.15
+                if px_per_bin > 1.5 and bool(np.allclose(y_max, y_min, atol=1e-6)):
+                    painter.setPen(_pen(wave, width_val, pen_style))
+                    if len(x_coords) == 1:
+                        painter.drawLine(
+                            QPointF(x_coords[0], y_max[0] - 1.5),
+                            QPointF(x_coords[0], y_max[0] + 1.5),
+                        )
+                    else:
+                        painter.drawPolyline(_point_polygon(x_coords, y_max))
+                else:
+                    hi = y_max.copy()
+                    lo = y_min.copy()
+                    if hi.size > 1:
+                        hi[1:] = np.minimum(hi[1:], y_min[:-1])
+                        lo[1:] = np.maximum(lo[1:], y_max[:-1])
+                    lo = np.maximum(lo, hi + 0.6)
+                    stroke_w = pen_width if pen_width is not None else 1.0
+                    painter.setPen(_pen(wave, stroke_w, pen_style))
+                    points = _point_polygon(
+                        np.repeat(x_coords, 2),
+                        np.column_stack((hi, lo)).reshape(-1),
+                    )
+                    painter.drawLines(points.data(), len(points) // 2)
+
+    def _draw_stream_status_overlay(
+        self,
+        painter: QPainter,
+        plot_x0: float,
+        plot_y0: float,
+        plot_w: float,
+        surface: QColor,
+        warning_color: QColor,
+        text_color: QColor,
+    ) -> None:
+        badges: list[tuple[str, QColor]] = []
+        if "filtered" in self._visible_layers and self.is_preprocessing_disabled:
+            badges.append(("预处理已停用", warning_color))
+        if self._stream_status_badge:
+            badges.append((self._stream_status_badge, warning_color))
+        if not badges or plot_w < 120.0:
+            return
+        font = self._renderer.text_font(9, True)
+        painter.setFont(font)
+        right_edge = plot_x0 + plot_w - 8.0
+        top_y = plot_y0 + (30.0 if self.is_scrubbing else 6.0)
+        fm = painter.fontMetrics()
+        for text, border_col in badges:
+            pill_w = min(plot_w - 16.0, float(fm.horizontalAdvance(text) + 18))
+            rect = QRectF(right_edge - pill_w, top_y, pill_w, 20.0)
+            bg = QColor(surface)
+            bg.setAlpha(232)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+            painter.setPen(_pen(border_col, 1.0))
+            painter.setBrush(bg)
+            painter.drawRoundedRect(rect, 5, 5)
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+            painter.setPen(text_color)
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, text)
+            right_edge -= pill_w + 6.0
+            if right_edge - plot_x0 < 80.0:
+                break
 
     def _draw_channel_trace(
         self,
@@ -1989,6 +2572,7 @@ class _WaveformCanvas(QWidget):
         self.monitor._draw(painter, self.width(), self.height())
         painter.end()
         self.monitor.last_paint_duration_ms = (time.perf_counter_ns() - start_ns) / 1_000_000
+        self.monitor.last_paint_completed_mono_ns = host_monotonic_ns()
         self.monitor.last_paint_sample_count = self.monitor.sample_count
         self.monitor.painted_frames += 1
 

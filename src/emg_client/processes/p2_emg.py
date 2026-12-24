@@ -767,12 +767,22 @@ class P2EmgRuntime:
         payload["pending_micro_batch_samples"] = self._micro_batcher.sample_count
         if self._waveform is not None:
             payload["waveform_transport"] = {
-                "kind": "shared_memory", "name": self._waveform.spec.name,
+                "kind": "shared_memory",
+                "version": 3,
+                "name": self._waveform.spec.name,
                 "capacity_samples": self._waveform.spec.capacity,
+                "raw_capacity_samples": self._waveform.spec.effective_raw_capacity,
+                "std_capacity_samples": self._waveform.spec.effective_std_capacity,
                 "size_bytes": self._waveform.size_bytes,
                 "produced_samples": self._waveform.produced_samples,
                 "published_samples": self._waveform.published_samples,
                 "contention_dropped_samples": self._waveform.contention_dropped_samples,
+                "raw_produced_samples": self._waveform.raw_produced_samples,
+                "raw_published_samples": self._waveform.raw_published_samples,
+                "raw_contention_dropped_samples": self._waveform.raw_contention_dropped_samples,
+                "std_produced_samples": self._waveform.std_produced_samples,
+                "std_published_samples": self._waveform.std_published_samples,
+                "std_contention_dropped_samples": self._waveform.std_contention_dropped_samples,
             }
         return payload
 
@@ -831,7 +841,7 @@ class P2EmgRuntime:
                     counter.record_put_drop(size)
 
         if standard is not None and self._waveform is not None:
-            if self._waveform.publish(standard):
+            if self._waveform.publish_std(standard):
                 self.gui_accounting.record_put_success(1)
             else:
                 self.gui_accounting.record_put_drop(1)
@@ -844,6 +854,11 @@ class P2EmgRuntime:
         record_to_storage: bool | None = None,
     ) -> None:
         to_storage = self._session_active if record_to_storage is None else bool(record_to_storage)
+        if raw is not None and raw.sample_count and self._waveform is not None:
+            if self._waveform.publish_raw(raw, sample_rate_hz=self._source.sample_rate_hz):
+                self.gui_accounting.record_put_success(1)
+            else:
+                self.gui_accounting.record_put_drop(1)
         intervals = self._recording.take_raw_quality_intervals()
         slot_gaps = self._recording.take_slot_gap_intervals()
         if output is not None:
@@ -1191,6 +1206,8 @@ class P2EmgRuntime:
         *,
         target_pipeline: EmgPipelineConfig | None = None,
         reset_waveform: bool = False,
+        reset_raw_waveform: bool | None = None,
+        reset_reorder: bool = True,
     ) -> None:
         capture = replace(self._config.emg, sample_rate_hz=self._source.sample_rate_hz)
         capture.validate()
@@ -1207,35 +1224,46 @@ class P2EmgRuntime:
         self._recording = EmgRecordingStream(
             capture, self._source.sample_rate_hz, self._pipeline,
         )
-        floor = (self._reorder.max_seen_tick if self._reorder_source is self._source
-                 and self._reorder.source_epoch_id == self._source.clock_epoch_id
-                 and self._reorder.sample_rate_hz == capture.sample_rate_hz
-                 and self._reorder.tick_unit == self._source.diagnostics.tick_unit else None)
-        self._reset_reorder(capture, floor)
-        self._preview_start_mono = self._source.clock_mono_ns() / 1e9
+        if reset_reorder:
+            floor = (self._reorder.max_seen_tick if self._reorder_source is self._source
+                     and self._reorder.source_epoch_id == self._source.clock_epoch_id
+                     and self._reorder.sample_rate_hz == capture.sample_rate_hz
+                     and self._reorder.tick_unit == self._source.diagnostics.tick_unit else None)
+            self._reset_reorder(capture, floor)
+            self._preview_start_mono = self._source.clock_mono_ns() / 1e9
         self._last_live_quality_mono = time.monotonic()
         if reset_waveform and self._waveform is not None:
-            self._waveform.reset()
+            reset_raw = reset_waveform if reset_raw_waveform is None else bool(reset_raw_waveform)
+            self._waveform.reset(raw=reset_raw, std=True)
 
     def _start_or_refresh_preview(self, config: EmgConfig) -> None:
         config.validate()
-        self._micro_batcher.clear()
         hardware_same = self._hardware_matches(config)
-        resampler_same = (
-            config.resampler == self._config.emg.resampler
-            and config.rate_window_seconds == self._config.emg.rate_window_seconds
-            and config.reorder_window_seconds == self._config.emg.reorder_window_seconds
+        resampler_changed = config.resampler != self._config.emg.resampler
+        reorder_changed = (
+            config.rate_window_seconds != self._config.emg.rate_window_seconds
+            or config.reorder_window_seconds != self._config.emg.reorder_window_seconds
         )
         if hardware_same and self._source.is_connected and self._source.is_streaming:
             target = EmgPipelineConfig.from_emg_config(config, effective_rate=True)
-            self._config.emg = replace(config)
             self._preview_enabled = True
-            if resampler_same and self._pipeline.config == target:
+            if not resampler_changed and not reorder_changed:
+                self._config.emg = replace(config)
+                if self._pipeline.config != target:
+                    self.flush_pending_samples(record_to_storage=False)
+                    self._pipeline.update_config(target)
                 return
+            self._micro_batcher.clear()
+            self._config.emg = replace(config)
             self._rebuild_preview_stream(
-                target_pipeline=target, reset_waveform=not resampler_same,
+                target_pipeline=target,
+                reset_waveform=True,
+                reset_raw_waveform=reorder_changed,
+                reset_reorder=reorder_changed,
             )
             return
+
+        self._micro_batcher.clear()
 
         self._configure_source(config)
         self._connect_source()
@@ -1941,9 +1969,9 @@ class P2EmgRuntime:
                     and app.emg != self._config.emg
                 ):
                     hardware_changed = not self._hardware_matches(app.emg)
-                    resampler_changed = (
-                        app.emg.resampler != self._config.emg.resampler
-                        or app.emg.rate_window_seconds != self._config.emg.rate_window_seconds
+                    resampler_changed = app.emg.resampler != self._config.emg.resampler
+                    reorder_changed = (
+                        app.emg.rate_window_seconds != self._config.emg.rate_window_seconds
                         or app.emg.reorder_window_seconds != self._config.emg.reorder_window_seconds
                     )
                     if hardware_changed:
@@ -1952,18 +1980,24 @@ class P2EmgRuntime:
                         self._connect_source()
                         self._config = app
                         self._rebuild_preview_stream(
-                            target_pipeline=target_cfg, reset_waveform=True,
+                            target_pipeline=target_cfg,
+                            reset_waveform=True,
+                            reset_raw_waveform=True,
+                            reset_reorder=True,
                         )
                         if not self._source.is_streaming:
                             self._source.start_stream()
                         self._preview_start_mono = self._source.clock_mono_ns() / 1e9
                         self._last_live_quality_mono = time.monotonic()
                         epoch_event: FilterEpochEvent = self._pipeline.epoch_history[-1]
-                    elif resampler_changed:
+                    elif reorder_changed or resampler_changed:
                         self._micro_batcher.clear()
                         self._config = app
                         self._rebuild_preview_stream(
-                            target_pipeline=target_cfg, reset_waveform=True,
+                            target_pipeline=target_cfg,
+                            reset_waveform=True,
+                            reset_raw_waveform=reorder_changed,
+                            reset_reorder=reorder_changed,
                         )
                         epoch_event = self._pipeline.epoch_history[-1]
                     else:

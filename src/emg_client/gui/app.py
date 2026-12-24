@@ -260,6 +260,8 @@ class EmgZoomDialog(QDialog):
         source.processing_changed.connect(self._sync_processing)
         source.acquisition_active_changed.connect(self.monitor.set_acquisition_active)
         source.preview_active_changed.connect(self.monitor.set_preview_active)
+        source.refresh_hz_changed.connect(self.monitor.set_refresh_hz)
+        source.preprocessing_enabled_changed.connect(self.monitor.set_preprocessing_enabled)
 
     def _apply_preset_4ch(self) -> None:
         self.set_compared_channels([0, 1, 2, 3])
@@ -355,6 +357,8 @@ class EmgZoomDialog(QDialog):
             (self._source.processing_changed, self._sync_processing),
             (self._source.acquisition_active_changed, self.monitor.set_acquisition_active),
             (self._source.preview_active_changed, self.monitor.set_preview_active),
+            (self._source.refresh_hz_changed, self.monitor.set_refresh_hz),
+            (self._source.preprocessing_enabled_changed, self.monitor.set_preprocessing_enabled),
         ):
             try:
                 signal.disconnect(slot)
@@ -603,13 +607,33 @@ class EmgMainWindow(QMainWindow):
     def camera_display_visible(self) -> bool:
         return self.pages.currentIndex() == 0 and self._focus_target != "emg"
 
+    def _has_active_emg_preprocessing(self) -> bool:
+        emg = self.config.emg
+        notch_on = bool(emg.enable_notch and emg.notch_mode != "none")
+        rectify_on = bool(
+            emg.enable_rectify or (emg.rectify_mode and emg.rectify_mode != "none")
+        )
+        return bool(
+            emg.enable_bandpass
+            or notch_on
+            or rectify_on
+            or emg.enable_normalize
+        )
+
     def _on_sampling_changed(self) -> None:
         emg = self.config.emg
         self.processing_panel.refresh_sampling()
-        if self.waveform_monitor.sample_rate_hz != emg.effective_sample_rate_hz:
-            # History belongs to the preceding grid. Both waveform views share this model.
+        raw_rate = emg.sample_rate_hz
+        std_rate = emg.effective_sample_rate_hz
+        if self.waveform_monitor.model.raw_sample_rate_hz != raw_rate:
+            # Hardware sample rate changed: clear both rings and update rates.
             self.waveform_monitor.clear()
-            self.waveform_monitor.set_sample_rate(emg.effective_sample_rate_hz)
+            self.waveform_monitor.model.set_raw_sample_rate(raw_rate)
+            self.waveform_monitor.set_sample_rate(std_rate)
+        elif self.waveform_monitor.sample_rate_hz != std_rate:
+            # Only output grid changed: keep raw-arrival history intact.
+            self.waveform_monitor.model.clear_std()
+            self.waveform_monitor.set_sample_rate(std_rate)
         self.emg_quality.set_config(emg)
         self._refresh_filter_warning()
 
@@ -617,6 +641,20 @@ class EmgMainWindow(QMainWindow):
         self._refresh_filter_warning()
         self.waveform_monitor.set_rectify_mode(payload["pipeline_config"]["rectify_mode"])
         self.waveform_monitor.set_signal_normalized(bool(self.config.emg.enable_normalize))
+        self.waveform_monitor.set_preprocessing_enabled(self._has_active_emg_preprocessing())
+        self.changed.emit()
+
+    def set_waveform_refresh_hz(self, refresh_hz: int) -> None:
+        """Apply a new waveform refresh rate (Hz) to config, main view, and zoom dialog."""
+        hz = int(refresh_hz)
+        old = self.config.gui.waveform_refresh_hz
+        self.config.gui.waveform_refresh_hz = hz
+        try:
+            self.config.gui.validate()
+        except Exception:
+            self.config.gui.waveform_refresh_hz = old
+            raise
+        self.waveform_monitor.set_refresh_hz(hz)
         self.changed.emit()
 
     def _refresh_filter_warning(self) -> None:
@@ -746,7 +784,9 @@ class EmgMainWindow(QMainWindow):
         wf_layout.addLayout(wf_header)
 
         self.waveform_monitor = EmgWaveformMonitor(
-            sample_rate_hz=self.config.emg.effective_sample_rate_hz
+            sample_rate_hz=self.config.emg.effective_sample_rate_hz,
+            raw_sample_rate_hz=self.config.emg.sample_rate_hz,
+            refresh_hz=self.config.gui.waveform_refresh_hz,
         )
         # Both waveform views share this history for the lifetime of the workbench.
         self.waveform_monitor.model.setParent(self)
@@ -755,6 +795,7 @@ class EmgMainWindow(QMainWindow):
             self.config.emg.rectify_mode
             or ("full_wave" if self.config.emg.enable_rectify else "none")
         )
+        self.waveform_monitor.set_preprocessing_enabled(self._has_active_emg_preprocessing())
         self.waveform_monitor.channel_focus_changed.connect(
             lambda ch: self.waveform_subtitle.setText(
                 "16 通道" if ch is None else f"CH{ch + 1:02d} · 单通道"
