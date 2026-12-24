@@ -27,41 +27,57 @@ SCAN_SECONDS = 20.0
 CONNECT_SECONDS = 15.0
 HOLD_SECONDS = 12.0
 READ_SECONDS = 3.0
-SERVICES = (BleConstants.SERVICE_UUID_PRIMARY, BleConstants.SERVICE_UUID_ALTERNATE)
+SERVICES = (BleConstants.SERVICE_UUID_PRIMARY,)
 
 
 class SimulatedProductBleSource(BleakEmgSource):
-    """Feed existing Mock FAD3 bytes through the actual BLE parser during product rehearsals."""
+    """Feed existing Mock V5 FAD3 bytes through the actual BLE parser during product rehearsals."""
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         if not isinstance(self.transport, SimulatedBleGattTransport):
             raise ValueError("Simulated product source requires a simulated transport")
-        self._mock_packets = MockEmgSource(sample_rate_hz=self.sample_rate_hz,
-                                           tick_unit=self.diagnostics.tick_unit)
+        self._mock_packets = MockEmgSource(
+            sample_rate_hz=self.sample_rate_hz,
+            tick_unit="us",
+        )
         self._next_packet_at = 0.0
+
+    def _sync_mock_stream_id(self) -> None:
+        sid = self.active_stream_id
+        if sid and self._mock_packets._stream_id != sid:
+            self._mock_packets._stream_id = sid
+            self._mock_packets._device_slot_cursor = 0
+            self._mock_packets._next_packet_seq = 0
 
     def start_stream(self):
         super().start_stream()
-        self._next_packet_at = time.monotonic() + 10 / self.sample_rate_hz
+        self._sync_mock_stream_id()
+        pkt_n = BleConstants.FAD3_DEFAULT_MAX_N
+        self._next_packet_at = time.monotonic() + pkt_n / self.sample_rate_hz
 
     def read_batch(self, timeout_s=0.05):
         if self.is_streaming and self.transport.is_connected():
+            self._sync_mock_stream_id()
             remaining = self._next_packet_at - time.monotonic()
             if remaining > 0:
                 time.sleep(min(remaining, timeout_s))
             if time.monotonic() >= self._next_packet_at:
-                self.transport.push_fad3_packet(self._mock_packets.build_next_fad3_packet(10))
-                self._next_packet_at += 10 / self.sample_rate_hz
+                pkt_n = BleConstants.FAD3_DEFAULT_MAX_N
+                self.transport.push_fad3_packet(self._mock_packets.build_next_fad3_packet(pkt_n))
+                self._next_packet_at += pkt_n / self.sample_rate_hz
         return super().read_batch(timeout_s=0)
 
 
 def make_transport(options):
     if options["mode"] == "mock":
-        return SimulatedBleGattTransport(discovered_devices=[BleDiscoveredDevice(
-            normalize_ble_device_id(options["device_id"]), "gatt-probe-mock", -40,
-            SERVICES[:1], raw_device=object(),
-        )])
+        return SimulatedBleGattTransport(
+            discovered_devices=[BleDiscoveredDevice(
+                normalize_ble_device_id(options["device_id"]), "gatt-probe-mock", -40,
+                SERVICES[:1], raw_device=object(),
+            )],
+            battery_pct=88,
+        )
     if options["mode"] != "real":
         raise ValueError("Probe mode must be mock or real")
     return BleakGattTransport(bluez_adapter=options["adapter"])

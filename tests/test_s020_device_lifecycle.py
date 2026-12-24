@@ -164,11 +164,10 @@ def test_p2_scan_progress_cancel_connection_keeps_native_handle_and_idle_heartbe
         )
         assert runtime.source.is_connected and not runtime.source.is_streaming
         assert runtime.source.link_diagnostics.phase1_ready
-        # A due heartbeat must run without ever starting acquisition.
-        runtime.source._last_heartbeat_mono_ns -= 6_000_000_000
+        # Idle maintenance must keep phase1 connected without ever starting acquisition.
         runtime.maintain_idle_connection()
-        assert runtime.source.link_diagnostics.cmd4_heartbeat_sent_count == 1
-        assert runtime.source.link_diagnostics.cmd3_start_sent_count == 0
+        assert runtime.source.is_connected and not runtime.source.is_streaming
+        assert runtime.source.link_diagnostics.start_stream_sent_count == 0
         runtime.handle_command(command(Command.CONFIGURE_DEVICE, {"connect": False}, Role.P2_EMG))
         calls = transport.connect_call_count
         runtime.maintain_idle_connection()

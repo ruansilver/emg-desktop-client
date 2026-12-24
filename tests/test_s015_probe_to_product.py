@@ -14,6 +14,7 @@ import pytest
 from emg_client.acceptance.gatt_probe import run_p2_probe
 from emg_client.config.models import AppConfig
 from emg_client.contracts.ipc import ControlCommand, ControlCommandType, ProcessRole
+from emg_client.emg.contracts import V5Opcode
 from emg_client.processes.p2_emg import P2EmgRuntime
 from tests.test_s015_gatt_hold import Transport, forbid_radio, options
 
@@ -45,7 +46,9 @@ def test_hold_resumes_phase1_and_three_sessions_on_exact_same_transport(tmp_path
         assert result["cleanup"]["retained_for_product"]
         assert runtime.source.is_connected and runtime.source.link_diagnostics.phase1_ready
         assert transport.disconnect_call_count == 0
-        assert [item["cmd"] for item in transport.written_commands] == [7]
+        assert transport.written_opcodes == [
+            V5Opcode.GET_INFO_PAGE, V5Opcode.GET_INFO_PAGE, V5Opcode.GET_INFO_PAGE,
+        ]
         source = runtime.source
         for _ in range(3):
             runtime.handle_command(command(ControlCommandType.START_SESSION, config))
@@ -56,8 +59,10 @@ def test_hold_resumes_phase1_and_three_sessions_on_exact_same_transport(tmp_path
             assert transport.is_connected() and not runtime.session_active
         assert transport.connect_call_count == 1
         assert transport.disconnect_call_count == 0
-        commands = [item["cmd"] for item in transport.written_commands]
-        assert commands == [7, 8, 3, 5, 8, 3, 5, 8, 3, 5]
+        opcodes = transport.written_opcodes
+        assert opcodes.count(V5Opcode.SET_CONFIG) == 3
+        assert opcodes.count(V5Opcode.START_STREAM) == 3
+        assert opcodes.count(V5Opcode.STOP_STREAM) == 3
     finally:
         runtime.handle_command(command(ControlCommandType.SHUTDOWN))
     assert not transport.is_connected()
@@ -71,8 +76,8 @@ def test_probe_or_phase1_failure_releases_link_and_cannot_start_collection(tmp_p
     transport = Transport(failure)
     if failure == "phase1":
         def fail(payload, **kwargs):
-            assert json.loads(payload)["cmd"] == 7
-            raise RuntimeError("cmd7 rejected")
+            assert payload[0] == 0x05 and payload[1] == int(V5Opcode.GET_INFO_PAGE)
+            raise RuntimeError("GET_INFO_PAGE rejected")
         transport.write_fad1 = fail
     result = run_p2_probe(runtime, {**options(tmp_path), "continue_to_product": True},
                           transport=transport)
@@ -125,10 +130,11 @@ def once(self, *a, **k):
     return original_connect(self, *a, **k)
 SimulatedBleGattTransport.connect = once
 if os.environ["CASE"] == "phase1":
+    from emg_client.emg.contracts import V5Opcode
     original_write = SimulatedBleGattTransport.write_fad1
     def write(self, data, **kwargs):
-        if json.loads(data)["cmd"] == 7:
-            raise RuntimeError("Injected cmd7 failure")
+        if len(data) >= 2 and data[0] == 0x05 and data[1] == int(V5Opcode.GET_INFO_PAGE):
+            raise RuntimeError("Injected GET_INFO_PAGE failure")
         return original_write(self, data, **kwargs)
     SimulatedBleGattTransport.write_fad1 = write
 if os.environ["CASE"] == "drop":
@@ -188,9 +194,9 @@ if os.environ["CASE"] == "cancel":
             assert artifact["quality"]["source_kind"] == "mock"
             assert artifact["csv_rows"]["emg.csv"] > 0
         diagnostics = final["ble_link_diagnostics"]
-        assert diagnostics["cmd7_load_config_sent_count"] == 1
-        assert diagnostics["cmd3_start_sent_count"] == sessions
-        assert diagnostics["cmd5_stop_sent_count"] == sessions
+        assert diagnostics["set_config_sent_count"] == sessions
+        assert diagnostics["start_stream_sent_count"] == sessions
+        assert diagnostics["stop_stream_sent_count"] == sessions
         events = [json.loads(line) for line in
                   (path.parent / "gatt-timeline.jsonl").read_text().splitlines()]
         names = [item["event"] for item in events]
@@ -203,7 +209,7 @@ if os.environ["CASE"] == "cancel":
         }[case]
         if case != "drop":
             assert not report["artifacts"]
-            assert final["ble_link_diagnostics"]["cmd3_start_sent_count"] == 0
+            assert final["ble_link_diagnostics"]["start_stream_sent_count"] == 0
 
 
 @pytest.mark.parametrize("args", [

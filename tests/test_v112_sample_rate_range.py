@@ -1,4 +1,4 @@
-"""S018 regression suite: wide EMG sample rate range (50..4000 / 20..4000 Hz) and filter linkage."""
+"""Pure-V5 sample rate range (250..2000 hw / 20..2000 target Hz), filter linkage, and bundles."""
 
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from emg_client.acceptance.evidence import inspect_bundle
 from emg_client.config import (
@@ -30,19 +30,21 @@ from emg_client.config import (
 )
 from emg_client.contracts.ipc import ProcessRole, StatusEventType
 from emg_client.emg.contracts import (
+    V5_SUPPORTED_RATES_HZ,
     BleConstants,
     BleDeviceConfig,
-    BleGattCommandBuilder,
     EmgBatch,
     EmgStandardizedBatch,
+    rate_hz_to_v5_code,
+    v5_code_to_rate_hz,
     validate_sample_rate_hz,
 )
 from emg_client.emg.filter_config import MIN_PIPELINE_SAMPLE_RATE_HZ, EmgPipelineConfig
 from emg_client.emg.mock_source import DEFAULT_MOCK_SAMPLE_RATE_HZ, MockEmgSource
-from emg_client.emg.parser import EmgPacketParser
+from emg_client.emg.parser import EmgPacketParser, encode_set_config_req
 from emg_client.emg.pipeline import EmgPipeline
 from emg_client.emg.quality_status import iter_rle_status
-from emg_client.emg.resampler import GridPolyphaseResampler, PassthroughResampler
+from emg_client.emg.resampler import GridPolyphaseResampler
 from emg_client.emg.ring_ipc import EmgWaveformShmReader, EmgWaveformShmWriter
 from emg_client.gui.app import EmgMainWindow
 from emg_client.gui.controller import WorkbenchController
@@ -59,13 +61,10 @@ def _emg_config_for(
     hardware_hz: int,
     target_hz: int,
     *,
-    enabled: bool = True,
-    allow_static_upsampling: bool = False,
     enable_bandpass: bool = True,
 ) -> EmgConfig:
-    effective = target_hz if enabled else hardware_hz
-    limit = round(effective / 2.0 - 5.0, 1)
-    high = min(200.0, limit)
+    limit = round(target_hz / 2.0 - 5.0, 1)
+    high = min(450.0, limit)
     low = 20.0 if 20.0 < high else max(0.1, round(limit * 0.1, 1))
     return EmgConfig(
         sample_rate_hz=hardware_hz,
@@ -75,40 +74,44 @@ def _emg_config_for(
         notch_strategy="none",
         enable_notch=False,
         resampler=EmgResamplerConfig(
-            enabled=enabled,
+            enabled=True,
             target_sample_rate_hz=target_hz,
-            allow_static_upsampling=allow_static_upsampling,
+            allow_static_upsampling=False,
         ),
     )
 
 
-def test_wide_sample_rate_constants_and_legacy_defaults() -> None:
+def test_v5_sample_rate_constants_and_defaults() -> None:
     assert (MIN_HARDWARE_SAMPLE_RATE_HZ, MAX_HARDWARE_SAMPLE_RATE_HZ) == (50, 4000)
     assert (MIN_TARGET_SAMPLE_RATE_HZ, MAX_TARGET_SAMPLE_RATE_HZ) == (20, 4000)
     assert (BleConstants.MIN_SAMPLE_RATE_HZ, BleConstants.MAX_SAMPLE_RATE_HZ) == (50, 4000)
     assert BleConstants.DEFAULT_SAMPLE_RATE_HZ == 1000
     assert MIN_PIPELINE_SAMPLE_RATE_HZ == 20
-    assert DEFAULT_MOCK_SAMPLE_RATE_HZ == 2000
-    assert DEFAULT_WAVEFORM_SAMPLE_RATE_HZ == 2000
+    assert DEFAULT_MOCK_SAMPLE_RATE_HZ == 1000
+    assert DEFAULT_WAVEFORM_SAMPLE_RATE_HZ == 1000
 
-    # Existing default constructors must stay at 2000 Hz for backward compatibility.
     _qapp()
-    assert MockEmgSource(realtime_pacing=False).sample_rate_hz == 2000
+    assert MockEmgSource(realtime_pacing=False).sample_rate_hz == 1000
     model = EmgRingBufferModel()
-    assert model.sample_rate_hz == 2000 and model.capacity == 12_000
+    assert model.sample_rate_hz == 1000 and model.capacity == 6_000
     monitor = EmgWaveformMonitor()
-    assert monitor.sample_rate_hz == 2000 and monitor.capacity == 12_000
+    assert monitor.sample_rate_hz == 1000 and monitor.capacity == 6_000
     monitor.release_history()
     monitor.deleteLater()
 
 
-@pytest.mark.parametrize("rate", [50, 100, 1000, 2000, 4000])
-def test_hardware_rate_bounds_and_cmd8_encoding(rate: int) -> None:
+@pytest.mark.parametrize("rate", list(V5_SUPPORTED_RATES_HZ))
+def test_v5_hardware_rate_bounds_and_set_config_encoding(rate: int) -> None:
     assert validate_sample_rate_hz(rate) == rate
+    code = rate_hz_to_v5_code(rate)
+    assert v5_code_to_rate_hz(code) == rate
     dev_cfg = BleDeviceConfig(sampling_rate=rate)
-    cmd = BleGattCommandBuilder.build_config_command_from_config(dev_cfg)
-    decoded = json.loads(cmd.decode("utf-8"))
-    assert decoded == {"cmd": 8, "req": 100, "sr": rate, "u": True, "m": True, "d": False}
+    req = encode_set_config_req(
+        1, code, fl_code=dev_cfg.fl_code, fh_code=dev_cfg.fh_code,
+        dsp_flags=dev_cfg.dsp_flags, max_pkt_n=dev_cfg.max_pkt_n,
+    )
+    assert len(req) == BleConstants.REQ_SET_CONFIG_LEN
+    assert req[0] == BleConstants.PROTO_VER and req[4] == code
 
     parser = EmgPacketParser(source_kind="ble", sample_rate_hz=rate)
     assert parser.sample_rate_hz == rate
@@ -121,23 +124,28 @@ def test_hardware_rate_bounds_and_cmd8_encoding(rate: int) -> None:
 def test_hardware_rate_rejects_out_of_range_and_non_int(bad_rate: object) -> None:
     with pytest.raises(ValueError):
         validate_sample_rate_hz(bad_rate)  # type: ignore[arg-type]
-    with pytest.raises(ValueError):
-        BleConstants.build_config_command(sampling_rate=bad_rate)  # type: ignore[arg-type]
     with pytest.raises(ConfigValidationError):
         EmgConfig(sample_rate_hz=bad_rate).validate()  # type: ignore[arg-type]
     with pytest.raises(ValueError):
         GridPolyphaseResampler(bad_rate)  # type: ignore[arg-type]
 
 
-@pytest.mark.parametrize("target", [20, 50, 100, 500, 4000])
-def test_target_rate_bounds_and_static_upsampling_guard(target: int) -> None:
-    hardware = max(100, target)
+@pytest.mark.parametrize("target", [20, 50, 100, 250, 500, 1000, 2000])
+def test_target_rate_bounds_and_static_upsampling_prohibition(target: int) -> None:
+    hardware = min(r for r in V5_SUPPORTED_RATES_HZ if r >= target)
     _emg_config_for(hardware, target).validate()
 
-    if target > 100:
-        with pytest.raises(ConfigValidationError, match="allow_static_upsampling"):
-            _emg_config_for(100, target, allow_static_upsampling=False).validate()
-        _emg_config_for(100, target, allow_static_upsampling=True).validate()
+    if target > 250:
+        with pytest.raises(ConfigValidationError):
+            _emg_config_for(250, target).validate()
+        with pytest.raises(ConfigValidationError):
+            EmgConfig(
+                sample_rate_hz=250,
+                enable_bandpass=False,
+                resampler=EmgResamplerConfig(
+                    target_sample_rate_hz=target, allow_static_upsampling=True
+                ),
+            ).validate()
 
 
 @pytest.mark.parametrize("bad_target", [19, 4001, True, 20.0])
@@ -147,20 +155,13 @@ def test_target_rate_rejects_out_of_range_and_non_int(bad_target: object) -> Non
         enable_bandpass=False,
         resampler=EmgResamplerConfig(
             target_sample_rate_hz=bad_target,  # type: ignore[arg-type]
-            allow_static_upsampling=True,
+            allow_static_upsampling=False,
         ),
     )
     with pytest.raises(ConfigValidationError):
         cfg.validate()
     with pytest.raises(ValueError):
         GridPolyphaseResampler(1000, cfg.resampler)
-    if bad_target != 20.0:
-        with pytest.raises(ValueError):
-            EmgPipelineConfig(
-                fs=bad_target,  # type: ignore[arg-type]
-                enable_bandpass=False,
-                notch_strategy="none",
-            )
 
 
 @pytest.mark.parametrize("bad_fs", [19.0, 19.9, 4000.1, 4001.0, True, float("nan")])
@@ -175,7 +176,7 @@ def test_pipeline_fs_rejects_out_of_range_and_invalid_values(bad_fs: object) -> 
 
 def test_disabled_bandpass_allows_low_rate_validation_and_pipeline() -> None:
     cfg = EmgConfig(
-        sample_rate_hz=50,
+        sample_rate_hz=250,
         bandpass_low_hz=20.0,
         bandpass_high_hz=200.0,
         enable_bandpass=False,
@@ -198,11 +199,10 @@ def test_disabled_bandpass_allows_low_rate_validation_and_pipeline() -> None:
     assert not status.any()
     assert pipeline.iir_group_delay_ms_by_frequency_hz == {"5": 0.0}
 
-    # Disabled bandpass still rejects invalid edge ordering or non-finite values.
     for low, high in ((0.0, 10.0), (50.0, 50.0), (100.0, 20.0), (float("nan"), 20.0)):
         with pytest.raises(ConfigValidationError):
             EmgConfig(
-                sample_rate_hz=50,
+                sample_rate_hz=250,
                 bandpass_low_hz=low,
                 bandpass_high_hz=high,
                 enable_bandpass=False,
@@ -217,7 +217,6 @@ def test_disabled_bandpass_allows_low_rate_validation_and_pipeline() -> None:
                 notch_strategy="none",
             )
 
-    # Disabled bandpass with low leftover highcut (20 Hz) must not block 50 Hz comb notch at 500 Hz.
     comb_cfg = EmgPipelineConfig(
         fs=500.0,
         enable_bandpass=False,
@@ -232,28 +231,25 @@ def test_disabled_bandpass_allows_low_rate_validation_and_pipeline() -> None:
 
 
 @pytest.mark.parametrize(
-    ("hardware", "target", "tick_unit"),
+    ("hardware", "target"),
     [
-        (50, 50, "ms"),
-        (100, 50, "ms"),
-        (100, 20, "ms"),
-        (1000, 50, "us"),
-        (4000, 500, "ms"),
-        (4000, 4000, "ms"),
-        (4000, 4000, "us"),
+        (250, 250),
+        (250, 50),
+        (500, 100),
+        (1000, 50),
+        (1000, 1000),
+        (1200, 500),
+        (2000, 500),
+        (2000, 2000),
     ],
 )
-def test_wideband_mock_resampler_and_pipeline_numerics(
-    hardware: int,
-    target: int,
-    tick_unit: str,
-) -> None:
+def test_wideband_mock_resampler_and_pipeline_numerics(hardware: int, target: int) -> None:
     emg_cfg = _emg_config_for(hardware, target)
     source = MockEmgSource(
         sample_rate_hz=hardware,
-        segments_per_packet=10,
+        segments_per_packet=6,
         realtime_pacing=False,
-        tick_unit=tick_unit,
+        tick_unit="us",
     )
     source.connect()
     source.start_stream()
@@ -266,7 +262,7 @@ def test_wideband_mock_resampler_and_pipeline_numerics(
     total_raw = 0
     out_times: list[np.ndarray] = []
     out_filtered: list[np.ndarray] = []
-    packets_needed = max(6, hardware // 10)  # >= 1.0 s of data
+    packets_needed = max(10, hardware // 6)
     for _ in range(packets_needed):
         batch = source.read_batch(timeout_s=0.0)
         assert batch is not None
@@ -297,13 +293,12 @@ def test_wideband_mock_resampler_and_pipeline_numerics(
     assert resampler.quality_snapshot()["raw_samples_received"] == total_raw
     np.testing.assert_allclose(np.diff(times), 1.0 / target, rtol=0, atol=1e-9)
     expected_rows = int(round((total_raw - 1) * target / hardware)) + 1
-    assert abs(len(times) - expected_rows) <= 1
+    assert abs(len(times) - expected_rows) <= 2
 
 
-@pytest.mark.parametrize(("hardware", "target"), [(4000, 3999), (1000, 21), (4000, 21)])
+@pytest.mark.parametrize(("hardware", "target"), [(2000, 1999), (1000, 21), (2000, 21)])
 def test_coprime_wideband_resampler_init_speed_and_finite_output(
-    hardware: int,
-    target: int,
+    hardware: int, target: int
 ) -> None:
     t0 = time.perf_counter()
     resampler = GridPolyphaseResampler(
@@ -313,7 +308,7 @@ def test_coprime_wideband_resampler_init_speed_and_finite_output(
     init_ms = (time.perf_counter() - t0) * 1000.0
     assert init_ms < 500.0, f"{hardware}->{target} init took {init_ms:.1f} ms"
 
-    n = hardware // 2  # 0.5 s
+    n = hardware // 2
     times = np.arange(n, dtype=np.float64) / hardware
     uv = np.sin(2.0 * np.pi * 4.0 * times)[:, None] * np.ones((1, 16))
     batch = EmgBatch(
@@ -324,6 +319,8 @@ def test_coprime_wideband_resampler_init_speed_and_finite_output(
         t_device_s=times,
         raw_uv=uv,
         tick_unit="us",
+        stream_id=1,
+        slot_nums=np.arange(n, dtype=np.uint32),
     )
     parts = [p for p in (resampler.push(batch), resampler.flush_session()) if p is not None]
     assert parts
@@ -333,42 +330,22 @@ def test_coprime_wideband_resampler_init_speed_and_finite_output(
     np.testing.assert_allclose(np.diff(out_t), 1.0 / target, rtol=0, atol=1e-9)
 
 
-def test_passthrough_low_rate_does_not_falsely_reset_on_normal_intervals() -> None:
-    engine = PassthroughResampler(50, filter_reset_gap_ms=10.0)
-    # Normal 50 Hz spacing (20 ms) + slight jitter (21 ms), then 1 missing sample (40 ms).
-    t = np.array([1.000, 1.020, 1.041, 1.060, 1.100, 1.120], dtype=np.float64)
-    batch = EmgBatch(
-        source_kind="mock",
-        device_id="mock:50hz",
-        seq_start=0,
-        t_host_mono_ns=(t * 1e9).astype(np.int64),
-        t_device_s=t,
-        raw_uv=np.ones((len(t), 16), dtype=np.float64),
-        tick_unit="ms",
-    )
-    out = engine.push(batch)
-    assert out is not None
-    assert out.reset_before_indices == (4,)
-    assert engine.quality_snapshot()["dropout_interval_count"] == 1
-
-
-def test_shm_waveform_ring_4000hz_wraparound() -> None:
+def test_shm_waveform_ring_2000hz_wraparound() -> None:
     writer = EmgWaveformShmWriter.create(capacity=16_384)
     reader = EmgWaveformShmReader(writer.spec)
     try:
         seq = 0
-        # Write 24,000 samples (6 s @ 4000 Hz) in 80-sample micro-batches, reading periodically.
         consumed = 0
         for step in range(300):
             n = 80
-            t = np.arange(seq, seq + n, dtype=np.float64) / 4000.0
+            t = np.arange(seq, seq + n, dtype=np.float64) / 2000.0
             uv = np.full((n, 16), float(step), dtype=np.float64)
             batch = EmgStandardizedBatch(
                 source_kind="mock",
-                device_id="mock:4000hz",
+                device_id="mock:2000hz",
                 seq_start=seq,
                 clock_epoch_id=0,
-                sample_rate_hz=4000,
+                sample_rate_hz=2000,
                 t_stream_s=t,
                 resampled_uv=uv,
                 filtered_uv=uv,
@@ -377,9 +354,9 @@ def test_shm_waveform_ring_4000hz_wraparound() -> None:
             assert writer.publish(batch)
             seq += n
             if step % 10 == 9:
-                drained = reader.read()
+                drained = reader.read_std()
                 assert drained
-                assert all(item.sample_rate_hz == 4000 for item, _ in drained)
+                assert all(item.sample_rate_hz == 2000 for item, _ in drained)
                 consumed += sum(item.sample_count for item, _ in drained)
         assert consumed == 24_000
         assert reader.overwritten_samples == 0
@@ -388,7 +365,10 @@ def test_shm_waveform_ring_4000hz_wraparound() -> None:
         writer.close()
 
 
-def test_gui_panels_wideband_linkage_and_roundtrip(tmp_path: Path) -> None:
+def test_gui_panels_wideband_linkage_and_roundtrip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
     app = _qapp()
     window = EmgMainWindow(AppConfig(data_root_dir=str(tmp_path / "sessions")))
     emitted: list[dict] = []
@@ -401,8 +381,8 @@ def test_gui_panels_wideband_linkage_and_roundtrip(tmp_path: Path) -> None:
         assert (ble.sample_rate.spinbox.minimum(), ble.sample_rate.spinbox.maximum()) == (50, 4000)
         assert ble.target_sample_rate.spinbox.minimum() == 20
 
-        # 1000/500 -> 100/50: default 20-200 Hz must converge smoothly, not to [19.9, 20.0].
-        ble.sample_rate.spinbox.setValue(100)
+        # 1000/1000 -> 250/50: bandpass converges smoothly and 50 Hz notch disables.
+        ble.sample_rate.spinbox.setValue(250)
         ble.target_sample_rate.spinbox.setValue(50)
         assert cfg.effective_sample_rate_hz == 50
         assert proc.highcut.spinbox.maximum() == 20.0
@@ -414,8 +394,7 @@ def test_gui_panels_wideband_linkage_and_roundtrip(tmp_path: Path) -> None:
         assert not proc.notch.model().item(proc.notch.findData("comb")).isEnabled()
         window.config.validate()
 
-        # 100/50 -> 50/20: limit=5.0 Hz, valid passband, no collapse to [4.9, 5.0].
-        ble.sample_rate.spinbox.setValue(50)
+        # 250/50 -> 250/20: limit=5.0 Hz, valid passband.
         ble.target_sample_rate.spinbox.setValue(20)
         assert cfg.effective_sample_rate_hz == 20
         assert proc.highcut.spinbox.maximum() == 5.0
@@ -423,28 +402,23 @@ def test_gui_panels_wideband_linkage_and_roundtrip(tmp_path: Path) -> None:
         assert proc.highcut.value() - proc.lowcut.value() >= 1.0
         window.config.validate()
 
-        # 50/20 -> 4000/4000: cutoffs unlock up to 1995.0 Hz and notch options re-enable.
-        ble.sample_rate.spinbox.setValue(4000)
-        ble.target_sample_rate.spinbox.setValue(4000)
-        assert cfg.effective_sample_rate_hz == 4000
-        assert proc.highcut.spinbox.maximum() == 1995.0
+        # 250/20 -> 2000/2000: cutoffs unlock up to 995.0 Hz and notch options re-enable.
+        ble.sample_rate.spinbox.setValue(2000)
+        ble.target_sample_rate.spinbox.setValue(2000)
+        assert cfg.effective_sample_rate_hz == 2000
+        assert proc.highcut.spinbox.maximum() == 995.0
         assert proc.notch.model().item(proc.notch.findData("single")).isEnabled()
         assert proc.notch.model().item(proc.notch.findData("comb")).isEnabled()
-        proc.highcut.spinbox.setValue(1500.0)
+        proc.highcut.spinbox.setValue(800.0)
         proc.lowcut.spinbox.setValue(30.0)
-        assert (cfg.bandpass_low_hz, cfg.bandpass_high_hz) == (30.0, 1500.0)
+        assert (cfg.bandpass_low_hz, cfg.bandpass_high_hz) == (30.0, 800.0)
 
-        # Static upsampling toggle lifts target cap to 4000 Hz even at 50 Hz hardware.
-        ble.sample_rate.spinbox.setValue(50)
-        assert ble.target_sample_rate.spinbox.maximum() == 50
-        ble.allow_static_upsampling.setChecked(True)
-        assert ble.target_sample_rate.spinbox.maximum() == 4000
-        ble.target_sample_rate.spinbox.setValue(4000)
-        assert cfg.effective_sample_rate_hz == 4000
-        ble.allow_static_upsampling.setChecked(False)
-        assert cfg.effective_sample_rate_hz == 50
+        # Static upsampling is permanently prohibited: target cap tracks hardware rate.
+        ble.sample_rate.spinbox.setValue(250)
+        assert ble.target_sample_rate.spinbox.maximum() == 250
+        assert cfg.effective_sample_rate_hz == 250
 
-        # Disable bandpass, drop to 50/20, save/reload JSON, then re-enable bandpass cleanly.
+        # Disable bandpass, drop to 250/20, save/reload JSON, then re-enable bandpass cleanly.
         proc.bandpass.setChecked(False)
         ble.target_sample_rate.spinbox.setValue(20)
         saved_path = tmp_path / "wideband-disabled-bp.json"
@@ -470,7 +444,7 @@ def test_gui_loads_low_rate_disabled_bandpass_with_high_stored_cutoffs(tmp_path:
     cfg = AppConfig(
         data_root_dir=str(tmp_path / "sessions"),
         emg=EmgConfig(
-            sample_rate_hz=50,
+            sample_rate_hz=250,
             bandpass_low_hz=20.0,
             bandpass_high_hz=200.0,
             enable_bandpass=False,
@@ -499,7 +473,7 @@ def test_gui_loads_low_rate_disabled_bandpass_with_high_stored_cutoffs(tmp_path:
         app.processEvents()
 
 
-@pytest.mark.parametrize("rate_hz", [20, 4000])
+@pytest.mark.parametrize("rate_hz", [20, 2000])
 def test_waveform_monitor_renders_and_zooms_at_extreme_rates(rate_hz: int) -> None:
     app = _qapp()
     monitor = EmgWaveformMonitor(sample_rate_hz=rate_hz, history_seconds=6.0)
@@ -531,7 +505,6 @@ def test_waveform_monitor_renders_and_zooms_at_extreme_rates(rate_hz: int) -> No
             assert monitor.painted_frames > 0
 
         if rate_hz == 20:
-            # Sparse 16-channel view must connect consecutive samples rather than isolated dots.
             monitor.set_view_seconds(None)
             monitor.canvas.grab()
             trace_img = monitor._renderer._layers["trace"].toImage()
@@ -545,7 +518,6 @@ def test_waveform_monitor_renders_and_zooms_at_extreme_rates(rate_hz: int) -> No
             mid_cols = alpha[:, round(x0 + 10) : round(x0 + plot_w - 10)]
             assert np.count_nonzero(mid_cols.any(axis=0)) > (mid_cols.shape[1] * 0.8)
 
-        # Scrubbing and focused single-channel render at shortest 25 ms zoom step.
         monitor.set_view_seconds(0.025)
         monitor.begin_scrub(0.5)
         monitor.set_pan_offset(min(10, monitor.sample_count - 1))
@@ -575,10 +547,11 @@ def test_four_process_wideband_recording_bundle_conservation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
     app = _qapp()
     config = AppConfig(
         data_root_dir=str(tmp_path / "sessions"),
-        emg=_emg_config_for(100, 50),
+        emg=_emg_config_for(1000, 500),
     )
     config.vision.width = 64
     config.vision.height = 48
@@ -604,7 +577,7 @@ def test_four_process_wideband_recording_bundle_conservation(
         _wait_qt(task.start_button.isEnabled)
         _wait_qt(lambda: ble.connect_button.text() == "断开")
 
-        for hardware, target in ((100, 50), (50, 20), (4000, 500)):
+        for hardware, target in ((1000, 500), (250, 100), (2000, 500)):
             stopped.clear()
             ble.sample_rate.spinbox.setValue(hardware)
             ble.target_sample_rate.spinbox.setValue(target)

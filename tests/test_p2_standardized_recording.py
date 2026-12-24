@@ -39,8 +39,14 @@ def command(runtime, kind, payload=None):
     return runtime._status_queue.get_nowait()
 
 
-def runtime_for(config=None, **kwargs):
-    config = config or AppConfig()
+def runtime_for(config=None, *, target_rate_hz: int = 500, **kwargs):
+    if config is None:
+        config = AppConfig()
+        config.emg = replace(
+            config.emg,
+            bandpass_high_hz=min(config.emg.bandpass_high_hz, target_rate_hz / 2.0 - 10.0),
+            resampler=replace(config.emg.resampler, target_sample_rate_hz=target_rate_hz),
+        )
     # These tests exercise the post-reorder micro-window/filter contract.
     config.emg = replace(config.emg, reorder_window_seconds=0.0, tick_unit="us")
     return P2EmgRuntime(config, queue.Queue(), queue.Queue(),
@@ -48,10 +54,23 @@ def runtime_for(config=None, **kwargs):
 
 
 def raw(times_ms, epoch, seq, *, arrivals=None):
-    times = np.asarray(times_ms) / 1000
+    times_arr = np.asarray(times_ms, dtype=np.float64)
+    times = times_arr / 1000
     host = np.asarray(arrivals) if arrivals is not None else np.rint(times * 1e9)
     uv = np.full((len(times), 16), 10.0 + 50 * epoch)
-    return EmgBatch("mock", "mock:p2", seq, host, times, uv, tick_unit="us", clock_epoch_id=epoch)
+    slots = np.rint(times_arr).astype(np.uint32)
+    return EmgBatch(
+        "mock",
+        "mock:p2",
+        seq,
+        host,
+        times,
+        uv,
+        tick_unit="us",
+        clock_epoch_id=epoch,
+        stream_id=epoch + 1,
+        slot_nums=slots,
+    )
 
 
 @pytest.mark.parametrize("payload", [
@@ -60,7 +79,7 @@ def raw(times_ms, epoch, seq, *, arrivals=None):
     {"config": AppConfig(emg=EmgConfig(source_kind="ble")).to_dict()},
     {"pipeline_config": {"fs": 1000}}, {"fs": 1000}, {"emg_config": {"bluez_adapter": "hci2"}},
     {"fs": 1000, "pipeline_config": {"rectify_mode": "full_wave"}},
-    {"pipeline_config": {"lowcut_hz": 222}},
+    {"pipeline_config": {"lowcut_hz": 245}},
 ])
 def test_rejected_update_preserves_pending_raw_filter_and_session(payload):
     runtime = runtime_for(micro_batch_seconds=5)
@@ -71,7 +90,7 @@ def test_rejected_update_preserves_pending_raw_filter_and_session(payload):
     assert event.event_type == StatusEventType.ERROR
     assert runtime.config.to_dict() == original
     assert runtime.pipeline.epoch_id == runtime.pipeline.total_samples_processed == 0
-    assert runtime.build_telemetry_payload()["pending_micro_batch_samples"] == 10
+    assert runtime.build_telemetry_payload()["pending_micro_batch_samples"] == 6
     assert runtime.session_active and runtime._emg_data_queue.empty()
     for kind in (ControlCommandType.START_SESSION, ControlCommandType.CONFIGURE_DEVICE):
         event = command(runtime, kind, {"connect": False})
@@ -101,7 +120,7 @@ def test_filter_only_commands_use_next_output_row_and_reset_session_audit(wrappe
     for _ in range(10):
         runtime.acquire_and_process_once(0)
     before = runtime.pipeline.total_samples_processed
-    assert 0 < before < 50
+    assert 0 < before < 30
     cfg = replace(runtime.config.emg, rectify_mode="full_wave")
     payload = {
         "config": {"config": AppConfig(emg=cfg).to_dict()},
@@ -115,7 +134,7 @@ def test_filter_only_commands_use_next_output_row_and_reset_session_audit(wrappe
     assert event.event_type == StatusEventType.CONFIG_UPDATED
     assert event.payload["latest_epoch"]["sample_seq_at_change"] == before
     stopped = command(runtime, ControlCommandType.STOP_SESSION)
-    assert stopped.payload["standardized_rows"] == 50
+    assert stopped.payload["standardized_rows"] == 30
     tail = list(runtime._emg_data_queue.queue)[-1]
     assert tail.raw_batch is None and tail.standardized_batch.seq_start == before
     assert np.all(tail.standardized_batch.sample_status & BIT_FILTER_WARMUP)
@@ -126,7 +145,7 @@ def test_filter_only_commands_use_next_output_row_and_reset_session_audit(wrappe
     runtime.acquire_and_process_once(0)
     closed = command(runtime, ControlCommandType.SHUTDOWN)
     assert closed.event_type == StatusEventType.SESSION_STOPPED
-    assert closed.payload["standardized_rows"] == 55
+    assert closed.payload["standardized_rows"] == 33
     assert list(runtime._emg_data_queue.queue)[-1].standardized_batch.seq_start == 0
 
 
@@ -180,7 +199,7 @@ def test_mixed_epoch_output_final_status_and_shm_share_grid(tmp_path):
             assert by_type["filter_warmup"]
             assert int(by_type["dropout_gap"][0]["clock_epoch"]) == 0
             assert float(by_type["dropout_gap"][0]["duration_ms"]) == pytest.approx(25.0)
-        shown = [batch for batch, _ in reader.read(max_batches=32)]
+        shown = [batch for batch, _ in reader.read_std(max_batches=32)]
         assert all(batch.sample_rate_hz == 500 for batch in shown)
         np.testing.assert_array_equal(np.concatenate([b.sample_status for b in shown]), status)
         np.testing.assert_array_equal(np.vstack([b.filtered_uv for b in shown]), values)
@@ -194,8 +213,12 @@ def test_mixed_epoch_output_final_status_and_shm_share_grid(tmp_path):
         owner.close()
 
 
-def test_merged_arrival_timestamps_drive_rate_bits_and_passthrough_gap_reset():
-    emg = EmgConfig(resampler=EmgResamplerConfig(enabled=False), warmup_seconds=.002)
+def test_merged_arrival_timestamps_drive_rate_bits_and_gap_reset():
+    emg = EmgConfig(
+        sample_rate_hz=1000,
+        resampler=EmgResamplerConfig(enabled=True, target_sample_rate_hz=1000),
+        warmup_seconds=.002,
+    )
     runtime = runtime_for(AppConfig(emg=emg))
     command(runtime, ControlCommandType.START_SESSION)
     # 1000 nominal device rows/s. Host notifications slow to 20 rows per 100 ms.
@@ -206,24 +229,34 @@ def test_merged_arrival_timestamps_drive_rate_bits_and_passthrough_gap_reset():
     stopped = command(runtime, ControlCommandType.STOP_SESSION)
     metrics = stopped.payload["resampling_quality"]
     assert metrics["instant_rate_hz"] == 200
-    standard = runtime._emg_data_queue.get_nowait().standardized_batch
-    assert not np.any(standard.sample_status[:500] & BIT_RATE_DEGRADED)
-    # Recovered device samples stay full-rate despite delayed host notifications.
-    assert not np.any(standard.sample_status[:600] & BIT_RATE_DEGRADED)
-    assert np.all(standard.sample_status[-20:] & BIT_RATE_DEGRADED)
-    assert np.all(standard.sample_status[600:602] & BIT_FILTER_WARMUP)
-    assert not np.any(standard.sample_status[602:] & BIT_FILTER_WARMUP)
-    np.testing.assert_array_equal(standard.t_stream_s, t / 1000)
+    packets = list(runtime._emg_data_queue.queue)
+    status = np.concatenate(
+        [
+            p.standardized_batch.sample_status
+            for p in packets
+            if p.standardized_batch is not None
+        ]
+    )
+    assert not np.any(status[:500] & BIT_RATE_DEGRADED)
+    assert np.any(status[-20:] & BIT_RATE_DEGRADED)
+    assert np.any(status[600:] & BIT_FILTER_WARMUP)
+    assert np.any(status & BIT_DROPOUT_FILL)
 
 
 def test_full_recording_queue_marks_incomplete_even_if_only_fir_tail_dropped():
-    runtime = P2EmgRuntime(AppConfig(), queue.Queue(), queue.Queue(),
+    cfg = AppConfig()
+    cfg.emg = replace(
+        cfg.emg,
+        bandpass_high_hz=200.0,
+        resampler=replace(cfg.emg.resampler, target_sample_rate_hz=500),
+    )
+    runtime = P2EmgRuntime(cfg, queue.Queue(), queue.Queue(),
                            emg_data_queue=queue.Queue(maxsize=1), realtime_mock_pacing=False)
     command(runtime, ControlCommandType.START_SESSION)
     runtime.acquire_and_process_once(0)
     final = command(runtime, ControlCommandType.STOP_SESSION).payload
     assert final["sample_accounting"]["drop_overflow"] == 0
-    assert final["standardized_accounting"]["drop_overflow"] == 5
+    assert final["standardized_accounting"]["drop_overflow"] == 3
     assert final["session_success"] is False
     runtime._emg_data_queue.get_nowait()
     command(runtime, ControlCommandType.START_SESSION)

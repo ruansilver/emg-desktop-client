@@ -64,7 +64,10 @@ def fake_clients(monkeypatch, *, fail_connect=False, fail_cleanup=False):
     class Client:
         def __init__(self, target, **kwargs):
             self.callback = kwargs["disconnected_callback"]
-            self.services = SimpleNamespace(get_service=lambda _: object())
+            self.services = SimpleNamespace(
+                get_service=lambda _: object(),
+                get_characteristic=lambda _: object(),
+            )
             self.is_connected = False
             self.mtu_size = 247
             clients.append(self)

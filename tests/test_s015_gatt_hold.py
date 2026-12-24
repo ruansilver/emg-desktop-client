@@ -82,11 +82,10 @@ def test_same_scan_descriptor_connect_and_hold_before_any_fad(tmp_path, route):
     assert result["outcome"] == "gatt_hold_completed"
     assert result["hold_elapsed_seconds"] >= 12
     assert transport.calls == [("scan", 20, TARGET), (
-        "connect", TARGET, 15, (BleConstants.SERVICE_UUID_PRIMARY,
-                               BleConstants.SERVICE_UUID_ALTERNATE))]
+        "connect", TARGET, 15, (BleConstants.SERVICE_UUID_PRIMARY,))]
     assert transport._last_raw_device is transport.descriptor
     assert transport.connect_call_count == 1 and transport.reads == 1
-    assert not transport.written_commands
+    assert not transport.written_opcodes
     assert not transport.fad2_subscribed and not transport.fad3_subscribed
     assert not transport.is_connected() and result["cleanup"]["disconnected"]
     assert result["simulated"] and result["att_evidence"] == "simulated"
@@ -122,7 +121,7 @@ def test_failure_stages_cancel_and_cleanup(tmp_path, monkeypatch, failure, outco
         result = run_p2_probe(runtime, options(tmp_path), transport=transport)
     assert result["outcome"] == outcome
     assert result["cleanup"]["disconnected"]
-    assert not transport.written_commands and transport.reads <= 1
+    assert not transport.written_opcodes and transport.reads <= 1
     assert transport.connect_call_count <= 1
     assert not transport.fad2_subscribed
     assert json.loads((tmp_path / "gatt-probe.json").read_text())["outcome"] == outcome

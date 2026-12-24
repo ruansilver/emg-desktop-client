@@ -1,8 +1,7 @@
-"""P008: local stop, optional cmd5 response, and connection maintenance without radio access."""
+"""Pure-V5 persistent connection maintenance, local stop safety, and idle/active reconnects."""
 
 from __future__ import annotations
 
-import json
 import queue
 import threading
 
@@ -17,7 +16,7 @@ from emg_client.emg.ble_source import (
     BleDiscoveredDevice,
     SimulatedBleGattTransport,
 )
-from emg_client.emg.contracts import BleConstants, BleDeviceConfig
+from emg_client.emg.contracts import BleConstants, BleDeviceConfig, V5ErrCode, V5Opcode
 from emg_client.emg.mock_source import MockEmgSource
 from emg_client.processes.p2_emg import P2EmgRuntime
 
@@ -26,18 +25,27 @@ def connected_source():
     clock = VirtualClock()
     transport = SimulatedBleGattTransport()
     source = BleakEmgSource(
-        transport=transport, source_kind="mock", clock_fn=clock.now, sleep_fn=clock.sleep,
-        ble_config=BleDeviceConfig(tick_unit="us", handshake_timeout_ms=100),
+        transport=transport,
+        source_kind="mock",
+        clock_fn=clock.now,
+        sleep_fn=clock.sleep,
+        ble_config=BleDeviceConfig(
+            tick_unit="us", handshake_timeout_ms=100, command_timeout_ms=100, drain_timeout_ms=100
+        ),
     )
     source.connect()
     return source, transport, clock
 
 
-def no_stop_ack(transport):
+def no_stop_ack(transport: SimulatedBleGattTransport) -> None:
     write = transport.write_fad1
 
     def submit(payload, **kwargs):
-        transport.auto_ack_fad2 = json.loads(payload)["cmd"] != 5
+        is_stop = len(payload) >= 2 and payload[1] in (
+            int(V5Opcode.STOP_STREAM),
+            int(V5Opcode.QUERY_TXN),
+        )
+        transport.auto_ack_fad2 = not is_stop
         try:
             write(payload, **kwargs)
         finally:
@@ -46,51 +54,50 @@ def no_stop_ack(transport):
     transport.write_fad1 = submit
 
 
-def test_stop_without_ack_returns_immediately_keeps_link_and_has_no_cross_session_packets():
-    source, transport, clock = connected_source()
+def test_stop_without_ack_keeps_link_and_has_no_cross_session_packets():
+    source, transport, _ = connected_source()
     no_stop_ack(transport)
-    packets = MockEmgSource(tick_unit="us")
+    pkt_n = BleConstants.FAD3_DEFAULT_MAX_N
     try:
         source.start_stream()
-        transport.push_fad3_packet(packets.build_next_fad3_packet())
-        before = clock.now()
+        packets = MockEmgSource(tick_unit="us", stream_id=source.active_stream_id)
+        transport.push_fad3_packet(packets.build_next_fad3_packet(pkt_n))
         source.stop_stream()
-        assert clock.now() == before
         assert source.is_connected and not source.is_streaming
         assert transport.disconnect_call_count == 0
-        assert source.link_diagnostics.stop_response_status == "unconfirmed"
-        assert source.link_diagnostics.command_ack_timeout_count == 0
-        assert source.drain_buffered_batch().sample_count == 10
+        assert source.link_diagnostics.stop_response_status == "timeout"
+        assert source.link_diagnostics.stop_ack_timeout_count == 1
+        assert source.drain_buffered_batch().sample_count == pkt_n
         old_epoch = source.diagnostics.clock_epoch_count
-        transport.push_fad3_packet(packets.build_next_fad3_packet())
+        transport.push_fad3_packet(packets.build_next_fad3_packet(pkt_n))
         assert source.notification_accounting()["inactive"] == 1
         assert source.notification_accounting()["pending"] == 0
-        clock.sleep(0.2)
-        source.maintain_connection()
-        assert source.link_diagnostics.stop_ack_timeout_count == 1
         source.start_stream()
-        transport.push_fad3_packet(MockEmgSource(tick_unit="us").build_next_fad3_packet())
+        next_packets = MockEmgSource(tick_unit="us", stream_id=source.active_stream_id)
+        transport.push_fad3_packet(next_packets.build_next_fad3_packet(pkt_n))
         batch = source.read_batch(0)
-        assert batch.sample_count == 10 and batch.seq_start == 10
+        assert batch is not None and batch.sample_count == pkt_n and batch.seq_start == pkt_n
         assert source.diagnostics.clock_epoch_count == old_epoch + 1
         assert source.notification_accounting()["discarded"] == 0
     finally:
         source.disconnect()
 
 
-@pytest.mark.parametrize("status", ["ok", "error"])
-def test_delayed_stop_response_is_observed_without_changing_local_stop(status):
+@pytest.mark.parametrize("rejected", [False, True])
+def test_stop_response_status_is_recorded_without_dropping_persistent_link(rejected):
     source, transport, _ = connected_source()
-    no_stop_ack(transport)
+    if rejected:
+        transport.reject_opcodes[V5Opcode.STOP_STREAM] = V5ErrCode.STREAM_MISMATCH
     try:
         source.start_stream()
         source.stop_stream()
-        transport._fad2_cb(json.dumps({"cmd": 5, "req": 202, "status": status}).encode())
         assert source.link_diagnostics.stop_response_status == (
-            "acknowledged" if status == "ok" else "rejected"
+            "rejected" if rejected else "acknowledged"
         )
         assert source.is_connected and not source.is_streaming
-        assert source.link_diagnostics.command_rejected_count == 0
+        transport.reject_opcodes.clear()
+        transport._streaming = False
+        transport._active_stream_id = 0
         source.start_stream()
         assert source.is_streaming
     finally:
@@ -98,18 +105,15 @@ def test_delayed_stop_response_is_observed_without_changing_local_stop(status):
 
 
 @pytest.mark.parametrize("started", [False, True])
-def test_connection_heartbeat_runs_before_first_capture_and_after_stop(started):
+def test_idle_maintain_connection_keeps_link_healthy_without_spurious_disconnect(started):
     source, transport, clock = connected_source()
     try:
         if started:
             source.start_stream()
             source.stop_stream()
-        transport.auto_ack_fad2 = False
         for _ in range(3):
             clock.sleep(5.1)
             source.maintain_connection()
-        assert source.link_diagnostics.cmd4_heartbeat_sent_count == 3
-        assert source.link_diagnostics.heartbeat_ack_timeout_count == 2
         assert source.is_connected and not source.is_streaming
         assert transport.disconnect_call_count == 0
         assert source.link_diagnostics.watchdog_trigger_count == 0
@@ -123,14 +127,14 @@ def test_idle_disconnect_releases_stale_transport_and_recovers_phase1_only():
         source.start_stream()
         source.stop_stream()
         transport.simulate_unexpected_disconnect()
-        starts = source.link_diagnostics.cmd3_start_sent_count
+        starts = source.link_diagnostics.start_stream_sent_count
         before = clock.now()
         source.maintain_connection()
         assert clock.now() == before, "Idle recovery has no initial backoff sleep"
         assert transport.disconnect_call_count == 1
         assert source.is_connected and not source.is_streaming
         assert source.link_diagnostics.reconnect_success_count == 1
-        assert source.link_diagnostics.cmd3_start_sent_count == starts
+        assert source.link_diagnostics.start_stream_sent_count == starts
         source.start_stream()
         assert source.is_streaming
     finally:
@@ -173,21 +177,24 @@ def test_powered_off_idle_target_uses_bounded_scans_and_cancellable_backoff():
 
 
 def test_p2_idle_loop_drives_connection_maintenance_and_keeps_stop_snapshot_honest():
-    source, transport, clock = connected_source()
+    source, transport, _ = connected_source()
     no_stop_ack(transport)
     statuses = queue.Queue()
     runtime = P2EmgRuntime(AppConfig(), queue.Queue(), statuses, source=source)
     try:
-        runtime.handle_command(ControlCommand(ControlCommandType.START_SESSION, ProcessRole.P2_EMG,
-                                              "start"))
-        runtime.handle_command(ControlCommand(ControlCommandType.STOP_SESSION, ProcessRole.P2_EMG,
-                                              "stop"))
+        runtime.handle_command(
+            ControlCommand(ControlCommandType.START_SESSION, ProcessRole.P2_EMG, "start")
+        )
+        runtime.handle_command(
+            ControlCommand(ControlCommandType.STOP_SESSION, ProcessRole.P2_EMG, "stop")
+        )
         stopped = list(statuses.queue)[-1].payload
         assert stopped["quality_metrics"]["stop_command"]["ack_required"] is False
-        assert stopped["quality_metrics"]["stop_command"]["response_status"] == "unconfirmed"
-        clock.sleep(5.1)
+        assert stopped["quality_metrics"]["stop_command"]["response_status"] == "timeout"
+        transport.simulate_unexpected_disconnect()
         runtime.maintain_idle_connection()
-        assert source.link_diagnostics.cmd4_heartbeat_sent_count == 1
+        assert source.is_connected and not source.is_streaming
+        assert source.link_diagnostics.reconnect_success_count == 1
     finally:
         source.disconnect()
 
@@ -197,7 +204,7 @@ def test_operator_readiness_keeps_connection_serviced_without_starting_recovery_
     serviced = threading.Event()
 
     def confirm(_):
-        assert serviced.wait(2), "Waiting for Enter must not suspend the connection heartbeat"
+        assert serviced.wait(2), "Waiting for Enter must not suspend idle maintenance"
         return ""
 
     runner = LinkAcceptance(LinkOptions(), evidence, confirmation_fn=confirm)
@@ -205,11 +212,14 @@ def test_operator_readiness_keeps_connection_serviced_without_starting_recovery_
     runner.source = source
     runner.runtime = P2EmgRuntime(AppConfig(), queue.Queue(), runner.status_queue, source=source)
     maintain = runner.runtime.maintain_idle_connection
+    ticks = 0
 
     def tick():
-        clock.sleep(5.1)
+        nonlocal ticks
+        clock.sleep(0.1)
         maintain()
-        if source.link_diagnostics.cmd4_heartbeat_sent_count:
+        ticks += 1
+        if ticks >= 2:
             serviced.set()
 
     runner.runtime.maintain_idle_connection = tick
@@ -227,22 +237,28 @@ def test_link_suite_without_stop_replies_still_restarts_and_recovers_new_samples
     transport = SimulatedBleGattTransport()
     no_stop_ack(transport)
     runner = LinkAcceptance(
-        LinkOptions(device_id="AA:BB:CC:DD:EE:01", duration_seconds=0.1,
-                    stop_seconds=6, restart_seconds=0.1,
-                    recovery_seconds=10, tick_unit="us"), evidence, transport=transport,
+        LinkOptions(
+            device_id="AA:BB:CC:DD:EE:01",
+            duration_seconds=0.1,
+            stop_seconds=2,
+            restart_seconds=0.1,
+            recovery_seconds=10,
+            tick_unit="us",
+        ),
+        evidence,
+        transport=transport,
     )
     runner.run()
     phases = {phase["name"]: phase for phase in evidence.report["phases"]}
     assert phases["stop_hold"]["stop_ack_required"] is False
     assert phases["stop_hold"]["local_collection_stopped"]
     assert phases["stop_hold"]["still_connected"]
-    assert phases["stop_hold"]["counter_deltas"]["link"]["cmd4_heartbeat_sent_count"] >= 1
     assert phases["restart_stream"]["samples"] > 0
     assert phases["controlled_disconnect"]["recovery_observed"]
     assert phases["controlled_disconnect"]["post_reconnect_samples"] > 0
     final = evidence.report["link_final"]
     assert final["link"]["stop_ack_count"] == 0
-    assert final["link"]["command_ack_timeout_count"] == 0
+    assert final["link"]["stop_ack_timeout_count"] >= 1
     assert final["link"]["reconnect_success_count"] == 1
     assert final["notifications"]["pending"] == final["notifications"]["discarded"] == 0
 
@@ -258,34 +274,17 @@ def test_idle_physical_disconnect_cleanup_does_not_reconnect_when_disabled():
     assert not source.is_connected
 
 
-def test_idle_heartbeat_write_failure_releases_link_and_recovers_without_opening_stream():
-    source, transport, clock = connected_source()
-    write = transport.write_fad1
-
-    def fail_heartbeat(payload, **kwargs):
-        if json.loads(payload)["cmd"] == 4:
-            raise OSError("Heartbeat transport write failed")
-        write(payload, **kwargs)
-
-    transport.write_fad1 = fail_heartbeat
-    try:
-        clock.sleep(5.1)
-        source.maintain_connection()
-        source.maintain_connection()
-        assert transport.disconnect_call_count == 1
-        assert source.link_diagnostics.reconnect_success_count == 1
-        assert source.is_connected and not source.is_streaming
-    finally:
-        source.disconnect()
-
-
 def test_start_pressed_before_idle_reconnect_refreshes_native_descriptor():
     source, transport, _ = connected_source()
     old, fresh = object(), object()
 
     def device(raw):
-        return BleDiscoveredDevice(source.device_id, "wristband2", raw_device=raw,
-                                   service_uuids=(BleConstants.SERVICE_UUID_PRIMARY,))
+        return BleDiscoveredDevice(
+            source.device_id,
+            "wristband2",
+            raw_device=raw,
+            service_uuids=(BleConstants.SERVICE_UUID_PRIMARY,),
+        )
 
     runtime = P2EmgRuntime(AppConfig(), queue.Queue(), queue.Queue(), source=source)
     runtime._ble_devices[source.device_id] = device(old)
@@ -293,43 +292,49 @@ def test_start_pressed_before_idle_reconnect_refreshes_native_descriptor():
     transport.simulate_unexpected_disconnect()
     transport.discovered_devices = [device(fresh)]
     try:
-        runtime.handle_command(ControlCommand(ControlCommandType.START_SESSION, ProcessRole.P2_EMG,
-                                              "restart-before-idle-poll"))
+        runtime.handle_command(
+            ControlCommand(
+                ControlCommandType.START_SESSION, ProcessRole.P2_EMG, "restart-before-idle-poll"
+            )
+        )
         assert runtime.session_active and source.is_streaming
         assert transport._last_raw_device is fresh
     finally:
         source.disconnect()
 
 
-def test_active_session_retries_after_phase2_failure_exhausts_one_recovery_cycle():
-    source, transport, _ = connected_source()
-    source._max_reconnect_attempts = 1
-    runtime = P2EmgRuntime(AppConfig(), queue.Queue(), queue.Queue(), source=source)
-    write = transport.write_fad1
-
-    def fail_config(payload, **kwargs):
-        transport.auto_ack_fad2 = json.loads(payload)["cmd"] != 8
-        write(payload, **kwargs)
-        transport.auto_ack_fad2 = True
-
+def test_emg_only_auto_resume_retries_after_phase2_timeout_and_recovers():
+    source, transport, clock = connected_source()
+    cfg = AppConfig()
+    cfg.collection_mode = "emg_only"
+    cfg.emg_only_auto_resume_on_disconnect = True
+    runtime = P2EmgRuntime(cfg, queue.Queue(), queue.Queue(), source=source)
+    pkt_n = BleConstants.FAD3_DEFAULT_MAX_N
     try:
-        runtime.handle_command(ControlCommand(ControlCommandType.START_SESSION, ProcessRole.P2_EMG,
-                                              "start"))
+        runtime.handle_command(
+            ControlCommand(
+                ControlCommandType.START_SESSION,
+                ProcessRole.P2_EMG,
+                "start",
+                {"collection_mode": "emg_only", "emg_only_auto_resume_on_disconnect": True},
+            )
+        )
         transport.simulate_unexpected_disconnect()
-        transport.write_fad1 = fail_config
+        # First resume attempt: drop SET_CONFIG ACKs so phase2 times out (transient)
+        transport.drop_next_fad2_acks = 10
         runtime.acquire_and_process_once(0)
-        assert source.link_diagnostics.reconnect_failure_count == 1
         assert runtime.session_active
-        transport.write_fad1 = write
+        # Advance virtual clock past backoff and allow phase2 to succeed
+        transport.drop_next_fad2_acks = 0
+        clock.sleep(10.0)
         runtime.acquire_and_process_once(0)
-        assert source.link_diagnostics.reconnect_success_count == 1
-        transport.push_fad3_packet(MockEmgSource(tick_unit="us").build_next_fad3_packet())
-        assert runtime.acquire_and_process_once(0) is None
-        assert runtime._reorder.pending_samples == 10
-        runtime.handle_command(ControlCommand(ControlCommandType.STOP_SESSION,
-                                              ProcessRole.P2_EMG, "flush"))
-        assert runtime.sample_accounting.enqueued == 10
+        assert source.is_streaming and source.link_diagnostics.reconnect_success_count >= 1
+        packets = MockEmgSource(tick_unit="us", stream_id=source.active_stream_id)
+        transport.push_fad3_packet(packets.build_next_fad3_packet(pkt_n))
+        runtime.acquire_and_process_once(0)
+        runtime.handle_command(
+            ControlCommand(ControlCommandType.STOP_SESSION, ProcessRole.P2_EMG, "flush")
+        )
+        assert runtime.sample_accounting.enqueued == pkt_n
     finally:
-        transport.write_fad1 = write
-        transport.auto_ack_fad2 = True
         source.disconnect()

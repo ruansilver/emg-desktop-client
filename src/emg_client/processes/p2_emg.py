@@ -585,13 +585,21 @@ class P2EmgRuntime:
             ),
         )
 
-    def _step_emg_only_resume(self) -> None:
-        """Attempt one non-blocking reconnect + identity/config verification for emg_only."""
+    def _emg_only_resume_backoff_ms(self) -> int:
         assert isinstance(self._source, BleakEmgSource)
-        now_ns = self._source.clock_mono_ns()
-        if now_ns < self._next_resume_attempt_ns:
-            return
+        base_ms = min(self._source.ble_config.reconnect_backoff_base_ms, 5000)
+        max_ms = max(base_ms, min(self._source.ble_config.reconnect_backoff_max_ms, 5000))
+        return calculate_reconnect_backoff_ms(
+            self._reconnect_attempt_index,
+            base_ms=base_ms,
+            max_ms=max_ms,
+        )
+
+    def _execute_emg_only_resume_attempt(self) -> None:
+        assert isinstance(self._source, BleakEmgSource)
         self._reconnect_attempt_index += 1
+        with self._source._notification_lock:
+            self._source._link_diagnostics.reconnect_attempt_count += 1
         try:
             self._source._prepare_reconnect()
             connected_p1 = self._source._reconnect_once(
@@ -602,12 +610,15 @@ class P2EmgRuntime:
             self._reject_emg_only_resume(f"重连握手被设备拒绝或硬件异常：{exc}")
             return
 
+        if self._source._control_cancel.is_set() or self._shutting_down or not self._session_active:
+            try:
+                self._source.disconnect()
+            except Exception:
+                pass
+            return
+
         if not connected_p1:
-            delay_ms = calculate_reconnect_backoff_ms(
-                self._reconnect_attempt_index,
-                base_ms=self._source.ble_config.reconnect_backoff_base_ms,
-                max_ms=min(self._source.ble_config.reconnect_backoff_max_ms, 5000),
-            )
+            delay_ms = self._emg_only_resume_backoff_ms()
             self._next_resume_attempt_ns = self._source.clock_mono_ns() + delay_ms * 1_000_000
             return
 
@@ -616,17 +627,23 @@ class P2EmgRuntime:
             self._reject_emg_only_resume(reason)
             return
 
+        if self._source._control_cancel.is_set() or self._shutting_down or not self._session_active:
+            try:
+                self._source.disconnect()
+            except Exception:
+                pass
+            return
+
         try:
             self._source._perform_phase2_start()
         except (BleCommandRejected, NonV5FirmwareError, V5HardwareFaultError) as exc:
             self._reject_emg_only_resume(f"重连启动采样流失败：{exc}")
             return
-        except Exception:
-            delay_ms = calculate_reconnect_backoff_ms(
-                self._reconnect_attempt_index,
-                base_ms=self._source.ble_config.reconnect_backoff_base_ms,
-                max_ms=min(self._source.ble_config.reconnect_backoff_max_ms, 5000),
-            )
+        except Exception as exc:
+            if "effective rate mismatch" in str(exc):
+                self._reject_emg_only_resume(f"重连后设备生效采样率码不匹配，拒绝续录：{exc}")
+                return
+            delay_ms = self._emg_only_resume_backoff_ms()
             self._next_resume_attempt_ns = self._source.clock_mono_ns() + delay_ms * 1_000_000
             return
 
@@ -659,6 +676,23 @@ class P2EmgRuntime:
                 "banner_text": f"数据存在断联（已断连 {self._disconnect_count} 次，已校验并续录）",
             },
         )
+
+    def _step_emg_only_resume(self) -> None:
+        """Attempt one non-blocking reconnect + identity/config verification for emg_only."""
+        assert isinstance(self._source, BleakEmgSource)
+        if self._source._background_control:
+            self._source.poll_control()
+            if self._source.control_busy:
+                return
+        now_ns = self._source.clock_mono_ns()
+        if now_ns < self._next_resume_attempt_ns:
+            return
+        if self._source._background_control:
+            self._source._schedule_control(
+                "emg_only_resume", self._execute_emg_only_resume_attempt
+            )
+            return
+        self._execute_emg_only_resume_attempt()
 
     def _live_arrival_rate(self, now: float) -> float | None:
         start_mono = self._session_start_mono if self._session_active else self._preview_start_mono
@@ -1816,6 +1850,10 @@ class P2EmgRuntime:
 
         if cmd.command_type == ControlCommandType.STOP_SESSION:
             if self._session_active and self._reconnecting_for_resume:
+                if isinstance(self._source, BleakEmgSource):
+                    self._source.cancel_control()
+                    self._source._streaming = False
+                    self._source._stream_start_requested = False
                 now_ns = self._source.clock_mono_ns()
                 self._emit_disconnect_gap_to_storage(
                     end_host_ns=now_ns, resumed=False, reason_detail="stopped_while_reconnecting"
@@ -1856,16 +1894,22 @@ class P2EmgRuntime:
                 if isinstance(self._source, BleakEmgSource) and self._source.active_stream_id != 0:
                     try:
                         mark_resp = self._source.send_mark(V5MarkKind.RECORD_END)
+                        pending_dev = 0
+                        try:
+                            stats = self._source.get_device_stats(mark_resp.stream_id)
+                            pending_dev = int(stats.page2.pending_samples)
+                        except (RuntimeError, ConnectionError, TimeoutError, BleCommandRejected):
+                            pending_dev = 0
                         self._reorder.begin_mark_record_end(
                             mark_resp.stream_id,
                             mark_resp.mark_slot,
                             self._source.clock_mono_ns(),
-                            pending_device_samples=mark_resp.pending_samples,
+                            pending_device_samples=pending_dev,
                         )
                         self._drain_received_tail(record_to_storage=True)
                         if (
                             not self._reorder.mark_drain_state.completed
-                            and mark_resp.pending_samples == 0
+                            and pending_dev == 0
                         ):
                             tail_batches, _ = self._reorder.complete_mark_drain_from_device_empty(
                                 self._source.clock_mono_ns()

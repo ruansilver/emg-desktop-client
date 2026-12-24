@@ -182,9 +182,13 @@ def test_hot_update_audits_standardized_rows_and_rewarms(strategy: str) -> None:
 
 
 def test_effective_factory_and_harmonic_edge_compatibility() -> None:
-    app = AppConfig.from_dict({"emg": {
-        "notch_strategy": "comb", "warmup_seconds": 0.2, "segment_reset_mode": "zero",
-    }})
+    app = AppConfig(emg=EmgConfig(
+        notch_strategy="comb",
+        warmup_seconds=0.2,
+        segment_reset_mode="zero",
+        bandpass_high_hz=200.0,
+        resampler=EmgResamplerConfig(enabled=True, target_sample_rate_hz=500),
+    ))
     cfg = EmgPipelineConfig.from_emg_config(app.emg, effective_rate=True)
     hardware_cfg = EmgPipelineConfig.from_emg_config(app.emg)
     assert cfg.fs == 500 and hardware_cfg.fs == 1000
@@ -206,8 +210,8 @@ def test_effective_factory_and_harmonic_edge_compatibility() -> None:
     assert legacy.notch_stage.harmonic_frequencies_hz[-1] == 450.0
     assert legacy.latest_epoch.warmup_samples == 500
 
-    passthrough = EmgConfig(resampler=EmgResamplerConfig(enabled=False))
-    assert EmgPipelineConfig.from_emg_config(passthrough, effective_rate=True).fs == 1000
+    default_1to1 = EmgConfig()
+    assert EmgPipelineConfig.from_emg_config(default_1to1, effective_rate=True).fs == 1000
     with pytest.raises(ConfigValidationError, match="sample_rate_hz must be between 50 and 4000"):
         EmgConfig(sample_rate_hz=49).validate()
     with pytest.raises(ConfigValidationError, match="warmup_seconds"):

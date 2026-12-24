@@ -29,7 +29,7 @@ def config(window: float = 0.15, rate: int = 1000) -> EmgConfig:
         tick_unit="us",
         reorder_window_seconds=window,
         enable_bandpass=False,
-        resampler={"enabled": False},
+        resampler={"enabled": True, "target_sample_rate_hz": rate},
     )
 
 

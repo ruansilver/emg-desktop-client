@@ -638,7 +638,19 @@ class BleakGattTransport(BleGattTransport):
                     "device_name": device_name,
                     "rssi": rssi,
                     "service_uuids": list(service_uuids),
+                    "manufacturer_data": {
+                        str(k): bytes(v).hex()
+                        for k, v in (getattr(adv_data, "manufacturer_data", {}) or {}).items()
+                    },
+                    "service_data": {
+                        str(k): bytes(v).hex()
+                        for k, v in (getattr(adv_data, "service_data", {}) or {}).items()
+                    },
+                    "tx_power": getattr(adv_data, "tx_power", None),
                 }
+                details = getattr(ble_dev, "details", None)
+                if isinstance(details, dict):
+                    row["platform_path"] = details.get("path")
                 if valid_id:
                     key = row["device_id"]
                     previous = observed.get(key)
@@ -805,6 +817,7 @@ class BleakGattTransport(BleGattTransport):
                 if self._client is client:
                     self._client = None
                 try:
+                    self._diagnostic_event("native_disconnect_requested", reason="connect_failed")
                     await asyncio.wait_for(client.disconnect(), timeout=5.0)
                 except Exception as cleanup_exc:
                     self._record_backend_error("Failed connection cleanup", cleanup_exc)
@@ -941,6 +954,33 @@ class BleakGattTransport(BleGattTransport):
             return None
         return None
 
+    def read_gatt_probe(self, timeout_s: float = 3.0) -> dict[str, Any] | None:
+        client = self._client
+        if client is None or not client.is_connected:
+            raise ConnectionError("GATT disconnected before fresh read")
+
+        async def _read() -> dict[str, Any] | None:
+            services = client.services
+            characteristic = services.get_characteristic(BleConstants.CHAR_BATTERY_LEVEL)
+            if characteristic is None and self._ble_adapter.platform == HostPlatform.LINUX:
+                from bleak.backends.bluezdbus.manager import get_global_bluez_manager
+
+                manager = await get_global_bluez_manager()
+                services = await manager.get_services(client._backend._device_path, False, None)
+                characteristic = services.get_characteristic(BleConstants.CHAR_BATTERY_LEVEL)
+            if characteristic is None or "read" not in characteristic.properties:
+                return None
+            raw = await client.read_gatt_char(characteristic, use_cached=False)
+            return {
+                "uuid": characteristic.uuid,
+                "handle": characteristic.handle,
+                "handle_scope": "backend characteristic; HCI value handle may differ",
+                "value_hex": bytes(raw).hex(),
+                "use_cached": False,
+            }
+
+        return self._run_coro(_read(), timeout_s=timeout_s)
+
 
 class SimulatedBleGattTransport(BleGattTransport):
     """Deterministic in-memory pure-V5 GATT firmware simulator for offline testing."""
@@ -1005,6 +1045,7 @@ class SimulatedBleGattTransport(BleGattTransport):
         # Simulated firmware state machine
         self._connected: bool = False
         self._connected_device_id: str | None = None
+        self._last_raw_device: Any = None
         self._last_requested_services: tuple[str, ...] = ()
         self._disconnect_cb: Callable[[], None] | None = None
         self._fad2_cb: Callable[[bytes], None] | None = None
@@ -1081,8 +1122,9 @@ class SimulatedBleGattTransport(BleGattTransport):
         services: Sequence[str] = (),
         disconnect_cb: Callable[[], None] | None = None,
     ) -> tuple[str, int]:
-        _ = (raw_device, timeout_s)
+        _ = timeout_s
         self.connect_call_count += 1
+        self._last_raw_device = raw_device
         self._last_requested_services = tuple(services)
         if self.connect_failures_remaining > 0:
             self.connect_failures_remaining -= 1
@@ -1487,6 +1529,18 @@ class SimulatedBleGattTransport(BleGattTransport):
         if self.battery_pct == BleConstants.BATTERY_UNKNOWN or self.battery_pct > 100:
             return None
         return self.battery_pct
+
+    def read_gatt_probe(self, timeout_s: float = 3.0) -> dict[str, Any] | None:
+        if not self._connected:
+            raise ConnectionError("Simulated link disconnected")
+        if self.battery_pct == BleConstants.BATTERY_UNKNOWN or self.battery_pct > 100:
+            return None
+        return {
+            "uuid": BleConstants.CHAR_BATTERY_LEVEL,
+            "handle": 12,
+            "value_hex": bytes([int(self.battery_pct)]).hex(),
+            "use_cached": False,
+        }
 
     def push_fad3_packet(self, packet: bytes) -> None:
         if not self._connected or self._fad3_cb is None:
@@ -2173,6 +2227,11 @@ class BleakEmgSource(EmgDeviceSource):
         resp, _ = self._execute_ctrl_txn(V5Opcode.SET_CONFIG, payload, tid)
         if not isinstance(resp, V5SetConfigResponse):
             raise RuntimeError(f"Unexpected response to SET_CONFIG: {resp!r}")
+        if resp.rate_code != rc:
+            raise RuntimeError(
+                f"V5 SET_CONFIG effective rate mismatch: requested code={rc} ({rate_hz} Hz), "
+                f"got code={resp.rate_code}"
+            )
         self._active_cfg_ver = resp.cfg_ver
         self._last_set_config_resp = resp
         with self._notification_lock:
@@ -2540,6 +2599,10 @@ class BleakEmgSource(EmgDeviceSource):
                     with self._notification_lock:
                         self._link_diagnostics.stop_rejected_count += 1
                         self._link_diagnostics.stop_response_status = "rejected"
+                except Exception:
+                    with self._notification_lock:
+                        self._link_diagnostics.stop_response_status = "write_failed"
+                    raise
             else:
                 with self._notification_lock:
                     self._link_diagnostics.stop_response_status = "disconnected_before_write"

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import time
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from emg_client.acceptance.evidence import (
@@ -23,7 +23,7 @@ def run_product(
     mode: str,
     device_id: str | None,
     sample_rate: int,
-    tick_unit: str = "ms",
+    tick_unit: str = "us",
     scan_adapter: str | None = None,
     config_path: Path | None = None,
     continuous_seconds: float = 15,
@@ -60,6 +60,11 @@ def run_product(
     config.emg.target_device_id = (
         None if mode == "mock" and not probe_before_product else device_id)
     config.emg.sample_rate_hz = sample_rate
+    if config.emg.resampler.target_sample_rate_hz > sample_rate:
+        config.emg.resampler = replace(config.emg.resampler, target_sample_rate_hz=sample_rate)
+    nyquist_cap = config.emg.resampler.target_sample_rate_hz / 2.0 - 10.0
+    if config.emg.bandpass_high_hz > nyquist_cap:
+        config.emg.bandpass_high_hz = max(config.emg.bandpass_low_hz + 10.0, nyquist_cap)
     config.emg.tick_unit = tick_unit
     if scan_adapter is not None:
         config.emg.bluez_adapter = scan_adapter

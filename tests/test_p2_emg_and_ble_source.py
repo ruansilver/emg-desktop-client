@@ -317,7 +317,7 @@ def test_p2_emg_runtime_2000hz_5min_equivalent_conservation_and_hot_reload(
     for i in range(50_000):
         if i == 25_000:
             next_row = runtime.pipeline.total_samples_processed
-            assert 0 < next_row < 75_000
+            assert 0 < next_row < 160_000
             t0 = time.monotonic()
             runtime.handle_command(
                 ControlCommand(
@@ -354,7 +354,7 @@ def test_p2_emg_runtime_2000hz_5min_equivalent_conservation_and_hot_reload(
     assert stopped.event_type == StatusEventType.SESSION_STOPPED
     assert stopped.payload["is_connected"] and not stopped.payload["is_streaming"]
     assert stopped.payload["sample_accounting"]["enqueued"] == 600_000
-    assert stopped.payload["standardized_rows"] == 150_000
+    assert stopped.payload["standardized_rows"] == 300_000
     for account in (
         runtime.data_accounting,
         runtime.sample_accounting,
@@ -378,13 +378,13 @@ def test_p2_emg_runtime_2000hz_5min_equivalent_conservation_and_hot_reload(
     )
     summary = storage.last_finalize_summary
     assert summary is not None
-    assert (summary.emg_raw_rows, summary.emg_rows) == (600_000, 150_000)
+    assert (summary.emg_raw_rows, summary.emg_rows) == (600_000, 300_000)
     with ZipFile(summary.zip_path) as bundle:
         quality = json.loads(bundle.read("quality.json"))
         assert quality["filter_epochs"] == stopped.payload["filter_epochs"]
         audit = quality["resampling_quality"]
         assert audit["raw_samples_received"] == 600_000
-        assert audit["standardized_samples_written"] == 150_000
+        assert audit["standardized_samples_written"] == 300_000
         with bundle.open("emg_status.rle.csv") as stream:
             status = decode_rle_status(io.TextIOWrapper(stream), summary.emg_rows)
         assert hashlib.sha256(status).digest() == expected_status.digest()
@@ -392,7 +392,7 @@ def test_p2_emg_runtime_2000hz_5min_equivalent_conservation_and_hot_reload(
             intervals = list(csv.DictReader(io.TextIOWrapper(stream)))
         reloads = [r for r in intervals if r["interval_type"] == "filter_hot_reload"]
         assert len(reloads) == 1
-        assert float(reloads[0]["start_s"]) == pytest.approx(1 + next_row / 500, abs=1e-6)
+        assert float(reloads[0]["start_s"]) == pytest.approx(1 + next_row / 1000, abs=1e-6)
 
 
 def test_spawn_p2_emg_process_2000hz_live_streaming_hot_reload_and_clean_exit() -> None:

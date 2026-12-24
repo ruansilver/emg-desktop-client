@@ -45,10 +45,10 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--device-name", default="wristband2")
     parser.add_argument("--sample-rate", type=int, default=2000)
-    parser.add_argument("--tick-unit", choices=("ms", "us"), default="ms",
-                        help="Legacy 0x02 timestamp unit; 0x03/0x04 automatically use us")
-    parser.add_argument("--mock-wire-protocol", choices=("0x02", "0x03", "0x04"), default="0x02",
-                        help="Synthetic FAD3 protocol for --mode mock --suite link")
+    parser.add_argument("--tick-unit", choices=("us",), default="us",
+                        help="Pure V5 (0x05) timestamp unit (always us)")
+    parser.add_argument("--mock-wire-protocol", choices=("0x05",), default="0x05",
+                        help="Synthetic FAD3 protocol for --mode mock --suite link (pure V5 0x05)")
     parser.add_argument("--scan-seconds", type=positive_seconds, default=30)
     parser.add_argument("--scan-adapter", help="Linux BLE controller for all suites, e.g. hci0")
     parser.add_argument(
@@ -150,9 +150,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.suite == "product" and not args.close_after_product:
             parser.error("product --hci-monitor requires --close-after-product to bound capture")
         args.scan_adapter = args.scan_adapter or "hci0"
-    if not 50 <= args.sample_rate <= 4000:
-        parser.error("--sample-rate must be in 50..4000 Hz")
-    if args.mock_wire_protocol != "0x02" and (args.mode != "mock" or args.suite != "link"):
+    if args.sample_rate not in (250, 500, 1000, 1200, 2000):
+        parser.error("--sample-rate must be one of V5 supported rates: 250, 500, 1000, 1200, 2000")
+    if args.mock_wire_protocol != "0x05" and (args.mode != "mock" or args.suite != "link"):
         parser.error("--mock-wire-protocol requires --mode mock --suite link")
     options = LinkOptions(
         **{name: getattr(args, name) for name in LinkOptions.__dataclass_fields__}

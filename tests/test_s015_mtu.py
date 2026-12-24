@@ -26,7 +26,10 @@ def test_bluez_mtu_acquired_before_read_and_failure_is_unknown(monkeypatch, fail
     class Client:
         def __init__(self, target, **kwargs):
             self._backend = Backend()
-            self.services = SimpleNamespace(get_service=lambda _: object())
+            self.services = SimpleNamespace(
+                get_service=lambda _: object(),
+                get_characteristic=lambda _: object(),
+            )
             clients.append(self)
 
         async def connect(self):

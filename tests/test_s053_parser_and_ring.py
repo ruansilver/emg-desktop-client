@@ -1,4 +1,4 @@
-"""Single-notification wire parity and short, owned display snapshots."""
+"""Single-notification pure-V5 wire parity and short, owned SHM v3 display snapshots."""
 
 from __future__ import annotations
 
@@ -8,41 +8,37 @@ import numpy as np
 import pytest
 
 from emg_client.emg.mock_source import MockEmgSource, MockWaveformConfig
-from emg_client.emg.parser import Fad3Segment, encode_fad3_packet, uv_to_raw_uint16
+from emg_client.emg.parser import encode_fad3_v5_packet, uv_to_raw_uint16
 from emg_client.emg.ring_ipc import EmgWaveformShmReader, EmgWaveformShmWriter
 from tests.test_s027_compute_and_imports import _assert_batch, _packet, _parser
 from tests.test_s032_waveform_ipc_and_batching import _assert_equal, _batch
 
 
-@pytest.mark.parametrize("unit", ["ms", "us"])
-@pytest.mark.parametrize("drop", [False, True])
-@pytest.mark.parametrize("bad_tail", ["none", "zero", "negative", "regression", "gap", "channels"])
-def test_single_notification_matches_reference_including_late_fallback(unit, drop, bad_tail):
-    scalar, fast = _parser(unit, drop), _parser(unit, drop)
-    step = 500 if unit == "us" else 1
+@pytest.mark.parametrize("bad_case", ["none", "bad_ver", "reserved_flag", "truncated", "bad_delta"])
+def test_single_notification_matches_reference_for_v5_frames(bad_case):
+    scalar, fast = _parser(), _parser()
     saved = []
     for epoch in range(2):
         if epoch:
             scalar.begin_clock_epoch("reconnect")
             fast.begin_clock_epoch("reconnect")
+        sid = epoch + 1
         for i, host in enumerate([1_000_000_000, 1_000_000_000, 999_000_000, 1_010_000_000]):
-            ticks = [1 + (i * 10 + j) * step // 2 for j in range(10)]
+            ticks = [1_000 + (i * 6 + j) * 500 for j in range(6)]
+            packet = bytearray(
+                _packet(ticks, stream_id=sid, packet_seq=i, first_slot=i * 6)
+            )
             if i == 1:
-                if bad_tail == "zero":
-                    ticks[-1] = 0
-                elif bad_tail == "negative":
-                    ticks[-1] = -(2**63)
-                elif bad_tail == "regression":
-                    ticks[-1] = ticks[0] - 1
-                elif bad_tail == "gap":
-                    ticks[-1] += step * 100
-            packet = _packet(ticks)
-            if i == 1 and bad_tail == "channels":
-                packet = encode_fad3_packet(
-                    [Fad3Segment(t, [1] * 16) for t in ticks[:-1]]
-                    + [Fad3Segment(ticks[-1], [1] * 16, channel_count=8)]
-                )
-            packet = bytearray(packet)
+                if bad_case == "bad_ver":
+                    packet[0] = 0x02
+                elif bad_case == "reserved_flag":
+                    packet[1] |= 0x80
+                elif bad_case == "truncated":
+                    packet = packet[:-5]
+                elif bad_case == "bad_delta":
+                    # Make second delta < first delta (non-increasing)
+                    packet[20] = 0x00
+                    packet[21] = 0x00
             expected = scalar.parse_packet(packet, host)
             actual = fast.parse_packet_to_batch(memoryview(packet), host)
             packet[:] = b"\xff" * len(packet)
@@ -56,21 +52,20 @@ def test_single_notification_matches_reference_including_late_fallback(unit, dro
         _assert_batch(actual, expected)
 
 
-@pytest.mark.parametrize("unit", ["ms", "us"])
-@pytest.mark.parametrize("rate", [1000, 1234, 2000])
-@pytest.mark.parametrize("start", [1000, 2**63 - 2, 2**64 - 2])
-def test_mock_normal_encoding_is_byte_exact_with_noise_wrap_and_jumps(unit, rate, start):
+@pytest.mark.parametrize("rate", [500, 1000, 1200, 2000])
+@pytest.mark.parametrize("start_us", [1_000_000, 10_000_000])
+def test_mock_normal_v5_encoding_is_byte_exact_with_noise_and_jumps(rate, start_us):
     cfg = MockWaveformConfig(noise_std_uv=13.5)
     source = MockEmgSource(
         sample_rate_hz=rate,
-        tick_unit=unit,
-        start_tick_ms=start,
+        tick_unit="us",
+        start_tick_us=start_us,
         realtime_pacing=False,
         waveform_config=cfg,
     )
     rng = np.random.default_rng(cfg.random_seed)
     cursor = 0
-    for count in [1, 10, 64, 7]:
+    for pkt_seq, count in enumerate([1, 6, 14, 7]):
         source.inject_sequence_jump(skip_samples=3)
         cursor += 3
         idx = np.arange(cursor, cursor + count, dtype=np.int64)
@@ -87,18 +82,19 @@ def test_mock_normal_encoding_is_byte_exact_with_noise_wrap_and_jumps(unit, rate
         )
         uv += rng.normal(0, cfg.noise_std_uv, size=uv.shape)
         adc = uv_to_raw_uint16(uv)
-        mult = 1000 if unit == "us" else 1
-        expected = encode_fad3_packet(
-            [
-                Fad3Segment(start * mult + (int(i) * 1000 * mult) // rate, row)
-                for i, row in zip(idx, adc, strict=True)
-            ]
+        ticks_us = [start_us + (int(i) * 1_000_000) // rate for i in idx.tolist()]
+        expected = encode_fad3_v5_packet(
+            stream_id=source.stream_id,
+            packet_seq=pkt_seq,
+            first_slot=cursor,
+            timestamps_us=ticks_us,
+            raw_adc=adc,
         )
         assert source.build_next_fad3_packet(count) == expected
         assert source.last_encoded_packet == expected
         cursor += count
     assert source.total_encoded_packets == 4
-    assert source.total_encoded_segments == 82
+    assert source.total_encoded_segments == 28
 
 
 class _ObservedLock:
@@ -240,23 +236,21 @@ def test_private_preparation_leaves_previous_publication_readable(monkeypatch):
         owner.close()
 
 
-def test_mock_pending_faults_return_to_identical_normal_wire(monkeypatch):
-    fast = MockEmgSource(realtime_pacing=False)
-    reference = MockEmgSource(realtime_pacing=False)
-    monkeypatch.setattr(reference, "_has_pending_packet_fault", lambda: True)
-    for source in (fast, reference):
-        source.inject_non_positive_tick(count=12)
-        source.inject_tick_regression(count=8)
-        source.inject_channel_mismatch(count=1)
+def test_mock_pending_v5_faults_return_to_identical_normal_wire():
+    a = MockEmgSource(realtime_pacing=False)
+    b = MockEmgSource(realtime_pacing=False)
+    for source in (a, b):
         source.inject_invalid_header(count=1)
+        source.inject_reserved_flag_bit(count=1)
         source.inject_truncated_packet(count=2)
+        source.inject_invalid_deltas((500, 200))
     for _ in range(6):
-        assert fast.build_next_fad3_packet() == reference.build_next_fad3_packet()
-    assert not fast._has_pending_packet_fault()
-    assert fast.total_encoded_segments == reference.total_encoded_segments == 60
+        assert a.build_next_fad3_packet() == b.build_next_fad3_packet()
+    assert not a._has_pending_fault()
+    assert a.total_encoded_segments == b.total_encoded_segments == 36
 
 
-@pytest.mark.parametrize("count", [0, 1, 10, 64])
+@pytest.mark.parametrize("count", [0, 1, 6, 14])
 @pytest.mark.parametrize("noise", [0.0, 13.5])
 @pytest.mark.parametrize("custom", [False, True])
 def test_synthesized_float64_matches_original_formula_and_remains_owned(count, noise, custom):
@@ -271,12 +265,12 @@ def test_synthesized_float64_matches_original_formula_and_remains_owned(count, n
             high_freq_hz=411.2,
             dc_offset_uv=-371.7,
         )
-    source = MockEmgSource(sample_rate_hz=1234, waveform_config=cfg)
+    source = MockEmgSource(sample_rate_hz=1200, waveform_config=cfg)
     rng = np.random.default_rng(cfg.random_seed)
     saved = []
     for offset in [0, 1_000_000_001]:
         indices = np.arange(count * 2, dtype=float)[::2] + offset
-        t = indices[:, None] / 1234.0
+        t = indices[:, None] / 1200.0
         phase = np.arange(16, dtype=float)[None, :] * cfg.channel_phase_step_rad
         two_pi = 2.0 * np.pi
         expected = (

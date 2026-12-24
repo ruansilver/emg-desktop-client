@@ -28,15 +28,19 @@ def test_two_sessions_persist_their_own_configuration_terminal_audit_and_filtere
     storage = P4StorageRuntime(AppConfig.from_dict(cfg.to_dict()), queue.Queue(), p4_status,
                                emg_data_queue=disk_queue, buffer_rows=8)
     cumulative_raw = cumulative_output = 0
-    for session, hardware, enabled, gap, iterations, stop in (
-        ("grid", 2000, True, 4.0, 51, Command.STOP_SESSION),
-        ("passthrough", 1000, False, 3.0, 29, Command.SHUTDOWN),
+    for session, hardware, target, gap, iterations, stop in (
+        ("grid", 2000, 1000, 4.0, 51, Command.STOP_SESSION),
+        ("slot_1to1", 1000, 1000, 3.0, 29, Command.SHUTDOWN),
     ):
         capture = AppConfig.from_dict(cfg.to_dict())
         capture.emg.sample_rate_hz = hardware
         capture.emg.tick_unit = "us"
-        capture.emg.resampler = replace(capture.emg.resampler, enabled=enabled,
-                                        target_sample_rate_hz=1000, max_interp_gap_ms=gap)
+        capture.emg.resampler = replace(
+            capture.emg.resampler,
+            enabled=True,
+            target_sample_rate_hz=target,
+            max_interp_gap_ms=gap,
+        )
         start = {"session_id": session, "config": capture.to_dict(), "require_stop_proof": True}
         storage.handle_command(ControlCommand(
             Command.START_SESSION, Role.P4_STORAGE, "start", start,
@@ -84,10 +88,10 @@ def test_two_sessions_persist_their_own_configuration_terminal_audit_and_filtere
                                        output_rows)
         assert output.tobytes() == np.concatenate(filtered_masks).tobytes()
         assert raw_rows > 0 and output_rows > 0
-        assert (output_rows < raw_rows) == enabled
+        assert (output_rows < raw_rows) == (hardware != target)
         assert manifest["hardware_sample_rate_hz"] == hardware
         assert manifest["sample_rate_hz"] == capture.emg.effective_sample_rate_hz
-        assert manifest["resampling"]["enabled"] is enabled
+        assert manifest["resampling"]["enabled"] is True
         assert manifest["resampling"]["max_interp_gap_ms"] == gap
         assert len(report["filter_epochs"]) == 2
         assert report["filter_epochs"] == json.loads(json.dumps(end["filter_epochs"]))
@@ -98,7 +102,7 @@ def test_two_sessions_persist_their_own_configuration_terminal_audit_and_filtere
             assert audit[key] == expected
         inspected = inspect_bundle(tmp_path / f"{session}.zip")
         assert all(inspected["checks"].values()), inspected["check_errors"]
-        if enabled:
+        if hardware != target:
             _assert_review_detects_corruption(tmp_path, tmp_path / f"{session}.zip")
         cumulative_raw += raw_rows
         cumulative_output += output_rows
@@ -137,9 +141,9 @@ def _assert_review_detects_corruption(tmp_path, path):
             assert expected_failure in result["check_errors"]
 
     wrong_product = inspect_bundle(path, expected_emg=EmgConfig(sample_rate_hz=1000))
-    wrong_clock = EmgConfig(sample_rate_hz=2000, tick_unit="ms")
-    wrong_clock.resampler = replace(wrong_clock.resampler, target_sample_rate_hz=1000)
-    assert not inspect_bundle(path, expected_emg=wrong_clock)["checks"]["raw_timing_aligned"]
+    wrong_target = EmgConfig(sample_rate_hz=2000, tick_unit="us")
+    wrong_target.resampler = replace(wrong_target.resampler, target_sample_rate_hz=500)
+    assert not inspect_bundle(path, expected_emg=wrong_target)["checks"]["dual_stream_rates"]
     assert not wrong_product["checks"]["dual_stream_rates"]
 
 

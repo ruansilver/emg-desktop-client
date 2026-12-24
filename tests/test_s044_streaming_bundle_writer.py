@@ -39,7 +39,7 @@ def test_chunked_writer_preserves_csv_bytes_and_verifies_all_members(tmp_path, m
     raw_blocks, filtered_blocks, times = [], [], []
     timing = [",".join(EMG_TIMING_COLUMNS) + "\n"]
     start = 0
-    batches = [(3, 0, "ms", False), (547, 1, "us", True), (29, 1, "us", False)]
+    batches = [(3, 0, "us", False), (547, 1, "us", True), (29, 1, "us", False)]
     for count, epoch, unit, use_filter in batches:
         signal = np.arange(count * 32, dtype=np.float64) / 10000
         raw = signal.reshape(count, 32)[:, ::2]
@@ -50,17 +50,19 @@ def test_chunked_writer_preserves_csv_bytes_and_verifies_all_members(tmp_path, m
         host = 2**53 + start + np.arange(count, dtype=np.int64)
         tick = 2**53 + start + np.arange(count, dtype=np.int64) * 17
         seq = 2**53 + start
+        slots = np.arange(start, start + count, dtype=np.uint32)
         batch = EmgBatch(
             "mock", "mock:00", seq, host, device, raw, filtered_uv=filtered,
             t_stream_s=stream, tick_raw=tick, clock_epoch_id=epoch, tick_unit=unit,
+            slot_nums=slots, stream_id=epoch + 1,
         )
         raw_blocks.append(raw)
         filtered_blocks.append(filtered if use_filter else raw)
         times.append(stream)
         for index in range(count):
             timing.append(
-                f"{seq + index},{int(host[index])},{epoch},{int(tick[index])},{unit},"
-                f"{device[index]:.9f},{stream[index]:.9f}\n"
+                f"{seq + index},{int(slots[index])},{int(host[index])},{epoch},"
+                f"{int(tick[index])},{stream[index]:.9f},0\n"
             )
         assert writer.write_emg_batch(batch) == count
         start += count
@@ -187,25 +189,27 @@ def test_csv_block_failure_preserves_complete_rows(tmp_path, monkeypatch, during
             assert len(bundle.read(name).splitlines()) == 601, name
 
 
-@pytest.mark.parametrize("enabled, output_rate", [(True, 500), (False, 1000)])
-def test_empty_bundle_declares_frozen_grid_and_zero_decoded_rows(tmp_path, enabled, output_rate):
-    cfg = EmgConfig(resampler=EmgResamplerConfig(enabled=enabled, max_interp_gap_ms=3.0))
+@pytest.mark.parametrize("output_rate", [1000, 500])
+def test_empty_bundle_declares_frozen_grid_and_zero_decoded_rows(tmp_path, output_rate):
+    cfg = EmgConfig(
+        bandpass_high_hz=min(450.0, output_rate / 2.0 - 10.0),
+        resampler=EmgResamplerConfig(
+            enabled=True, target_sample_rate_hz=output_rate, max_interp_gap_ms=3.0
+        ),
+    )
     writer = SessionBundleWriter(data_root_dir=tmp_path, session_id="empty", emg_config=cfg)
     writer.start()
     cfg.sample_rate_hz = 2000
-    cfg.resampler = EmgResamplerConfig(enabled=not enabled)
+    cfg.resampler = EmgResamplerConfig(enabled=True, target_sample_rate_hz=250)
     summary = writer.finalize()
     with zipfile.ZipFile(summary.zip_path) as bundle:
         manifest = json.loads(bundle.read("manifest.json"))
         assert manifest["hardware_sample_rate_hz"] == 1000
         assert manifest["sample_rate_hz"] == output_rate
         assert manifest["producer"] == __producer__
-        assert manifest["resampling"]["enabled"] is enabled
-        if enabled:
-            assert manifest["time_grid_semantics"] == "piecewise_uniform_across_clock_epochs"
-            assert manifest["resampling"]["max_interp_gap_ms"] == 3.0
-        else:
-            assert "arrival" in manifest["time_grid_semantics"]
+        assert manifest["resampling"]["enabled"] is True
+        assert manifest["time_grid_semantics"] == "piecewise_uniform_across_clock_epochs"
+        assert manifest["resampling"]["max_interp_gap_ms"] == 3.0
         streams = {fd["stream"]: fd for fd in manifest["files"]}
         descriptor = streams["emg_status"]
         assert descriptor["encoding"] == "rle_uint8_v1"
@@ -225,7 +229,13 @@ def test_standardized_sidecars_and_raw_clock_alignment_across_epochs(tmp_path, m
     from tests.test_s008_p4_storage_bundle_and_gc import _make_hand_frame
 
     writer = SessionBundleWriter(
-        data_root_dir=tmp_path, session_id="epochs", mode=mode, emg_config=EmgConfig(),
+        data_root_dir=tmp_path,
+        session_id="epochs",
+        mode=mode,
+        emg_config=EmgConfig(
+            bandpass_high_hz=200.0,
+            resampler=EmgResamplerConfig(target_sample_rate_hz=500),
+        ),
         buffer_rows=3,
     )
     raw_seq = out_seq = 0
@@ -237,7 +247,7 @@ def test_standardized_sidecars_and_raw_clock_alignment_across_epochs(tmp_path, m
     ):
         raw_time = origin + np.arange(raw_count) * 0.001
         raw = EmgBatch(
-            "mock", "mock:00", raw_seq, np.rint((10 + raw_time * 2) * 1e9).astype(np.int64),
+            "mock", "mock:00", raw_seq, np.rint((10 + raw_time) * 1e9).astype(np.int64),
             raw_time - origin, np.zeros((raw_count, 16)), t_stream_s=raw_time, clock_epoch_id=epoch,
         )
         assert writer.write_emg_batch(EmgRecordedPacket(raw_batch=raw)) == raw_count
@@ -258,11 +268,11 @@ def test_standardized_sidecars_and_raw_clock_alignment_across_epochs(tmp_path, m
 
     # Choose raw arrivals halfway between standardized rows for both labels.
     if mode == "continuous":
-        writer.write_hand_landmark_frame(_make_hand_frame(1, 12_002_000_000, 9.5))
+        writer.write_hand_landmark_frame(_make_hand_frame(1, 11_001_000_000, 9.5))
     else:
         writer.write_discrete_event(DiscreteGestureEvent(
-            start=0, end=0, name="gesture", onset_host_mono_ns=12_002_000_000,
-            offset_host_mono_ns=12_006_000_000,
+            start=0, end=0, name="gesture", onset_host_mono_ns=11_001_000_000,
+            offset_host_mono_ns=11_003_000_000,
         ))
     summary = writer.finalize()
     with zipfile.ZipFile(summary.zip_path) as bundle:
@@ -335,15 +345,21 @@ def test_finalize_rejects_corrupt_staged_row_coverage(tmp_path, monkeypatch, nam
     assert path.is_file()
 
 
-@pytest.mark.parametrize("raw_times, expect_risk", [([1.0, 1.001], False), ([1.0, 1.02], True)])
-def test_passthrough_filter_risk_is_scoped_to_this_session(tmp_path, raw_times, expect_risk):
-    cfg = EmgConfig(resampler=EmgResamplerConfig(enabled=False))
-    writer = SessionBundleWriter(data_root_dir=tmp_path, session_id="risk", emg_config=cfg)
-    for index, timestamp in enumerate(raw_times):
+def test_formal_passthrough_is_rejected_and_uniform_grid_is_guaranteed(tmp_path):
+    from emg_client.config.models import ConfigValidationError
+
+    bad_cfg = EmgConfig(resampler=EmgResamplerConfig(enabled=False))
+    with pytest.raises(ConfigValidationError, match="passthrough"):
+        SessionBundleWriter(data_root_dir=tmp_path, session_id="bad", emg_config=bad_cfg)
+
+    cfg = EmgConfig(resampler=EmgResamplerConfig(enabled=True, target_sample_rate_hz=1000))
+    writer = SessionBundleWriter(data_root_dir=tmp_path, session_id="grid", emg_config=cfg)
+    for index, timestamp in enumerate([1.0, 1.001]):
         t = np.array([timestamp])
-        raw = EmgBatch("mock", "mock:00", index, (t * 1e9).astype(np.int64), t, np.zeros((1, 16)))
+        raw = EmgBatch(
+            "mock", "mock:00", index, (t * 1e9).astype(np.int64), t, np.zeros((1, 16)),
+            slot_nums=np.array([index], dtype=np.uint32), stream_id=1,
+        )
         writer.write_emg_batch(EmgRecordedPacket(raw_batch=raw))
-    # Device diagnostics can include tick jumps from a previous capture.
     report = writer.finalize(emg_quality_metrics={"tick_jump_count": 2}).quality
-    assert report["resampling_quality"]["filter_frequency_warp_risk"] is expect_risk
-    assert report["resampling_quality"]["filter_uniform_grid_guaranteed"] is False
+    assert report["resampling_quality"]["filter_uniform_grid_guaranteed"] is True

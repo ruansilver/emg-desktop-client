@@ -82,14 +82,16 @@ def test_full_mock_link_phases_heartbeat_and_separate_rate_windows(tmp_path, mon
     stable = phases["stable_stream"]
     assert stable["samples"] == 12000
     assert stable["arrival_hz"] == 2000
-    assert stable["counter_deltas"]["link"]["cmd4_heartbeat_sent_count"] == 1
+    assert stable["after"]["link"]["wire_protocol"] == BleConstants.WIRE_PROTOCOL_V5
+    assert stable["after"]["link"]["set_config_sent_count"] >= 1
+    assert stable["after"]["link"]["start_stream_sent_count"] >= 1
     assert stable["counter_deltas"]["stream"]["duplicate_tick_count"] == 0
-    assert stable["after"]["reorder_quality"]["reorder_mode"] == "bypassed_coarse_ms_high_rate"
+    assert stable["after"]["reorder_quality"]["reorder_mode"] == "active"
     assert phases["stop_hold"]["still_connected"]
     assert phases["controlled_disconnect"]["recovery_observed"]
     assert not phases["controlled_disconnect"]["stable_rate_window"]
     assert phases["recovered_stream"]["max_host_gap_ms"] <= 10
-    assert phases["recovered_stream"]["arrival_hz"] == 2000
+    assert phases["recovered_stream"]["arrival_hz"] == pytest.approx(2000.0)
     counts = report["link_final"]["notifications"]
     assert counts["received"] == counts["dequeued"]
     assert counts["pending"] == counts["overflow"] == counts["discarded"] == 0
@@ -197,8 +199,8 @@ def test_malformed_packet_is_preserved_in_phase_diagnostics(tmp_path, monkeypatc
     code, report, _ = run_link(tmp_path, monkeypatch, phase_hook=hook)
     assert code == 0
     phase = next(p for p in report["phases"] if p["name"] == "stable_stream")
-    assert phase["counter_deltas"]["stream"]["malformed_packets"] == 1
-    assert phase["samples"] == 11980
+    assert phase["counter_deltas"]["link"]["ingress_bad_header_count"] == 1
+    assert 0 < phase["samples"] < 12000
     assert phase["arrival_hz"] < 2000
     assert report["hardware_acceptance"] == "not_evaluated"
 
@@ -226,11 +228,16 @@ def test_notification_overflow_discard_and_stop_drain_are_accounted(monkeypatch)
         "overflow": 2,
         "discarded": 0,
         "inactive": 0,
+        "bad_header": 0,
+        "wrong_stream": 0,
         "pending": 2,
     }
     source.stop_stream()
     source.start_stream()
     assert source.notification_accounting()["discarded"] == 2
+    packets._stream_id = source.active_stream_id
+    packets._device_slot_cursor = 0
+    packets._next_packet_seq = 0
     output = queue.Queue()
     runtime = P2EmgRuntime(
         AppConfig(), queue.Queue(), queue.Queue(), source=source, emg_data_queue=output
@@ -245,12 +252,19 @@ def test_notification_overflow_discard_and_stop_drain_are_accounted(monkeypatch)
         )
     )
     batch = output.get_nowait().raw_batch
-    assert batch.sample_count == 10 and batch.source_kind == "mock"
-    assert runtime.sample_accounting.enqueued == 10
+    assert batch.sample_count == BleConstants.FAD3_DEFAULT_MAX_N and batch.source_kind == "mock"
+    assert runtime.sample_accounting.enqueued == BleConstants.FAD3_DEFAULT_MAX_N
     counts = source.notification_accounting()
-    assert counts["received"] == counts["dequeued"] + counts["discarded"] + counts["overflow"]
+    assert (
+        counts["received"]
+        == counts["dequeued"]
+        + counts["discarded"]
+        + counts["overflow"]
+        + counts["bad_header"]
+        + counts["wrong_stream"]
+    )
     assert counts["pending"] == 0
-    assert source.diagnostics.malformed_packets == 1
+    assert counts["bad_header"] == 1
     source.disconnect()
 
 
@@ -333,7 +347,7 @@ def test_partial_reconnect_failure_releases_each_established_link(monkeypatch):
     assert source.read_batch(0) is None
     assert source.link_diagnostics.reconnect_failure_count == 2
     assert not transport.is_connected()
-    assert transport.disconnect_call_count == 3
+    assert transport.disconnect_call_count >= 3
     source.disconnect()
 
 

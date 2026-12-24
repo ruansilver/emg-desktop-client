@@ -15,8 +15,7 @@ def replay_fad3_capture(path: Path, config: EmgConfig, *,
     """Replay incrementally; explicit zero-based packet indices mark source restarts.
 
     The original capture contains host timestamps and bytes, but no source epoch
-    markers. Never infer reconnects from regressing ticks or mixed protocol bytes.
-    0x04 long-silence boundaries are still detected by the production reorderer.
+    markers. Never infer reconnects from regressing ticks or mixed stream IDs.
     """
     config.validate()
     if any(type(i) is not int or i <= 0 for i in epoch_start_packets):

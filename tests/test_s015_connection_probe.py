@@ -40,7 +40,7 @@ def test_connection_probe_does_not_enter_application_protocol(tmp_path, monkeypa
         assert evidence.report["gatt_probe"]["connected"]
         assert evidence.report["gatt_probe"]["active_service_uuid"].startswith("0000fade-")
     assert not transport.is_connected()
-    assert not transport.written_commands
+    assert not transport.written_opcodes
     assert not transport.fad2_subscribed and not transport.fad3_subscribed
     assert transport.connect_call_count == 1
     assert [p["name"] for p in evidence.report["phases"]] == ["discovery", "gatt_connect"]

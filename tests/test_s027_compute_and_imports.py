@@ -15,7 +15,7 @@ import pytest
 
 from emg_client.emg.contracts import EmgBatch
 from emg_client.emg.filter_config import EmgPipelineConfig
-from emg_client.emg.parser import EmgPacketParser, Fad3Segment, encode_fad3_packet
+from emg_client.emg.parser import EmgPacketParser, encode_fad3_v5_packet
 from emg_client.emg.pipeline import EmgPipeline
 from emg_client.emg.stages import NormalizeStage, RectifyStage
 
@@ -50,13 +50,23 @@ def test_public_exports_and_pickle_identity(package):
         _ = module.does_not_exist
 
 
-def _packet(ticks, **kwargs):
-    return encode_fad3_packet([Fad3Segment(t, np.arange(16) * 4096) for t in ticks], **kwargs)
+def _packet(ticks, *, stream_id=1, packet_seq=0, first_slot=0, flags=0):
+    ticks_list = [int(t) for t in ticks]
+    adc = np.tile((np.arange(16, dtype=np.uint16) * 4096), (len(ticks_list), 1))
+    return encode_fad3_v5_packet(
+        stream_id=stream_id,
+        packet_seq=packet_seq,
+        first_slot=first_slot,
+        timestamps_us=ticks_list,
+        raw_adc=adc,
+        flags=flags,
+    )
 
 
-def _parser(unit='us', drop=True):
-    return EmgPacketParser(source_kind='mock', device_id='mock:parity', sample_rate_hz=2000,
-                           tick_unit=unit, drop_invalid_tick_segments=drop)
+def _parser(unit='us'):
+    return EmgPacketParser(
+        source_kind='mock', device_id='mock:parity', sample_rate_hz=2000, tick_unit=unit
+    )
 
 
 def _assert_batch(batch, samples):
@@ -71,27 +81,35 @@ def _assert_batch(batch, samples):
     np.testing.assert_array_equal(pickle_roundtrip.raw_uv, expected.raw_uv)
 
 
-@pytest.mark.parametrize('unit', ['ms', 'us'])
-@pytest.mark.parametrize('drop', [False, True])
-def test_vector_parser_matches_reference_for_epochs_anomalies_and_groups(unit, drop):
+def test_vector_parser_matches_reference_for_epochs_anomalies_and_groups():
     rng = np.random.default_rng(27)
-    scalar, vector = _parser(unit, drop), _parser(unit, drop)
-    tick = 1
+    scalar, vector = _parser(), _parser()
     for epoch in range(3):
         scalar.begin_clock_epoch('test-boundary')
         vector.begin_clock_epoch('test-boundary')
-        tick = 1
-        for group in range(30):
+        tick = 1000
+        slot = 0
+        pseq = 0
+        sid = epoch + 1
+        for group in range(25):
             packets, samples = [], []
             for i in range(4):
-                ticks = tick + np.arange(int(rng.integers(1, 30))) * (500 if unit == 'us' else 1)
-                tick = int(ticks[-1]) + (500 if unit == 'us' else 1)
-                packet = _packet(ticks)
+                n = int(rng.integers(1, 15))
+                ticks = tick + np.arange(n, dtype=np.int64) * 500
+                tick = int(ticks[-1]) + 500
+                packet = _packet(ticks, stream_id=sid, packet_seq=pseq, first_slot=slot)
+                slot += n
+                pseq += 1
                 if group % 7 == 0 and i == 2:
-                    packet = [b'', b'\x02', _packet([0, -1, tick, tick, tick - 1]),
-                              _packet([tick], truncate_bytes=3), b'\x01bad',
-                              encode_fad3_packet([Fad3Segment(tick, [1] * 8)]),
-                              _packet([2**63-1, -(2**63)])][group // 7 % 7]
+                    bad_cases = [
+                        b'',
+                        b'\x05',
+                        b'\x02bad',
+                        packet[:-3],
+                        bytes([0x05, packet[1] | 0x80]) + packet[2:],
+                        bytes([0x05, 0x00]) + packet[2:],
+                    ]
+                    packet = bad_cases[(group // 7) % len(bad_cases)]
                 host = 1_000_000_000 * (epoch + 1) + (group * 4 + i) * 5_000_000
                 packets.append((host, packet))
                 samples.extend(scalar.parse_packet(packet, host))
@@ -104,7 +122,10 @@ def test_vector_parser_matches_reference_for_epochs_anomalies_and_groups(unit, d
 def test_notification_host_order_and_owned_arrays():
     for hosts in ([50, 50, 49], [50, 49, 50], [0, 0, 0]):
         a, b = _parser(), _parser()
-        packets = [(host, bytearray(_packet([1+i*500]))) for i, host in enumerate(hosts)]
+        packets = [
+            (host, bytearray(_packet([1 + i * 500], stream_id=1, packet_seq=i, first_slot=i)))
+            for i, host in enumerate(hosts)
+        ]
         expected = [sample for host, packet in packets for sample in a.parse_packet(packet, host)]
         actual = b.parse_packets_to_batch(packets)
         for _, packet in packets:
@@ -197,12 +218,21 @@ def test_postprocessing_update_reuses_design_and_obeys_state_strategy(monkeypatc
     assert calls == ['butter']
 
 
-def test_duplicate_millisecond_ticks_use_group_path_without_losing_diagnostics(monkeypatch):
-    a, b = _parser('ms'), _parser('ms')
-    packets = [(10_000 + i, _packet([1 + (i * 10 + j)//2 for j in range(10)]))
-               for i in range(5)]
+def test_uniform_v5_packets_use_vector_path_without_losing_diagnostics():
+    a, b = _parser(), _parser()
+    packets = [
+        (
+            10_000 + i,
+            _packet(
+                [1_000 + (i * 6 + j) * 500 for j in range(6)],
+                stream_id=1,
+                packet_seq=i,
+                first_slot=i * 6,
+            ),
+        )
+        for i in range(5)
+    ]
     expected = [sample for h, p in packets for sample in a.parse_packet(p, h)]
-    monkeypatch.setattr(b, '_parse_segments', lambda *a, **k: pytest.fail('normal tick fallback'))
     _assert_batch(b.parse_packets_to_batch(packets), expected)
     assert asdict(a.diagnostics) == asdict(b.diagnostics)
 

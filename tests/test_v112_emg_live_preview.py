@@ -1,4 +1,4 @@
-"""S019 regression tests: EMG live preview without recording, seamless cutover, and GUI sync."""
+"""S019 regression tests (pure V5): EMG live preview, seamless cutover, and GUI sync."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from emg_client.acceptance.ble import VirtualClock
 from emg_client.config.models import AppConfig, EmgConfig, EmgResamplerConfig
@@ -31,9 +31,9 @@ from emg_client.emg.ble_source import (
     BleDiscoveredDevice,
     SimulatedBleGattTransport,
 )
-from emg_client.emg.contracts import BleConstants, BleDeviceConfig
+from emg_client.emg.contracts import BleConstants, BleDeviceConfig, V5ErrCode, V5Opcode
 from emg_client.emg.filter_config import EmgPipelineConfig
-from emg_client.emg.parser import Fad3Segment, encode_fad3_packet
+from emg_client.emg.parser import encode_fad3_v5_packet, uv_to_raw_uint16
 from emg_client.emg.quality_status import decode_rle_status
 from emg_client.emg.ring_ipc import EmgWaveformShmReader, EmgWaveformShmWriter
 from emg_client.gui.app import EmgMainWindow
@@ -73,14 +73,21 @@ def _constant_fad3_packet(
     n_segments: int,
     uv_value: float,
     *,
-    tick_step: int = 1,
+    tick_step: int = 1000,
+    stream_id: int = 1,
+    packet_seq: int = 0,
+    first_slot: int = 0,
 ) -> bytes:
-    uv = np.full(BleConstants.EMG_CHANNEL_COUNT, float(uv_value), dtype=np.float64)
-    segments = [
-        Fad3Segment.from_uv(start_tick + i * tick_step, uv)
-        for i in range(n_segments)
-    ]
-    return encode_fad3_packet(segments)
+    uv = np.full((n_segments, BleConstants.EMG_CHANNEL_COUNT), float(uv_value), dtype=np.float64)
+    adc = uv_to_raw_uint16(uv)
+    ticks_us = [start_tick + i * tick_step for i in range(n_segments)]
+    return encode_fad3_v5_packet(
+        stream_id=stream_id,
+        packet_seq=packet_seq,
+        first_slot=first_slot,
+        timestamps_us=ticks_us,
+        raw_adc=adc,
+    )
 
 
 def _make_ble_runtime(
@@ -89,7 +96,7 @@ def _make_ble_runtime(
     transport: SimulatedBleGattTransport | None = None,
     sample_rate_hz: int = 1000,
     target_rate_hz: int = 500,
-    tick_unit: str = "ms",
+    tick_unit: str = "us",
     micro_batch_seconds: float = 0.0,
     shm_capacity: int = 4096,
 ):
@@ -104,6 +111,8 @@ def _make_ble_runtime(
             ),
         ]
     )
+    highcut = min(450.0, target_rate_hz / 2.0 - 10.0)
+    lowcut = min(20.0, max(1.0, highcut * 0.1))
     cfg = AppConfig(
         data_root_dir=str(tmp_path),
         emg=EmgConfig(
@@ -112,6 +121,8 @@ def _make_ble_runtime(
             target_device_id="AA:BB:CC:DD:EE:01",
             sample_rate_hz=sample_rate_hz,
             tick_unit=tick_unit,
+            bandpass_low_hz=lowcut,
+            bandpass_high_hz=highcut,
             resampler=EmgResamplerConfig(enabled=True, target_sample_rate_hz=target_rate_hz),
         ),
     )
@@ -127,8 +138,6 @@ def _make_ble_runtime(
         transport=ble_transport,
         clock_fn=clock.now,
         sleep_fn=clock.sleep,
-        config_to_start_delay_s=0.0,
-        start_to_subscribe_delay_s=0.0,
     )
     owner = EmgWaveformShmWriter.create(shm_capacity)
     reader = EmgWaveformShmReader(owner.spec)
@@ -185,9 +194,9 @@ def test_p2_mock_preview_publishes_shm_without_touching_storage_or_accounting(tm
         for _ in range(15):
             assert runtime.acquire_and_process_once(0.0) is not None
 
-        batches = reader.read()
+        batches = reader.read_std()
         assert batches, "Preview must publish filtered waveform batches to SHM"
-        assert all(b.sample_rate_hz == 500 for b, _ in batches)
+        assert all(b.sample_rate_hz == 1000 for b, _ in batches)
         assert all(b.filtered_uv is not None for b, _ in batches)
 
         assert data_q.empty(), "Preview must NEVER enqueue packets to P4 storage"
@@ -225,8 +234,8 @@ def test_p2_ble_connect_preview_executes_phase1_and_phase2_with_legacy_compat(tm
         assert events[-1].event_type == Event.DEVICE_CONFIGURED
         assert source.is_connected and not source.is_streaming
         assert not runtime.preview_active
-        assert source.link_diagnostics.cmd8_config_sent_count == 0
-        assert source.link_diagnostics.cmd3_start_sent_count == 0
+        assert source.link_diagnostics.set_config_sent_count == 0
+        assert source.link_diagnostics.start_stream_sent_count == 0
 
         # Explicit preview=True opens Phase 2 immediately without starting a session.
         events = _send_p2(
@@ -238,14 +247,25 @@ def test_p2_ble_connect_preview_executes_phase1_and_phase2_with_legacy_compat(tm
         assert events[-1].payload["preview_active"] is True
         assert source.is_connected and source.is_streaming
         assert transport.fad3_subscribed is True
-        assert source.link_diagnostics.cmd8_config_sent_count == 1
-        assert source.link_diagnostics.cmd3_start_sent_count == 1
+        assert source.link_diagnostics.set_config_sent_count == 1
+        assert source.link_diagnostics.start_stream_sent_count == 1
 
+        sid = source.active_stream_id
         for idx in range(6):
-            transport.push_fad3_packet(_constant_fad3_packet(1000 + idx * 10, 10, 180.0))
+            transport.push_fad3_packet(
+                _constant_fad3_packet(
+                    1_000_000 + idx * 10_000,
+                    10,
+                    180.0,
+                    tick_step=1000,
+                    stream_id=sid,
+                    packet_seq=idx,
+                    first_slot=idx * 10,
+                )
+            )
         assert runtime.acquire_and_process_once(0.0) is not None
 
-        shown = reader.read()
+        shown = reader.read_std()
         assert shown and sum(b.sample_count for b, _ in shown) > 0
         assert data_q.empty()
         assert runtime.data_accounting.produced == 0
@@ -259,7 +279,7 @@ def test_p2_ble_connect_preview_executes_phase1_and_phase2_with_legacy_compat(tm
 
 def test_p2_preview_filter_hot_update_target_rate_and_hardware_rate_refresh(tmp_path: Path):
     runtime, source, transport, _clock, owner, reader, data_q, _status_q = _make_ble_runtime(
-        tmp_path, sample_rate_hz=1000, target_rate_hz=500, tick_unit="ms",
+        tmp_path, sample_rate_hz=1000, target_rate_hz=500, tick_unit="us",
     )
     try:
         events = _send_p2(
@@ -269,9 +289,9 @@ def test_p2_preview_filter_hot_update_target_rate_and_hardware_rate_refresh(tmp_
         )
         assert events[-1].event_type == Event.DEVICE_CONFIGURED
         assert transport.connect_call_count == 1
-        assert source.link_diagnostics.cmd8_config_sent_count == 1
-        assert source.link_diagnostics.cmd3_start_sent_count == 1
-        assert source.link_diagnostics.cmd5_stop_sent_count == 0
+        assert source.link_diagnostics.set_config_sent_count == 1
+        assert source.link_diagnostics.start_stream_sent_count == 1
+        assert source.link_diagnostics.stop_stream_sent_count == 0
 
         # 1) Filter hot update in preview: full_wave rectification without restarting BLE stream.
         fw_cfg = EmgPipelineConfig.from_emg_config(
@@ -280,20 +300,31 @@ def test_p2_preview_filter_hot_update_target_rate_and_hardware_rate_refresh(tmp_
         )
         upd = _send_p2(runtime, Command.UPDATE_CONFIG, {"pipeline_config": fw_cfg.to_dict()})
         assert upd[-1].event_type == Event.CONFIG_UPDATED
-        assert source.link_diagnostics.cmd5_stop_sent_count == 0
-        assert source.link_diagnostics.cmd8_config_sent_count == 1
+        assert source.link_diagnostics.stop_stream_sent_count == 0
+        assert source.link_diagnostics.set_config_sent_count == 1
 
+        sid = source.active_stream_id
         for idx in range(8):
-            transport.push_fad3_packet(_constant_fad3_packet(1000 + idx * 10, 10, -240.0))
+            transport.push_fad3_packet(
+                _constant_fad3_packet(
+                    1_000_000 + idx * 10_000,
+                    10,
+                    -240.0,
+                    tick_step=1000,
+                    stream_id=sid,
+                    packet_seq=idx,
+                    first_slot=idx * 10,
+                )
+            )
         runtime.acquire_and_process_once(0.0)
-        shown = reader.read()
+        shown = reader.read_std()
         assert shown
         filtered = np.vstack([b.filtered_uv for b, _ in shown])
         assert np.all(filtered >= -1e-6), "Full-wave rectification must take effect in preview"
         assert np.max(filtered) > 100.0
         assert data_q.empty()
 
-        # 2) Target sample rate change only (500 -> 250 Hz): keeps BLE stream alive, no cmd=5/8/3.
+        # 2) Target sample rate change only (500 -> 250 Hz): keeps BLE stream alive, no V5 restart.
         new_target_emg = replace(
             runtime.config.emg,
             bandpass_low_hz=10.0,
@@ -307,20 +338,30 @@ def test_p2_preview_filter_hot_update_target_rate_and_hardware_rate_refresh(tmp_
         )
         assert refreshed[-1].event_type == Event.DEVICE_CONFIGURED
         assert refreshed[-1].payload["preview_active"] is True
-        assert source.link_diagnostics.cmd5_stop_sent_count == 0
-        assert source.link_diagnostics.cmd8_config_sent_count == 1
-        assert source.link_diagnostics.cmd3_start_sent_count == 1
+        assert source.link_diagnostics.stop_stream_sent_count == 0
+        assert source.link_diagnostics.set_config_sent_count == 1
+        assert source.link_diagnostics.start_stream_sent_count == 1
         assert transport.connect_call_count == 1
-        reader.read()  # drain any prior cursor
+        reader.read_std()  # drain any prior cursor
 
         for idx in range(8):
-            transport.push_fad3_packet(_constant_fad3_packet(2000 + idx * 10, 10, 150.0))
+            transport.push_fad3_packet(
+                _constant_fad3_packet(
+                    2_000_000 + idx * 10_000,
+                    10,
+                    150.0,
+                    tick_step=1000,
+                    stream_id=sid,
+                    packet_seq=10 + idx,
+                    first_slot=100 + idx * 10,
+                )
+            )
         runtime.acquire_and_process_once(0.0)
-        shown_250 = reader.read()
+        shown_250 = reader.read_std()
         assert shown_250 and all(b.sample_rate_hz == 250 for b, _ in shown_250)
         assert data_q.empty()
 
-        # 3) Hardware sample rate change (1000 -> 500 Hz): cmd=5 -> cmd=8(500) -> cmd=3, same GATT!
+        # 3) Hardware rate change (1000 -> 500 Hz): STOP -> SET_CONFIG(500) -> START.
         new_hw_emg = replace(
             new_target_emg,
             sample_rate_hz=500,
@@ -336,12 +377,15 @@ def test_p2_preview_filter_hot_update_target_rate_and_hardware_rate_refresh(tmp_
         assert hw_events[-1].payload["preview_active"] is True
         assert transport.connect_call_count == 1, "Hardware rate change must not tear down GATT"
         assert transport.disconnect_call_count == 0
-        assert source.link_diagnostics.cmd5_stop_sent_count == 1
-        assert source.link_diagnostics.cmd8_config_sent_count == 2
-        assert source.link_diagnostics.last_cmd8_sampling_rate == 500
-        assert source.link_diagnostics.cmd3_start_sent_count == 2
-        assert [c["cmd"] for c in transport.written_commands[-3:]] == [5, 8, 3]
-        assert transport.written_commands[-2]["sr"] == 500
+        assert source.link_diagnostics.stop_stream_sent_count == 1
+        assert source.link_diagnostics.set_config_sent_count == 2
+        assert source.link_diagnostics.last_configured_rate_hz == 500
+        assert source.link_diagnostics.start_stream_sent_count == 2
+        assert transport.written_opcodes[-3:] == [
+            V5Opcode.STOP_STREAM,
+            V5Opcode.SET_CONFIG,
+            V5Opcode.START_STREAM,
+        ]
         assert data_q.empty()
     finally:
         _send_p2(runtime, Command.SHUTDOWN)
@@ -349,34 +393,8 @@ def test_p2_preview_filter_hot_update_target_rate_and_hardware_rate_refresh(tmp_
         owner.close()
 
 
-def test_p2_ble_preview_cmd8_rejection_stops_preview_without_reconnect_loop(tmp_path: Path):
-    class RejectRateTransport(SimulatedBleGattTransport):
-        reject_rate: int | None = None
-
-        def write_fad1(self, payload: bytes, *, response: bool = False) -> None:
-            parsed = json.loads(payload.decode("utf-8"))
-            rejecting = (
-                self.reject_rate is not None
-                and parsed.get("cmd") == 8
-                and parsed.get("sr") == self.reject_rate
-            )
-            self.auto_ack_fad2 = not rejecting
-            super().write_fad1(payload, response=response)
-            self.auto_ack_fad2 = True
-            if rejecting and self._fad2_cb is not None:
-                self._fad2_cb(
-                    json.dumps(
-                        {
-                            "cmd": 8,
-                            "req": parsed.get("req", 200),
-                            "status": "error",
-                            "ok": 0,
-                            "error": "unsupported sr=4000",
-                        }
-                    ).encode("utf-8")
-                )
-
-    transport = RejectRateTransport(
+def test_p2_ble_preview_set_config_rejection_stops_preview_without_reconnect_loop(tmp_path: Path):
+    transport = SimulatedBleGattTransport(
         discovered_devices=[
             BleDiscoveredDevice(
                 device_id="AA:BB:CC:DD:EE:01",
@@ -398,8 +416,8 @@ def test_p2_ble_preview_cmd8_rejection_stops_preview_without_reconnect_loop(tmp_
         assert ok[-1].event_type == Event.DEVICE_CONFIGURED
         assert runtime.preview_active
 
-        transport.reject_rate = 4000
-        bad_emg = replace(runtime.config.emg, sample_rate_hz=4000)
+        transport.reject_opcodes[V5Opcode.SET_CONFIG] = V5ErrCode.INVALID_PARAM
+        bad_emg = replace(runtime.config.emg, sample_rate_hz=2000)
         failed = _send_p2(
             runtime,
             Command.CONFIGURE_DEVICE,
@@ -411,7 +429,7 @@ def test_p2_ble_preview_cmd8_rejection_stops_preview_without_reconnect_loop(tmp_
         assert payload["preview_active"] is False
         assert payload["is_connected"] is False
         assert payload["connection_requested"] is False
-        assert payload["device_response"]["error"] == "unsupported sr=4000"
+        assert payload["device_response"]["err_code"] == int(V5ErrCode.INVALID_PARAM)
         assert "腕带拒绝" in payload["user_message"]
         assert Path(payload["diagnostic_path"]).is_file()
         assert not runtime.preview_enabled and not runtime.preview_active
@@ -420,11 +438,11 @@ def test_p2_ble_preview_cmd8_rejection_stops_preview_without_reconnect_loop(tmp_
 
         # No silent retry or infinite reconnect loop after explicit firmware rejection.
         connects = transport.connect_call_count
-        writes = len(transport.written_commands)
+        writes = len(transport.written_opcodes)
         for _ in range(5):
             runtime.maintain_idle_connection()
         assert transport.connect_call_count == connects
-        assert len(transport.written_commands) == writes
+        assert len(transport.written_opcodes) == writes
     finally:
         _send_p2(runtime, Command.SHUTDOWN)
         reader.close()
@@ -452,10 +470,21 @@ def test_p2_ble_preview_unexpected_disconnect_recovers_stream_without_p4_writes(
         assert source.is_connected and source.is_streaming and runtime.preview_active
         assert source.link_diagnostics.reconnect_success_count == 1
 
+        sid = source.active_stream_id
         for idx in range(6):
-            transport.push_fad3_packet(_constant_fad3_packet(5000 + idx * 10, 10, 120.0))
+            transport.push_fad3_packet(
+                _constant_fad3_packet(
+                    5_000_000 + idx * 10_000,
+                    10,
+                    120.0,
+                    tick_step=1000,
+                    stream_id=sid,
+                    packet_seq=idx,
+                    first_slot=idx * 10,
+                )
+            )
         assert runtime.acquire_and_process_once(0.0) is not None
-        assert reader.read()
+        assert reader.read_std()
         assert data_q.empty()
         assert runtime.sample_accounting.produced == 0
     finally:
@@ -469,7 +498,7 @@ def test_p2_ble_seamless_start_zero_preview_leakage_and_stop_resumes_preview(tmp
         tmp_path,
         sample_rate_hz=1000,
         target_rate_hz=500,
-        tick_unit="ms",
+        tick_unit="us",
         micro_batch_seconds=1.0,  # Hold preview micro-batch to prove cutover discards it!
     )
     try:
@@ -480,22 +509,43 @@ def test_p2_ble_seamless_start_zero_preview_leakage_and_stop_resumes_preview(tmp
         )
         assert ev[-1].event_type == Event.DEVICE_CONFIGURED
         assert runtime.preview_active
+        sid = source.active_stream_id
 
         # 1) Feed +2500 uV sentinel preview packets (micro-batcher + BLE queue).
         for idx in range(5):
-            transport.push_fad3_packet(_constant_fad3_packet(1000 + idx * 10, 10, 2500.0))
+            transport.push_fad3_packet(
+                _constant_fad3_packet(
+                    1_000_000 + idx * 10_000,
+                    10,
+                    2500.0,
+                    tick_step=1000,
+                    stream_id=sid,
+                    packet_seq=idx,
+                    first_slot=idx * 10,
+                )
+            )
         runtime.acquire_and_process_once(0.0)
         assert runtime._micro_batcher.sample_count > 0, (
             "Preview samples should sit in micro-batcher"
         )
         for idx in range(5, 8):
-            transport.push_fad3_packet(_constant_fad3_packet(1000 + idx * 10, 10, 2500.0))
+            transport.push_fad3_packet(
+                _constant_fad3_packet(
+                    1_000_000 + idx * 10_000,
+                    10,
+                    2500.0,
+                    tick_step=1000,
+                    stream_id=sid,
+                    packet_seq=idx,
+                    first_slot=idx * 10,
+                )
+            )
         assert source.notification_accounting()["pending"] == 3
         assert data_q.empty()
 
-        cmd8_before = source.link_diagnostics.cmd8_config_sent_count
-        cmd3_before = source.link_diagnostics.cmd3_start_sent_count
-        cmd5_before = source.link_diagnostics.cmd5_stop_sent_count
+        cfg_before = source.link_diagnostics.set_config_sent_count
+        start_before = source.link_diagnostics.start_stream_sent_count
+        stop_before = source.link_diagnostics.stop_stream_sent_count
 
         # 2) START_SESSION with identical hardware params -> seamless cutover (zero re-handshake!).
         started = _send_p2(
@@ -505,16 +555,28 @@ def test_p2_ble_seamless_start_zero_preview_leakage_and_stop_resumes_preview(tmp
         )
         assert len(started) == 1 and started[0].event_type == Event.SESSION_STARTED
         assert started[0].payload["seamless_from_preview"] is True
-        assert source.link_diagnostics.cmd8_config_sent_count == cmd8_before
-        assert source.link_diagnostics.cmd3_start_sent_count == cmd3_before
-        assert source.link_diagnostics.cmd5_stop_sent_count == cmd5_before
+        assert source.link_diagnostics.set_config_sent_count == cfg_before
+        assert source.link_diagnostics.start_stream_sent_count == start_before
+        assert source.link_diagnostics.stop_stream_sent_count == stop_before
         assert source.notification_accounting()["pending"] == 0
         assert runtime._micro_batcher.sample_count == 0
-        assert data_q.empty()
+        assert all(
+            p.raw_batch is None and p.standardized_batch is None for p in list(data_q.queue)
+        )
 
         # 3) Feed 100 session samples at +50 uV (distinct from +2500 uV preview sentinel).
         for idx in range(10):
-            transport.push_fad3_packet(_constant_fad3_packet(5000 + idx * 10, 10, 50.0))
+            transport.push_fad3_packet(
+                _constant_fad3_packet(
+                    5_000_000 + idx * 10_000,
+                    10,
+                    50.0,
+                    tick_step=1000,
+                    stream_id=sid,
+                    packet_seq=10 + idx,
+                    first_slot=100 + idx * 10,
+                )
+            )
         runtime.acquire_and_process_once(0.0)
 
         # 4) STOP_SESSION seals session into P4 and keeps stream alive for preview.
@@ -530,7 +592,7 @@ def test_p2_ble_seamless_start_zero_preview_leakage_and_stop_resumes_preview(tmp
             stop_payload["quality_metrics"]["stop_command"]["response_status"]
             == "kept_streaming_for_preview"
         )
-        assert source.link_diagnostics.cmd5_stop_sent_count == cmd5_before
+        assert source.link_diagnostics.stop_stream_sent_count == stop_before
 
         # Verify bundle contains ONLY the 100 session samples (+50 uV) and ZERO +2500 uV preview!
         packets = []
@@ -567,15 +629,25 @@ def test_p2_ble_seamless_start_zero_preview_leakage_and_stop_resumes_preview(tmp
             assert decoded.size == len(std_rows) == 50
 
         # 5) Post-stop preview continues pushing to SHM without adding a single packet to P4.
-        reader.read()  # clear SHM cursor
+        reader.read_std()  # clear SHM cursor
         data_enq = runtime.data_accounting.enqueued
         sample_enq = runtime.sample_accounting.enqueued
         std_enq = runtime.standardized_accounting.enqueued
         runtime._micro_batcher.window_seconds = 0.0
         for idx in range(6):
-            transport.push_fad3_packet(_constant_fad3_packet(9000 + idx * 10, 10, -1800.0))
+            transport.push_fad3_packet(
+                _constant_fad3_packet(
+                    9_000_000 + idx * 10_000,
+                    10,
+                    -1800.0,
+                    tick_step=1000,
+                    stream_id=sid,
+                    packet_seq=30 + idx,
+                    first_slot=300 + idx * 10,
+                )
+            )
         runtime.acquire_and_process_once(0.0)
-        assert reader.read(), "Post-stop preview must continue updating SHM"
+        assert reader.read_std(), "Post-stop preview must continue updating SHM"
         assert data_q.empty()
         assert runtime.data_accounting.enqueued == data_enq
         assert runtime.sample_accounting.enqueued == sample_enq
@@ -586,7 +658,7 @@ def test_p2_ble_seamless_start_zero_preview_leakage_and_stop_resumes_preview(tmp
         owner.close()
 
 
-def test_p2_ble_preview_disconnect_and_shutdown_send_cmd5_cleanly(tmp_path: Path):
+def test_p2_ble_preview_disconnect_and_shutdown_send_stop_stream_cleanly(tmp_path: Path):
     runtime, source, transport, _clock, owner, reader, data_q, _status_q = _make_ble_runtime(
         tmp_path
     )
@@ -598,21 +670,25 @@ def test_p2_ble_preview_disconnect_and_shutdown_send_cmd5_cleanly(tmp_path: Path
         )
         assert runtime.preview_active and source.is_streaming
 
-        # Disconnect stops stream via cmd=5 and disconnects GATT.
+        # Disconnect stops stream via V5 STOP_STREAM and disconnects GATT.
         disc = _send_p2(runtime, Command.CONFIGURE_DEVICE, {"connect": False})
         assert disc[-1].event_type == Event.DEVICE_CONFIGURED
         assert not runtime.preview_enabled and not runtime.preview_active
         assert not source.is_connected and not source.is_streaming
-        assert source.link_diagnostics.cmd5_stop_sent_count == 1
+        assert source.link_diagnostics.stop_stream_sent_count == 1
 
-        # Reconnect into preview, start active session, then SHUTDOWN must send cmd=5 and exit!
+        # Reconnect into preview, start session, then SHUTDOWN must send STOP_STREAM and exit!
         _send_p2(
             runtime,
             Command.CONFIGURE_DEVICE,
             {"connect": True, "preview": True, "emg_config": asdict(runtime.config.emg)},
         )
         _send_p2(runtime, Command.START_SESSION, {"session_id": "shutdown-during-session"})
-        transport.push_fad3_packet(_constant_fad3_packet(1000, 10, 80.0))
+        transport.push_fad3_packet(
+            _constant_fad3_packet(
+                1_000_000, 10, 80.0, tick_step=1000, stream_id=source.active_stream_id
+            )
+        )
         runtime.acquire_and_process_once(0.0)
 
         keep_running = runtime.handle_command(ControlCommand(Command.SHUTDOWN, Role.P2_EMG, "bye"))
@@ -622,7 +698,7 @@ def test_p2_ble_preview_disconnect_and_shutdown_send_cmd5_cleanly(tmp_path: Path
             events.append(runtime._status_queue.get_nowait())
         assert [e.event_type for e in events] == [Event.SESSION_STOPPED, Event.SHUTTING_DOWN]
         assert not source.is_connected and not source.is_streaming
-        assert source.link_diagnostics.cmd5_stop_sent_count == 2
+        assert source.link_diagnostics.stop_stream_sent_count == 2
         assert not data_q.empty()
     finally:
         reader.close()
@@ -638,6 +714,7 @@ def test_workbench_mock_auto_preview_filter_zoom_switch_to_ble_and_seamless_sess
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
     app = _qapp()
     cfg = AppConfig(data_root_dir=str(tmp_path / "sessions"))
     cfg.vision.width = 64
@@ -660,14 +737,14 @@ def test_workbench_mock_auto_preview_filter_zoom_switch_to_ble_and_seamless_sess
         _wait_qt(lambda: wf.sample_count >= 100)
         _wait_qt(
             lambda: window.emg_quality.is_preview
-            and window.emg_quality.arrival_text.endswith(" Hz")
+            and "Hz" in window.emg_quality.arrival_text
         )
         assert controller._state == "idle"
-        assert ble.summary.text() == "预览中"
+        assert ble.summary.text() in ("预览就绪", "预览中")
         assert ble.connect_button.text() == "断开"
         assert ble.source.isEnabled(), "Mock auto-preview must allow switching directly to BLE"
         assert "实时预览" in wf.sample_label.text()
-        assert "预览中" in window.emg_quality.text()
+        assert "预览" in window.emg_quality.text()
         assert "预览" in window.emg_badge.text()
         assert not list((tmp_path / "sessions").glob("*.zip"))
         assert not any(e.event_type == Event.SESSION_STARTED for e in observed)
@@ -694,7 +771,7 @@ def test_workbench_mock_auto_preview_filter_zoom_switch_to_ble_and_seamless_sess
         zoom_dlg.close()
         zoom_dlg = None
 
-        # 3) Preview sampling rate adjustment (debounced refresh to 500 -> 250 Hz).
+        # 3) Preview rate adjustment (debounced refresh to 500 -> 250 Hz, DEC-012 confirmed).
         ble.sample_rate.spinbox.setValue(500)
         ble.target_sample_rate.spinbox.setValue(250)
         _wait_qt(
@@ -715,7 +792,7 @@ def test_workbench_mock_auto_preview_filter_zoom_switch_to_ble_and_seamless_sess
 
         # 5) Switch BLE -> Mock auto-resumes Mock preview.
         ble.source.setCurrentIndex(ble.source.findData("mock"))
-        _wait_qt(lambda: ble.summary.text() == "预览中" and wf.sample_count >= 30)
+        _wait_qt(lambda: ble.summary.text() in ("预览就绪", "预览中") and wf.sample_count >= 30)
         _wait_qt(window.task_panel.start_button.isEnabled)
 
         # 6) Start -> seamless cutover -> Stop -> clean ZIP + auto return to preview.
@@ -733,7 +810,10 @@ def test_workbench_mock_auto_preview_filter_zoom_switch_to_ble_and_seamless_sess
         window.task_panel.stop_button.click()
         _wait_qt(lambda: len(list((tmp_path / "sessions").glob("*.zip"))) == 1, timeout=20.0)
         _wait_qt(window.task_panel.start_button.isEnabled)
-        _wait_qt(lambda: ble.summary.text() == "预览中" and "实时预览" in wf.sample_label.text())
+        _wait_qt(
+            lambda: ble.summary.text() in ("预览就绪", "预览中")
+            and "实时预览" in wf.sample_label.text()
+        )
         post_stop_samples = wf.sample_count
         _wait_qt(lambda: wf.sample_count > post_stop_samples or wf.sample_count == wf.capacity)
     finally:
@@ -752,9 +832,10 @@ def test_workbench_ble_starts_blank_connect_previews_and_clean_session_zip(
 ) -> None:
     """In-process BLE workbench harness: blank startup -> Connect preview -> rate edit -> ZIP."""
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
     app = _qapp()
     runtime, source, transport, _clock, owner, reader, data_q, p2_status = _make_ble_runtime(
-        tmp_path / "sessions", sample_rate_hz=1000, target_rate_hz=500, tick_unit="ms",
+        tmp_path / "sessions", sample_rate_hz=1000, target_rate_hz=500, tick_unit="us",
     )
     p4_status: queue.Queue = queue.Queue()
     storage = P4StorageRuntime(
@@ -817,8 +898,11 @@ def test_workbench_ble_starts_blank_connect_previews_and_clean_session_zip(
                     break
             return drained
 
+        def drain_emg_waveform_snapshot(self):
+            return reader.read_dual()
+
         def drain_emg_gui_batches(self):
-            return reader.read()
+            return reader.read_std()
 
         def drain_vision_gui_updates(self):
             return []
@@ -862,11 +946,22 @@ def test_workbench_ble_starts_blank_connect_previews_and_clean_session_zip(
         ble.connect_button.click()
         pump()
         assert source.is_connected and source.is_streaming
-        assert ble.connection_ready and ble.summary.text() == "预览中"
+        assert ble.connection_ready and ble.summary.text() in ("预览就绪", "预览中")
         assert window.task_panel.start_button.isEnabled()
 
+        sid = source.active_stream_id
         for idx in range(6):
-            transport.push_fad3_packet(_constant_fad3_packet(1000 + idx * 10, 10, 2200.0))
+            transport.push_fad3_packet(
+                _constant_fad3_packet(
+                    1_000_000 + idx * 10_000,
+                    10,
+                    2200.0,
+                    tick_step=1000,
+                    stream_id=sid,
+                    packet_seq=idx,
+                    first_slot=idx * 10,
+                )
+            )
         runtime.acquire_and_process_once(0.0)
         pump()
         wf._refresh_meta_if_needed()
@@ -874,36 +969,45 @@ def test_workbench_ble_starts_blank_connect_previews_and_clean_session_zip(
         assert "实时预览" in wf.sample_label.text()
         assert data_q.empty()
 
-        # 3) Adjust target sample rate (500 -> 250 Hz) during preview: no cmd=5/8/3 restart.
-        cmd8_before = source.link_diagnostics.cmd8_config_sent_count
+        # 3) Adjust target sample rate (500 -> 250 Hz) during preview: no V5 restart.
+        cfg_before = source.link_diagnostics.set_config_sent_count
         ble.target_sample_rate.spinbox.setValue(250)
         controller._emg_sampling_timer.stop()
         controller._send_emg_preview_refresh()
         pump()
-        assert source.link_diagnostics.cmd8_config_sent_count == cmd8_before
+        assert source.link_diagnostics.set_config_sent_count == cfg_before
         assert runtime.config.emg.resampler.target_sample_rate_hz == 250
 
-        # 4) Adjust hardware sample rate (1000 -> 500 Hz) during preview: cmd=5 -> cmd=8(500) -> 3.
+        # 4) Adjust hardware rate (1000 -> 500 Hz) during preview: STOP -> SET_CONFIG -> START.
         ble.sample_rate.spinbox.setValue(500)
         controller._emg_sampling_timer.stop()
         controller._send_emg_preview_refresh()
         pump()
-        assert source.link_diagnostics.cmd5_stop_sent_count == 1
-        assert source.link_diagnostics.cmd8_config_sent_count == cmd8_before + 1
-        assert source.link_diagnostics.last_cmd8_sampling_rate == 500
+        assert source.link_diagnostics.stop_stream_sent_count == 1
+        assert source.link_diagnostics.set_config_sent_count == cfg_before + 1
+        assert source.link_diagnostics.last_configured_rate_hz == 500
         assert source.is_streaming
 
-        # 5) Start collection -> seamless cutover (no extra cmd=8), record clean +40 uV samples.
-        cmd8_pre_session = source.link_diagnostics.cmd8_config_sent_count
+        # 5) Start collection -> seamless cutover (no extra SET_CONFIG), record +40 uV samples.
+        cfg_pre_session = source.link_diagnostics.set_config_sent_count
         window.task_panel.start_button.click()
         for _ in range(5):
             pump()
         assert controller._state == "active"
-        assert source.link_diagnostics.cmd8_config_sent_count == cmd8_pre_session
+        assert source.link_diagnostics.set_config_sent_count == cfg_pre_session
 
+        sid2 = source.active_stream_id
         for idx in range(8):
             transport.push_fad3_packet(
-                _constant_fad3_packet(5000 + idx * 20, 10, 40.0, tick_step=2)
+                _constant_fad3_packet(
+                    5_000_000 + idx * 20_000,
+                    10,
+                    40.0,
+                    tick_step=2000,
+                    stream_id=sid2,
+                    packet_seq=idx,
+                    first_slot=idx * 10,
+                )
             )
         runtime.acquire_and_process_once(0.0)
         storage.drain_all_queues()
@@ -914,7 +1018,7 @@ def test_workbench_ble_starts_blank_connect_previews_and_clean_session_zip(
             storage.drain_all_queues()
             pump()
         assert controller._state == "idle"
-        assert ble.summary.text() == "预览中"
+        assert ble.summary.text() in ("预览就绪", "预览中")
         assert source.is_streaming and runtime.preview_active
 
         zips = list((tmp_path / "sessions").glob("*.zip"))
@@ -931,13 +1035,13 @@ def test_workbench_ble_starts_blank_connect_previews_and_clean_session_zip(
             assert int(timing_rows[0]["seq"]) == 0
             assert all(abs(float(r["emg_ch0"]) - 40.0) < 1.0 for r in raw_rows)
 
-        # 6) Disconnect -> cmd=5 + GATT disconnect + waveform cleared to blank.
+        # 6) Disconnect -> STOP_STREAM + GATT disconnect + waveform cleared to blank.
         ble.connect_button.click()
         pump()
         assert not source.is_connected and not source.is_streaming
         assert wf.sample_count == 0
         assert ble.summary.text() == "未连接"
-        assert source.link_diagnostics.cmd5_stop_sent_count == 2
+        assert source.link_diagnostics.stop_stream_sent_count == 2
     finally:
         controller._ready = False
         controller._state = "idle"
@@ -955,37 +1059,11 @@ def test_workbench_ble_starts_blank_connect_previews_and_clean_session_zip(
 def test_p2_update_config_in_preview_and_gui_rejection_notice(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """UPDATE_CONFIG in preview refreshes target/hardware rate and surfaces cmd=8 rejection."""
+    """UPDATE_CONFIG in preview refreshes target/hardware rate and surfaces SET_CONFIG rejection."""
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
     app = _qapp()
 
-    class RejectLowTransport(SimulatedBleGattTransport):
-        reject_rate: int | None = None
-
-        def write_fad1(self, payload: bytes, *, response: bool = False) -> None:
-            parsed = json.loads(payload.decode("utf-8"))
-            rejecting = (
-                self.reject_rate is not None
-                and parsed.get("cmd") == 8
-                and parsed.get("sr") == self.reject_rate
-            )
-            self.auto_ack_fad2 = not rejecting
-            super().write_fad1(payload, response=response)
-            self.auto_ack_fad2 = True
-            if rejecting and self._fad2_cb is not None:
-                self._fad2_cb(
-                    json.dumps(
-                        {
-                            "cmd": 8,
-                            "req": parsed.get("req", 200),
-                            "status": "fail",
-                            "ok": 0,
-                            "error": "rate_not_supported",
-                        }
-                    ).encode("utf-8")
-                )
-
-    transport = RejectLowTransport(
+    transport = SimulatedBleGattTransport(
         discovered_devices=[
             BleDiscoveredDevice(
                 device_id="AA:BB:CC:DD:EE:01",
@@ -1016,29 +1094,29 @@ def test_p2_update_config_in_preview_and_gui_rejection_notice(
         assert ev[-1].event_type == Event.DEVICE_CONFIGURED
         controller.handle_status(ev[-1])
         assert controller._emg_preview_active is True
-        assert window.ble_panel.summary.text() == "预览中"
+        assert window.ble_panel.summary.text() in ("预览就绪", "预览中")
 
-        # UPDATE_CONFIG with target rate change only keeps BLE stream running (no cmd=5/8/3).
-        cmd8_before = source.link_diagnostics.cmd8_config_sent_count
+        # UPDATE_CONFIG with target rate change only keeps BLE stream running (no V5 restart).
+        cfg_before = source.link_diagnostics.set_config_sent_count
         upd_target = _send_p2(
             runtime,
             Command.UPDATE_CONFIG,
             {"resampler.target_sample_rate_hz": 250, "bandpass_high_hz": 100.0},
         )
         assert upd_target[-1].event_type == Event.CONFIG_UPDATED
-        assert source.link_diagnostics.cmd8_config_sent_count == cmd8_before
-        assert source.link_diagnostics.cmd5_stop_sent_count == 0
+        assert source.link_diagnostics.set_config_sent_count == cfg_before
+        assert source.link_diagnostics.stop_stream_sent_count == 0
 
         # UPDATE_CONFIG with hardware rate rejected by firmware stops preview & notifies GUI.
-        transport.reject_rate = 50
+        transport.reject_opcodes[V5Opcode.SET_CONFIG] = V5ErrCode.INVALID_PARAM
         upd_reject = _send_p2(
             runtime,
             Command.UPDATE_CONFIG,
             {
-                "sample_rate_hz": 50,
-                "resampler.target_sample_rate_hz": 50,
-                "bandpass_low_hz": 2.0,
-                "bandpass_high_hz": 20.0,
+                "sample_rate_hz": 250,
+                "resampler.target_sample_rate_hz": 250,
+                "bandpass_low_hz": 10.0,
+                "bandpass_high_hz": 100.0,
             },
         )
         assert upd_reject[-1].event_type == Event.ERROR

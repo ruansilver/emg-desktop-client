@@ -882,7 +882,10 @@ class BleDevicePanel(CollapsibleSectionCard):
         ):
             value = packet.get(key)
             if value is None:
-                text, tone = "待统计", "neutral"
+                if key == "confirmed_missing_packets" and packet.get("tracking_complete") is False:
+                    text, tone = "跟踪不完整", "warning"
+                else:
+                    text, tone = "待统计", "neutral"
             else:
                 text = str(value)
                 tone = "warning" if key == "confirmed_missing_packets" and value else "neutral"

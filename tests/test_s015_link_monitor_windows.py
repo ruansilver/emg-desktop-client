@@ -193,4 +193,4 @@ def test_stop_only_mock_keeps_capture_until_cleanup_and_never_requests_power_cyc
     assert events == ["initial_start", "initial_stop"]
     assert evidence.report["recovery_validation"] == "skipped_by_operator"
     assert evidence.report["cleanup"]["ble"]["disconnected"]
-    assert evidence.report["link_final"]["link"]["cmd5_stop_sent_count"] == 2
+    assert evidence.report["link_final"]["link"]["stop_stream_sent_count"] == 2

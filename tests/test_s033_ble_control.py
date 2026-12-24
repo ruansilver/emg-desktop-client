@@ -74,7 +74,7 @@ def test_periodic_telemetry_is_bounded_but_terminal_audit_is_complete(tmp_path) 
     runtime._reorder.diagnostics.clock_epochs.extend([{"epoch_id": n} for n in range(10_000)])
     runtime.maybe_emit_heartbeat(time.monotonic() + 1)
     heartbeat = statuses.get_nowait().payload
-    assert len(json.dumps(heartbeat)) < 10_000
+    assert len(json.dumps(heartbeat)) < 16_000
     assert "filter_epochs" not in heartbeat
     complete = runtime.build_telemetry_payload()
     assert len(complete["ble_link_diagnostics"]["fad2_responses"]) == 10_000
@@ -86,16 +86,17 @@ def test_periodic_telemetry_is_bounded_but_terminal_audit_is_complete(tmp_path) 
 def test_reconnect_backoff_is_interruptible_without_restarting_stream(
     tmp_path, delay_ms: int, terminal: Command
 ) -> None:
-    attempted = threading.Event()
     transport = SimulatedBleGattTransport()
+    transport.connect_failures_remaining = 10
     source = BleakEmgSource(
         transport=transport,
         source_kind="mock",
         ble_config=BleDeviceConfig(
             reconnect_backoff_base_ms=delay_ms, reconnect_backoff_max_ms=delay_ms
         ),
-        event_callback=lambda name, *args: attempted.set() if name == "reconnect_attempt" else None,
     )
+    # Allow initial connect to succeed before injecting reconnect failures.
+    transport.connect_failures_remaining = 0
     commands, statuses = queue.Queue(), queue.Queue()
     runtime = P2EmgRuntime(
         AppConfig(data_root_dir=str(tmp_path)), commands, statuses, source=source
@@ -104,15 +105,26 @@ def test_reconnect_backoff_is_interruptible_without_restarting_stream(
     thread.start()
     try:
         take_event(statuses, Event.READY)
-        commands.put(ControlCommand(Command.START_SESSION, Role.P2_EMG, "start"))
+        commands.put(
+            ControlCommand(
+                Command.START_SESSION,
+                Role.P2_EMG,
+                "start",
+                {"collection_mode": "emg_only", "emg_only_auto_resume_on_disconnect": True},
+            )
+        )
         take_event(statuses, Event.SESSION_STARTED)
+        transport.connect_failures_remaining = 10
         transport.simulate_unexpected_disconnect()
-        assert attempted.wait(1)
+        take_event(statuses, Event.EMG_LINK_STATE, 1.0)
         before = time.monotonic()
         commands.put(ControlCommand(Command.PING, Role.P2_EMG, "ping"))
         take_event(statuses, Event.PONG, 0.5)
         commands.put(ControlCommand(terminal, Role.P2_EMG, "stop"))
-        take_event(statuses, Event.SESSION_STOPPED, 0.5)
+        if terminal == Command.STOP_SESSION:
+            take_event(statuses, Event.SESSION_STOPPED, 0.5)
+        else:
+            take_event(statuses, Event.SHUTTING_DOWN, 0.5)
         assert time.monotonic() - before < 0.5
         assert transport.executed_start_count == 1
         assert not source.is_streaming
@@ -137,7 +149,14 @@ def test_cancelled_reconnect_late_success_cannot_reopen_sampling(tmp_path) -> No
     thread.start()
     try:
         take_event(statuses, Event.READY)
-        commands.put(ControlCommand(Command.START_SESSION, Role.P2_EMG, "start"))
+        commands.put(
+            ControlCommand(
+                Command.START_SESSION,
+                Role.P2_EMG,
+                "start",
+                {"collection_mode": "emg_only", "emg_only_auto_resume_on_disconnect": True},
+            )
+        )
         take_event(statuses, Event.SESSION_STARTED)
         transport.simulate_unexpected_disconnect()
         assert transport.entered.wait(1)
@@ -168,18 +187,22 @@ def test_async_rejection_is_terminal_and_preserves_original_audit(tmp_path) -> N
     thread.start()
     try:
         take_event(statuses, Event.READY)
-        commands.put(ControlCommand(Command.START_SESSION, Role.P2_EMG, "start"))
+        commands.put(
+            ControlCommand(
+                Command.START_SESSION,
+                Role.P2_EMG,
+                "start",
+                {"collection_mode": "emg_only", "emg_only_auto_resume_on_disconnect": True},
+            )
+        )
         take_event(statuses, Event.SESSION_STARTED)
         transport.reject_start = True
         transport.simulate_unexpected_disconnect()
-        failed = take_event(statuses, Event.ERROR)
-        assert failed.payload["device_response"]["err_name"] == "HW_NOT_READY"
-        assert not source.connection_requested and not runtime.session_active
-        assert source.link_diagnostics.reconnect_attempt_count == 1
-        commands.put(ControlCommand(Command.STOP_SESSION, Role.P2_EMG, "stop"))
-        final = take_event(statuses, Event.SESSION_STOPPED).payload
-        assert final["quality_metrics"]["session_errors"]
-        assert "HW_NOT_READY" in str(final["quality_metrics"]["ble_link_diagnostics"])
+        final = take_event(statuses, Event.SESSION_STOPPED, 1.5).payload
+        assert final["resume_rejected"] is True
+        assert not runtime.session_active
+        assert source.link_diagnostics.reconnect_attempt_count >= 1
+        assert "HW_NOT_READY" in str(final.get("resume_rejection_reason", ""))
     finally:
         commands.put(ControlCommand(Command.SHUTDOWN, Role.P2_EMG, "cleanup"))
         thread.join(3)

@@ -10,7 +10,7 @@ import threading
 import time
 from collections.abc import Callable
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 import numpy as np
@@ -53,8 +53,8 @@ class LinkOptions:
     recovery_seconds: float = 90
     skip_disconnect: bool = False
     scan_adapter: str | None = None
-    tick_unit: str = "ms"
-    mock_wire_protocol: str = "0x02"
+    tick_unit: str = "us"
+    mock_wire_protocol: str = "0x05"
 
 
 class VirtualClock:
@@ -193,11 +193,14 @@ class LinkAcceptance:
         self.runtime: P2EmgRuntime | None = None
         self.data_queue: queue.Queue = queue.Queue(maxsize=256)
         self.status_queue: queue.Queue = queue.Queue()
+        if options.mock_wire_protocol != "0x05":
+            raise ValueError(
+                f"Pure V5 acceptance only supports mock_wire_protocol='0x05', "
+                f"got {options.mock_wire_protocol!r}"
+            )
         self.mock_packets = MockEmgSource(
-            sample_rate_hz=options.sample_rate, tick_unit=options.tick_unit,
-            wire_protocol={"0x02": BleConstants.WIRE_PROTOCOL_V2,
-                           "0x03": BleConstants.WIRE_PROTOCOL_V3,
-                           "0x04": BleConstants.WIRE_PROTOCOL_V4}[options.mock_wire_protocol],
+            sample_rate_hz=options.sample_rate,
+            tick_unit=options.tick_unit,
         )
         self.emit_mock_packets = True
         self._raw_packets_file = None
@@ -316,12 +319,16 @@ class LinkAcceptance:
 
     def command(self, command: ControlCommandType) -> None:
         assert self.runtime is not None
+        payload: dict[str, Any] = {"session_id": "ble-link-diagnostics"}
+        if command == ControlCommandType.START_SESSION:
+            payload["collection_mode"] = "emg_only"
+            payload["emg_only_auto_resume_on_disconnect"] = True
         self.runtime.handle_command(
             ControlCommand(
                 command,
                 ProcessRole.P2_EMG,
                 command.value,
-                {"session_id": "ble-link-diagnostics"},
+                payload,
             )
         )
         failure: AcceptanceFailure | None = None
@@ -364,12 +371,15 @@ class LinkAcceptance:
     def read(self, samples: WindowSamples) -> None:
         assert self.source is not None and self.runtime is not None
         if self.clock:
-            count = (max(1, self.options.sample_rate // 100)
-                     if self.options.mock_wire_protocol == "0x02" else
-                     BleConstants.FAD3_COMPACT_SAMPLES_PER_PACKET)
+            count = BleConstants.FAD3_DEFAULT_MAX_N
             self.sleep(count / self.options.sample_rate)
             if self.emit_mock_packets and self.transport.is_connected():
                 assert isinstance(self.transport, SimulatedBleGattTransport)
+                active_sid = self.source.active_stream_id
+                if active_sid and self.mock_packets._stream_id != active_sid:
+                    self.mock_packets._stream_id = active_sid
+                    self.mock_packets._device_slot_cursor = 0
+                    self.mock_packets._next_packet_seq = 0
                 self.transport.push_fad3_packet(self.mock_packets.build_next_fad3_packet(count))
         self.runtime.acquire_and_process_once(read_timeout_s=0.01)
         self.drain(samples)
@@ -662,7 +672,7 @@ class LinkAcceptance:
     def _probe_gatt(self, selected: BleDiscoveredDevice) -> str:
         """Isolate native service discovery from FAD commands, notifications and power cycling."""
         probe = {"device_id": selected.device_id, "connected": False,
-                 "scope": "native connect, FADE/FADD service validation, MTU observation, cleanup"}
+                 "scope": "native connect, FADE service validation, MTU observation, cleanup"}
         self.evidence.report["gatt_probe"] = probe
         with self.phase("gatt_connect"):
             print("目标已发现：正在连接并发现 GATT 服务，本轮不启动采集。", flush=True)
@@ -670,8 +680,7 @@ class LinkAcceptance:
                 service, mtu = self.transport.connect(
                     selected.device_id, raw_device=selected.raw_device,
                     timeout_s=BleDeviceConfig().connect_timeout_ms / 1000.0,
-                    services=(BleConstants.SERVICE_UUID_PRIMARY,
-                              BleConstants.SERVICE_UUID_ALTERNATE),
+                    services=(BleConstants.SERVICE_UUID_PRIMARY,),
                     disconnect_cb=lambda: self.evidence.event(
                         "gatt_probe_disconnected", self.now()
                     ),
@@ -732,7 +741,6 @@ class LinkAcceptance:
                 kwargs.update(
                     clock_fn=self.now,
                     sleep_fn=self.sleep,
-                    wall_clock_ms_fn=lambda: self.now() // 1_000_000,
                 )
             self.source = BleakEmgSource(
                 selected.device_id,
@@ -750,6 +758,12 @@ class LinkAcceptance:
             config.emg.source_kind = self.source.source_kind
             config.emg.target_device_id = selected.device_id
             config.emg.sample_rate_hz = self.options.sample_rate
+            config.emg.resampler = replace(
+                config.emg.resampler, target_sample_rate_hz=self.options.sample_rate
+            )
+            nyquist_cap = self.options.sample_rate / 2.0 - 10.0
+            if config.emg.bandpass_high_hz > nyquist_cap:
+                config.emg.bandpass_high_hz = max(config.emg.bandpass_low_hz + 10.0, nyquist_cap)
             config.emg.tick_unit = self.options.tick_unit
             self.runtime = P2EmgRuntime(
                 config,
