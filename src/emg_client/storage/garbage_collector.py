@@ -1,10 +1,16 @@
-"""Local storage garbage collection and quota monitoring engine (REQ-006, DEC-007, DEC-009).
+"""Local storage garbage collection and quota engine (REQ-006, DEC-007, DEC-009, DEC-030).
 
 Responsibilities:
-1. Startup & idle sweep of orphaned `*.partial` directories/files (excluding active sessions)
+1. Startup & idle sweep of safely reclaimable orphan `*.partial` directories/files
+   (ONLY empty directories or `.partial` dirs that already have a valid completed formal ZIP)
    and expired log files older than `log_retention_days`.
-2. Storage quota & disk free-space watermark inspection (`StorageUsageReport`).
-3. On-demand / policy-driven cleanup of uploaded cache ZIPs and local raw videos while
+2. DEC-030 zero-accidental-deletion iron rule: **NEVER automatically delete any `*.partial`
+   directory that contains non-empty measured data and has no corresponding completed formal
+   ZIP on disk (even after hard crash without `recovery.json`), nor any `*.recovery` directory**.
+3. Read-only listing (`list_unpacked_sessions`) and explicit user-confirmed manual deletion
+   (`delete_unpacked_session`) of unique `incomplete_unpacked` session directories.
+4. Storage quota & disk free-space watermark inspection (`StorageUsageReport`).
+5. On-demand / policy-driven cleanup of uploaded cache ZIPs and local raw videos while
    enforcing the DEC-009 iron rule: **NEVER silently or automatically delete any unuploaded
    formal experiment ZIP (`uploaded == False`) under any circumstance**.
 """
@@ -15,8 +21,10 @@ import json
 import os
 import shutil
 import time
+import zipfile
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +35,33 @@ DAY_SECONDS = 86400.0
 DEFAULT_LOW_DISK_THRESHOLD_BYTES = 500 * 1024 * 1024  # 500 MiB
 DEFAULT_QUOTA_WARNING_RATIO = 0.80
 UPLOAD_REGISTRY_FILENAME = ".gc_upload_registry.json"
+
+MEASURED_DATA_FILENAMES: frozenset[str] = frozenset(
+    {
+        "emg_raw.csv",
+        "emg.csv",
+        "emg_timing.csv",
+        "emg_status.rle.csv",
+        "emg_quality_intervals.csv",
+        "emg_slot_gaps.csv",
+        "hand_landmarks.csv",
+        "events.csv",
+        "events_timing.csv",
+        "alignment_anchors.csv",
+        "alignment.sqlite3",
+        "motion_diagnostics.jsonl",
+    }
+)
+_KNOWN_HEADER_PREFIXES: tuple[str, ...] = (
+    "timestamp,",
+    "seq,",
+    "start_row,",
+    "start_s,",
+    "clock_epoch,",
+    "frame_seq,",
+    "trial_index,",
+    "kind,",
+)
 
 
 def _compute_path_bytes(path: Path) -> int:
@@ -78,14 +113,106 @@ def _remove_path(path: Path) -> None:
 
 
 def _extract_session_stem(name: str) -> str:
-    """Extract canonical session identifier from `<session_id>.zip` or `<session_id>.partial`."""
+    """Extract canonical session identifier from `<session_id>.zip`, `.partial`, or `.recovery`."""
     if name.endswith(".zip.partial"):
         return name[: -len(".zip.partial")]
     if name.endswith(".partial"):
         return name[: -len(".partial")]
+    if name.endswith(".recovery"):
+        return name[: -len(".recovery")]
     if name.lower().endswith(".zip"):
         return name[: -len(".zip")]
     return name
+
+
+def _csv_has_data_payload(path: Path) -> bool:
+    """Return True if a CSV file holds measured data rows (or non-header raw payload)."""
+    try:
+        st = path.lstat()
+        if st.st_size <= 0:
+            return False
+        with path.open("rb") as fh:
+            head = fh.read(4096)
+    except OSError:
+        # Fail-safe (DEC-030): unreadable non-empty file is treated as containing data.
+        return True
+    text = head.decode("utf-8", errors="replace")
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
+    if not lines:
+        return False
+    if len(lines) >= 2:
+        return True
+    first_lower = lines[0].lower()
+    if any(first_lower.startswith(prefix) for prefix in _KNOWN_HEADER_PREFIXES):
+        # Single known CSV header line with zero data rows: check whether file ends at header.
+        return st.st_size > len(head)
+    return True
+
+
+def _partial_has_measured_data(path: Path) -> bool:
+    """Return True if a staging directory holds `recovery.json` or non-empty measured data."""
+    if not path.is_dir() or path.is_symlink():
+        return False
+    if (path / "recovery.json").is_file():
+        return True
+    try:
+        for root, _dirs, files in os.walk(path, followlinks=False):
+            root_path = Path(root)
+            for fname in files:
+                fpath = root_path / fname
+                try:
+                    st = fpath.lstat()
+                except OSError:
+                    return True
+                if st.st_size <= 0:
+                    continue
+                lower = fname.lower()
+                if lower == "recovery.json":
+                    return True
+                if lower in MEASURED_DATA_FILENAMES or lower.endswith(
+                    (".csv", ".sqlite3", ".jsonl", ".npy")
+                ):
+                    if lower.endswith(".csv"):
+                        if _csv_has_data_payload(fpath):
+                            return True
+                    else:
+                        return True
+    except OSError:
+        return True
+    return False
+
+
+def _list_relative_files(directory: Path) -> tuple[str, ...]:
+    names: list[str] = []
+    if not directory.is_dir() or directory.is_symlink():
+        return ()
+    for root, _dirs, files in os.walk(directory, followlinks=False):
+        root_path = Path(root)
+        for fname in files:
+            rel = (root_path / fname).relative_to(directory).as_posix()
+            names.append(rel)
+    names.sort()
+    return tuple(names)
+
+
+@dataclass(frozen=True, slots=True)
+class UnpackedSessionInfo:
+    """Read-only descriptor for a unique unpacked/recovery session directory (DEC-030)."""
+
+    session_id: str
+    path: str
+    size_bytes: int
+    files: tuple[str, ...]
+    reason: str
+    status: str = "incomplete_unpacked"
+    upload_allowed: bool = False
+    has_recovery_marker: bool = False
+    modified_utc: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        payload = asdict(self)
+        payload["files"] = list(self.files)
+        return payload
 
 
 @dataclass(slots=True)
@@ -104,6 +231,8 @@ class StorageUsageReport:
     raw_video_bytes: int = 0
     partial_item_count: int = 0
     partial_bytes: int = 0
+    unpacked_protected_count: int = 0
+    unpacked_protected_bytes: int = 0
     log_file_count: int = 0
     log_bytes: int = 0
     usage_ratio: float = 0.0
@@ -130,6 +259,8 @@ class GcSweepResult:
     removed_raw_video_bytes: int = 0
     protected_unuploaded_zip_paths: list[str] = field(default_factory=list)
     protected_unuploaded_zip_bytes: int = 0
+    protected_unpacked_partial_paths: list[str] = field(default_factory=list)
+    protected_unpacked_partial_bytes: int = 0
     skipped_active_partial_paths: list[str] = field(default_factory=list)
     total_freed_bytes: int = 0
     errors: list[str] = field(default_factory=list)
@@ -271,6 +402,168 @@ class StorageGarbageCollector:
         except OSError:
             return 0
 
+    def _iter_recovery_dirs(self) -> list[Path]:
+        if not self._data_root_dir.is_dir():
+            return []
+        return sorted(
+            (
+                item
+                for item in self._data_root_dir.iterdir()
+                if item.is_dir() and not item.is_symlink() and item.name.endswith(".recovery")
+            ),
+            key=lambda p: p.name,
+        )
+
+    def _has_completed_formal_zip(self, stem: str) -> bool:
+        """Return True ONLY when a valid, non-empty formal `<stem>.zip` exists on disk."""
+        if not stem or not self._data_root_dir.is_dir():
+            return False
+        candidate = self._data_root_dir / f"{stem}.zip"
+        if not candidate.is_file() or candidate.is_symlink():
+            return False
+        try:
+            if candidate.stat().st_size <= 0:
+                return False
+            with zipfile.ZipFile(candidate, "r") as bundle:
+                return "manifest.json" in bundle.namelist()
+        except (OSError, zipfile.BadZipFile):
+            return False
+
+    def _is_protected_unpacked_partial(self, partial_path: Path) -> bool:
+        """DEC-030: True iff `partial_path` holds unique measured data with no formal ZIP."""
+        if not partial_path.is_dir() or partial_path.is_symlink():
+            return False
+        if (partial_path / "recovery.json").is_file():
+            return True
+        stem = _extract_session_stem(partial_path.name)
+        if self._has_completed_formal_zip(stem):
+            return False
+        return _partial_has_measured_data(partial_path)
+
+    def list_unpacked_sessions(
+        self,
+        *,
+        active_session_ids: Iterable[str] = (),
+    ) -> list[UnpackedSessionInfo]:
+        """List all unique unpacked/recovery session directories for UI review (DEC-030)."""
+        active_stems = {
+            _extract_session_stem(str(sid).strip())
+            for sid in active_session_ids
+            if str(sid).strip()
+        }
+        items: list[UnpackedSessionInfo] = []
+        if not self._data_root_dir.is_dir():
+            return items
+
+        for recovery_dir in self._iter_recovery_dirs():
+            stem = _extract_session_stem(recovery_dir.name)
+            if stem in active_stems:
+                continue
+            mtime = _compute_latest_mtime(recovery_dir)
+            modified_utc = (
+                datetime.fromtimestamp(mtime, tz=UTC).replace(microsecond=0).isoformat().replace(
+                    "+00:00", "Z"
+                )
+                if mtime > 0
+                else None
+            )
+            items.append(
+                UnpackedSessionInfo(
+                    session_id=stem,
+                    path=str(recovery_dir),
+                    size_bytes=_compute_path_bytes(recovery_dir),
+                    files=_list_relative_files(recovery_dir),
+                    reason="recovery_directory",
+                    status="incomplete_unpacked",
+                    upload_allowed=False,
+                    has_recovery_marker=(recovery_dir / "recovery.json").is_file(),
+                    modified_utc=modified_utc,
+                )
+            )
+
+        for partial_path in self._iter_partial_items():
+            if partial_path.parent != self._data_root_dir:
+                continue
+            stem = _extract_session_stem(partial_path.name)
+            if stem in active_stems:
+                continue
+            if not self._is_protected_unpacked_partial(partial_path):
+                continue
+            has_marker = (partial_path / "recovery.json").is_file()
+            mtime = _compute_latest_mtime(partial_path)
+            modified_utc = (
+                datetime.fromtimestamp(mtime, tz=UTC).replace(microsecond=0).isoformat().replace(
+                    "+00:00", "Z"
+                )
+                if mtime > 0
+                else None
+            )
+            items.append(
+                UnpackedSessionInfo(
+                    session_id=stem,
+                    path=str(partial_path),
+                    size_bytes=_compute_path_bytes(partial_path),
+                    files=_list_relative_files(partial_path),
+                    reason=(
+                        "partial_with_recovery_marker"
+                        if has_marker
+                        else "unpacked_partial_no_formal_zip"
+                    ),
+                    status="incomplete_unpacked",
+                    upload_allowed=False,
+                    has_recovery_marker=has_marker,
+                    modified_utc=modified_utc,
+                )
+            )
+        items.sort(key=lambda info: (info.session_id, info.path))
+        return items
+
+    def delete_unpacked_session(
+        self,
+        path_or_session_id: str | Path,
+        *,
+        active_session_ids: Iterable[str] = (),
+    ) -> bool:
+        """Explicit user-confirmed manual deletion of a single unpacked/recovery directory."""
+        active_stems = {
+            _extract_session_stem(str(sid).strip())
+            for sid in active_session_ids
+            if str(sid).strip()
+        }
+        root = self._data_root_dir.resolve()
+        raw = Path(path_or_session_id)
+        candidates: list[Path] = []
+        if raw.is_absolute():
+            candidates.append(raw)
+        else:
+            direct = self._data_root_dir / raw
+            if direct.exists():
+                candidates.append(direct)
+            else:
+                stem = _extract_session_stem(str(path_or_session_id).strip())
+                if stem:
+                    for suffix in (".partial", ".recovery"):
+                        cand = self._data_root_dir / f"{stem}{suffix}"
+                        if cand.exists():
+                            candidates.append(cand)
+        if not candidates:
+            return False
+        target = candidates[0]
+        if target.is_symlink():
+            raise ValueError(f"Refusing to delete symlink unpacked path: {target}")
+        resolved = target.resolve()
+        if resolved.parent != root:
+            raise ValueError(f"Refusing to delete unpacked path outside data_root_dir: {target}")
+        if not resolved.is_dir() or not (
+            resolved.name.endswith(".partial") or resolved.name.endswith(".recovery")
+        ):
+            raise ValueError(f"Only .partial/.recovery directories may be deleted here: {target}")
+        stem = _extract_session_stem(resolved.name)
+        if stem in active_stems:
+            raise ValueError(f"Cannot delete active session directory: {stem}")
+        _remove_path(resolved)
+        return True
+
     def _iter_partial_items(self) -> list[Path]:
         partials: list[Path] = []
         if self._data_root_dir.is_dir():
@@ -343,12 +636,31 @@ class StorageGarbageCollector:
         partial_count = len(partials)
         partial_bytes = sum(_compute_path_bytes(p) for p in partials)
 
+        recoveries = self._iter_recovery_dirs()
+        recovery_bytes = sum(_compute_path_bytes(p) for p in recoveries)
+        unpacked_protected = self.list_unpacked_sessions()
+        unpacked_protected_count = len(unpacked_protected)
+        unpacked_protected_bytes = sum(item.size_bytes for item in unpacked_protected)
+        reclaimable_partial_count = max(
+            0,
+            sum(
+                1
+                for p in partials
+                if not (p.parent == self._data_root_dir and self._is_protected_unpacked_partial(p))
+            ),
+        )
+
         logs = self._iter_log_files()
         log_count = len(logs)
         log_bytes = sum(_compute_path_bytes(p) for p in logs)
 
         total_used = (
-            unuploaded_bytes + uploaded_bytes + raw_video_bytes + partial_bytes + log_bytes
+            unuploaded_bytes
+            + uploaded_bytes
+            + raw_video_bytes
+            + partial_bytes
+            + recovery_bytes
+            + log_bytes
         )
         usage_ratio = total_used / float(quota_bytes)
         quota_warning = usage_ratio >= self._quota_warning_ratio
@@ -356,9 +668,16 @@ class StorageGarbageCollector:
         low_disk_warning = disk_free_bytes <= self._low_disk_threshold_bytes
 
         recommendations: list[str] = []
-        if partial_count > 0:
+        if unpacked_protected_count > 0:
             recommendations.append(
-                f"检测到 {partial_count} 项未完成残留 .partial（{partial_bytes} B），建议清理。"
+                f"检测到 {unpacked_protected_count} 项未封包实测数据"
+                f"（{unpacked_protected_bytes} B），"
+                "按 DEC-030 受自动保护不会被自动删除，请在会话列表中核查或手工处理。"
+            )
+        if reclaimable_partial_count > 0:
+            recommendations.append(
+                f"检测到 {reclaimable_partial_count} 项可安全回收的空/已封包残留"
+                " .partial，建议清理。"
             )
         if uploaded_count > 0:
             recommendations.append(
@@ -398,6 +717,8 @@ class StorageGarbageCollector:
             raw_video_bytes=raw_video_bytes,
             partial_item_count=partial_count,
             partial_bytes=partial_bytes,
+            unpacked_protected_count=unpacked_protected_count,
+            unpacked_protected_bytes=unpacked_protected_bytes,
             log_file_count=log_count,
             log_bytes=log_bytes,
             usage_ratio=round(usage_ratio, 6),
@@ -470,12 +791,22 @@ class StorageGarbageCollector:
 
         result = GcSweepResult()
 
-        # 1. Clean orphaned `.partial` directories and files (excluding active sessions)
+        # 1. Clean ONLY safely reclaimable `.partial` items (DEC-030 iron rule):
+        #    NEVER delete active sessions, `.recovery` dirs, dirs with `recovery.json`,
+        #    or ANY `.partial` directory holding non-empty measured data without a
+        #    corresponding completed formal ZIP on disk!
         if clean_partials:
             for partial_path in self._iter_partial_items():
                 stem = _extract_session_stem(partial_path.name)
                 if stem in active_stems:
                     result.skipped_active_partial_paths.append(str(partial_path))
+                    continue
+                if partial_path.parent == self._data_root_dir and (
+                    self._is_protected_unpacked_partial(partial_path)
+                ):
+                    sz = _compute_path_bytes(partial_path)
+                    result.protected_unpacked_partial_paths.append(str(partial_path))
+                    result.protected_unpacked_partial_bytes += sz
                     continue
                 sz = _compute_path_bytes(partial_path)
                 try:
@@ -485,6 +816,10 @@ class StorageGarbageCollector:
                     result.total_freed_bytes += sz
                 except OSError as exc:
                     result.errors.append(f"Failed to remove partial {partial_path}: {exc}")
+        for recovery_dir in self._iter_recovery_dirs():
+            sz = _compute_path_bytes(recovery_dir)
+            result.protected_unpacked_partial_paths.append(str(recovery_dir))
+            result.protected_unpacked_partial_bytes += sz
 
         # 2. Clean expired log files older than `log_retention_days`
         if clean_expired_logs:
@@ -569,7 +904,9 @@ __all__ = [
     "DEFAULT_QUOTA_WARNING_RATIO",
     "GIB_BYTES",
     "GcSweepResult",
+    "MEASURED_DATA_FILENAMES",
     "StorageGarbageCollector",
     "StorageUsageReport",
     "UPLOAD_REGISTRY_FILENAME",
+    "UnpackedSessionInfo",
 ]

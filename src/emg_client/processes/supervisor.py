@@ -17,6 +17,7 @@ from emg_client.contracts.ipc import (
     ControlCommandType,
     ProcessRole,
     QueueAccounting,
+    SessionParticipants,
     StatusEvent,
     StatusEventType,
 )
@@ -238,15 +239,63 @@ class ProcessSupervisor:
                 channel._rlock.release()
         return count
 
+    def session_participants(self, mode: str | None = None) -> SessionParticipants:
+        """Resolve dynamic worker participation for the given or configured collection mode."""
+        target_mode = self.config.collection_mode if mode is None else mode
+        return SessionParticipants.for_mode(target_mode)
+
+    def roles_for_mode(self, mode: str | None = None) -> tuple[ProcessRole, ...]:
+        """Return worker roles required for the mode (P3-VISION omitted for emg_only)."""
+        return self.session_participants(mode).worker_roles
+
+    def stop_worker(self, role: ProcessRole, timeout_sec: float = 5.0) -> int | None:
+        """Cleanly shut down a single worker process (e.g. P3-VISION when entering emg_only)."""
+        worker = self._workers.pop(role, None)
+        if worker is None:
+            return None
+        deadline = time.monotonic() + timeout_sec
+        if worker.process.is_alive():
+            try:
+                cmd = ControlCommand(
+                    command_type=ControlCommandType.SHUTDOWN,
+                    target_role=role,
+                    command_id=uuid.uuid4().hex,
+                )
+                worker.cmd_queue.put(cmd, block=False)
+            except (RuntimeError, queue.Full, OSError):
+                pass
+            while worker.process.is_alive() and time.monotonic() < deadline:
+                self.drain_status_events()
+                self._discard_queue_bytes(self._vision_gui_queue)
+                self._wait_for_activity(
+                    deadline,
+                    discard_gui=True,
+                    sentinels=[worker.process.sentinel],
+                )
+            if worker.process.is_alive():
+                worker.process.terminate()
+                worker.process.join(timeout=1.0)
+            if worker.process.is_alive():
+                worker.process.kill()
+            worker.process.join(timeout=0.5)
+        self.drain_status_events()
+        exitcode = worker.process.exitcode
+        worker.cmd_queue.close()
+        worker.cmd_queue.cancel_join_thread()
+        return exitcode
+
     def start_all(
         self,
-        roles: tuple[ProcessRole, ...] = WORKER_ROLES,
+        roles: tuple[ProcessRole, ...] | None = None,
         timeout_sec: float = 10.0,
+        *,
+        mode: str | None = None,
     ) -> dict[ProcessRole, int]:
-        """Spawn worker processes and wait for READY event from each while draining status queue."""
+        """Spawn required worker processes for the active mode and wait for READY events."""
+        resolved_roles = self.roles_for_mode(mode) if roles is None else roles
         cfg_dict = self.config.to_dict()
         ready_pids: dict[ProcessRole, int] = {}
-        for role in roles:
+        for role in resolved_roles:
             if role in self._workers and self._workers[role].process.is_alive():
                 ready_pids[role] = self._workers[role].process.pid
                 continue
@@ -299,16 +348,16 @@ class ProcessSupervisor:
             self._workers[role] = ManagedWorker(role=role, process=proc, cmd_queue=cmd_q)
 
         deadline = time.monotonic() + timeout_sec
-        while len(ready_pids) < len(roles) and time.monotonic() < deadline:
+        while len(ready_pids) < len(resolved_roles) and time.monotonic() < deadline:
             for ev in self.drain_status_events():
-                if (ev.event_type == StatusEventType.READY and ev.source_role in roles
+                if (ev.event_type == StatusEventType.READY and ev.source_role in resolved_roles
                         and ev.pid == self._workers[ev.source_role].process.pid):
                     ready_pids[ev.source_role] = ev.pid
-            if len(ready_pids) < len(roles):
+            if len(ready_pids) < len(resolved_roles):
                 self._wait_for_activity(deadline)
 
-        if len(ready_pids) < len(roles):
-            missing = [r.value for r in roles if r not in ready_pids]
+        if len(ready_pids) < len(resolved_roles):
+            missing = [r.value for r in resolved_roles if r not in ready_pids]
             self.shutdown_all(timeout_sec=2.0)
             raise TimeoutError(f"Timed out waiting for READY from workers: {missing}")
 
@@ -430,33 +479,68 @@ class ProcessSupervisor:
         finish_phase(producers)
         if storage is not None:
             emg = final_payloads.get(ProcessRole.P2_EMG, {})
-            vision = final_payloads.get(ProcessRole.P3_VISION, {})
+            has_vision_worker = ProcessRole.P3_VISION in self._workers
+            vision = final_payloads.get(ProcessRole.P3_VISION, {}) if has_vision_worker else {}
             same_session = (not emg or not vision
                             or emg.get("session_id") == vision.get("session_id"))
+            disc_acc = vision.get("discrete_event_accounting") or {}
             send_shutdown(storage, {
                 "session_id": vision.get("session_id") or emg.get("session_id"),
                 "producers_complete": same_session and emg.get("session_success", True) and all(
                     not worker.process.is_alive() and worker.process.exitcode == 0
                     for worker in producers
                 ),
-                "vision_stop_success": vision.get("session_success", None),
+                "vision_status": "active" if has_vision_worker else "not_applicable",
+                "vision_stop_success": (
+                    vision.get("session_success", None) if has_vision_worker else None
+                ),
+                "vision_source_kind": (
+                    vision.get("source_kind") if has_vision_worker else "disabled"
+                ),
                 "backfill_required": vision.get("backfill_required", False),
                 "backfill_results_dir": vision.get("backfill_results_dir"),
                 "emg_batches_enqueued": (emg.get("data_accounting") or {}).get("enqueued"),
                 "emg_samples_enqueued": (emg.get("sample_accounting") or {}).get("enqueued"),
                 "standardized_rows": emg.get("standardized_rows"),
-                "vision_frames_enqueued": (vision.get("data_accounting") or {}).get("enqueued"),
-                "discrete_events_enqueued": (vision.get("discrete_event_accounting") or {}).get(
-                    "enqueued",
+                "vision_frames_enqueued": (
+                    (vision.get("data_accounting") or {}).get("enqueued")
+                    if has_vision_worker else None
+                ),
+                "discrete_events_generated": (
+                    vision.get("generated_events", disc_acc.get("produced"))
+                    if has_vision_worker else None
+                ),
+                "discrete_events_enqueued": (
+                    disc_acc.get("enqueued", vision.get("enqueued_events"))
+                    if has_vision_worker else None
+                ),
+                "session_discrete_events_generated": (
+                    vision.get("generated_events") if has_vision_worker else None
+                ),
+                "session_discrete_events_enqueued": (
+                    vision.get("enqueued_events") if has_vision_worker else None
+                ),
+                "session_discrete_event_drop_overflow": (
+                    vision.get("event_queue_drop_overflow") if has_vision_worker else None
+                ),
+                "discrete_event_drop_overflow": (
+                    vision.get("event_queue_drop_overflow", disc_acc.get("drop_overflow"))
+                    if has_vision_worker else None
                 ),
                 "emg_quality_metrics": emg.get("quality_metrics"),
                 "resampling_quality": emg.get("resampling_quality"),
                 "reorder_quality": emg.get("reorder_quality"),
                 "filter_epochs": emg.get("filter_epochs"),
-                "vision_diagnostics": vision.get("diagnostics"),
-                "video_recording": vision.get("video_recording"),
-                "offline_backfill": vision.get("offline_backfill"),
-                "backfill_frames_path": vision.get("backfill_frames_path"),
+                "tail_integrity": emg.get("tail_integrity"),
+                "recording_duration_sec": emg.get("recording_duration_sec"),
+                "raw_slot_segments": emg.get("raw_slot_segments"),
+                "disconnect_count": emg.get("disconnect_count", 0),
+                "vision_diagnostics": vision.get("diagnostics") if has_vision_worker else None,
+                "video_recording": vision.get("video_recording") if has_vision_worker else None,
+                "offline_backfill": vision.get("offline_backfill") if has_vision_worker else None,
+                "backfill_frames_path": (
+                    vision.get("backfill_frames_path") if has_vision_worker else None
+                ),
             })
             finish_phase([storage])
         drain()

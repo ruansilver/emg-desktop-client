@@ -35,10 +35,12 @@ def _reference(batch):
         result[name] = output.getvalue().replace("\n", os.linesep).encode()
     lines = [",".join(EMG_TIMING_COLUMNS) + "\n"]
     for i in range(batch.sample_count):
+        slot = int(batch.slot_nums[i]) if batch.slot_nums is not None else batch.seq_start + i
+        flags = int(batch.frame_flags[i]) if batch.frame_flags is not None else 0
         lines.append(
-            f"{batch.seq_start + i},{int(batch.t_host_mono_ns[i])},{batch.clock_epoch_id},"
-            f"{int(batch.tick_raw[i])},{batch.tick_unit},"
-            f"{batch.t_device_s[i]:.9f},{batch.t_stream_s[i]:.9f}\n"
+            f"{batch.seq_start + i},{slot},{int(batch.t_host_mono_ns[i])},"
+            f"{batch.clock_epoch_id},{int(batch.tick_raw[i])},"
+            f"{batch.t_stream_s[i]:.9f},{flags}\n"
         )
     result["emg_timing.csv"] = "".join(lines).replace("\n", os.linesep).encode()
     return result
@@ -73,9 +75,9 @@ def test_buffer_owns_timing_and_waveforms_across_metadata_changes(tmp_path):
     writer = SessionBundleWriter(data_root_dir=tmp_path, session_id="ownership", buffer_rows=269)
     expected = {}
     start = 0
-    for count, epoch, unit, filtered in [(40, 2**63, "ms", False),
+    for count, epoch, unit, filtered in [(40, 2**63, "us", False),
                                           (241, 2**63 + 1, "us", True),
-                                          (3, 0, "ms", False)]:
+                                          (3, 0, "us", False)]:
         batch = _batch(start, count, epoch=epoch, unit=unit, filtered=filtered)
         for name, payload in _reference(batch).items():
             expected[name] = expected.get(name, payload.splitlines(keepends=True)[0]) + (

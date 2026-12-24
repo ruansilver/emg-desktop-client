@@ -999,6 +999,8 @@ class SimulatedBleGattTransport(BleGattTransport):
         self.drop_next_fad2_acks: int = 0
         self.reject_opcodes: dict[V5Opcode, V5ErrCode] = {}
         self.early_fad3_on_start: list[bytes] = []
+        self.supported_rates_mask: int = BleConstants.SUPPORTED_RATES_MASK_ALL
+        self.override_set_config_rate_code: int | None = None
 
         # Simulated firmware state machine
         self._connected: bool = False
@@ -1129,7 +1131,7 @@ class SimulatedBleGattTransport(BleGattTransport):
                 if self._streaming and self.hw_state < int(V5HwState.FAULT_BASE)
                 else self.hw_state
             ),
-            supported_rates_mask=BleConstants.SUPPORTED_RATES_MASK_ALL,
+            supported_rates_mask=self.supported_rates_mask,
             effective_mtu=self.negotiated_mtu,
             boot_id=self.boot_id,
             active_stream_id=self._active_stream_id,
@@ -1285,7 +1287,11 @@ class SimulatedBleGattTransport(BleGattTransport):
                 )
             else:
                 self._active_cfg_ver = (self._active_cfg_ver + 1) & 0xFFFF or 1
-                self._rate_code = req.fields["rate_code"]
+                self._rate_code = (
+                    int(self.override_set_config_rate_code)
+                    if self.override_set_config_rate_code is not None
+                    else req.fields["rate_code"]
+                )
                 self._eff_fl_code = (
                     10 if req.fields["fl_code"] == 0xFF else req.fields["fl_code"]
                 )
@@ -1627,6 +1633,7 @@ class BleakEmgSource(EmgDeviceSource):
         self._fad0_caps: V5Fad0Capabilities | None = None
         self._device_info: V5DeviceInfo | None = None
         self._active_cfg_ver: int = 0
+        self._last_set_config_resp: V5SetConfigResponse | None = None
         self._active_stream_id: int = 0
         self._last_stream_id: int = 0
         self._effective_n_max: int = 0
@@ -1780,6 +1787,14 @@ class BleakEmgSource(EmgDeviceSource):
     @property
     def active_cfg_ver(self) -> int:
         return self._active_cfg_ver
+
+    @property
+    def last_set_config_response(self) -> V5SetConfigResponse | None:
+        return self._last_set_config_resp
+
+    @property
+    def last_stream_id(self) -> int:
+        return self._last_stream_id
 
     @property
     def conn_gen(self) -> int:
@@ -2159,6 +2174,7 @@ class BleakEmgSource(EmgDeviceSource):
         if not isinstance(resp, V5SetConfigResponse):
             raise RuntimeError(f"Unexpected response to SET_CONFIG: {resp!r}")
         self._active_cfg_ver = resp.cfg_ver
+        self._last_set_config_resp = resp
         with self._notification_lock:
             self._link_diagnostics.active_cfg_ver = resp.cfg_ver
             self._link_diagnostics.last_configured_rate_hz = rate_hz

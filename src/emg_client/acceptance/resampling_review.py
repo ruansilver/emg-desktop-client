@@ -25,6 +25,9 @@ from emg_client.emg.quality_status import (
 from emg_client.storage.bundle_writer import (
     EMG_CSV_COLUMNS,
     EMG_INTERVALS_FILENAME,
+    EMG_SLOT_GAP_COLUMNS,
+    EMG_SLOT_GAP_REASONS,
+    EMG_SLOT_GAPS_FILENAME,
     EMG_STATUS_FILENAME,
     EMG_TIMING_COLUMNS,
 )
@@ -115,39 +118,35 @@ def _raw_timing(bundle: ZipFile, descriptor: dict, quality: dict,
     epoch_audit = {item["epoch_id"]: item for item in
                    quality.get("reorder_quality", {}).get("clock_epochs", [])}
     legacy_status = quality["resampling_quality"]["sample_status_source"] == "legacy_default_zero"
-    unit = None
     with (
         _csv_rows(bundle, "emg_raw.csv", EMG_CSV_COLUMNS) as wave,
         _csv_rows(bundle, "emg_timing.csv", EMG_TIMING_COLUMNS) as timing,
     ):
         for index, (raw, row) in enumerate(zip(wave, timing, strict=True)):
-            seq, host, epoch, tick, tick_unit, device_s, stream_s = row
-            seq, host, epoch, tick = map(int, (seq, host, epoch, tick))
+            seq, slot, host, epoch, device_us, stream_s, sample_flags = row
+            seq, slot, host, epoch, device_us, sample_flags = map(
+                int, (seq, slot, host, epoch, device_us, sample_flags)
+            )
             seconds = float(stream_s)
-            _check(len(raw) == len(EMG_CSV_COLUMNS) and min(seq, host, epoch, tick) >= 0
-                   and math.isfinite(float(device_s)) and math.isfinite(seconds)
+            _check(len(raw) == len(EMG_CSV_COLUMNS)
+                   and min(seq, slot, host, epoch, device_us, sample_flags) >= 0
+                   and device_us < 1 << 64 and sample_flags <= 0xFF
+                   and math.isfinite(seconds)
                    and math.isclose(seconds, float(raw[0]), rel_tol=0, abs_tol=5.1e-7)
                    and all(math.isfinite(float(value)) for value in raw[1:]),
                    f"Raw waveform/timing mismatch at row {index}")
             epoch_protocol = epoch_audit.get(epoch, {}).get("wire_protocol", protocol)
-            row_unit = ("us" if epoch_protocol in compact else
-                        expected_emg.tick_unit if expected_emg is not None else
-                        epoch_audit.get(epoch, {}).get("tick_unit", expected_unit))
-            _check(tick < 1 << 64 and tick_unit in ("ms", "us")
-                   and tick_unit == (row_unit or unit or tick_unit),
-                   f"Inconsistent tick unit at raw row {index}")
-            unit = tick_unit
             if previous is not None:
                 last_seq, last_host, last_epoch, last_s, last_tick = previous
                 sequence_valid = seq > last_seq if legacy_status else seq == last_seq + 1
                 _check(sequence_valid and epoch >= last_epoch
                        and seconds >= last_s, f"Invalid raw timing sequence at row {index}")
                 if epoch == last_epoch and epoch_protocol in compact:
-                    _check(tick > last_tick, f"Nonmonotonic unwrapped tick at row {index}")
+                    _check(device_us > last_tick, f"Nonmonotonic unwrapped tick at row {index}")
             if epoch not in epochs:
-                epochs[epoch] = _Epoch(index, seconds, seconds, tick_unit == "ms")
+                epochs[epoch] = _Epoch(index, seconds, seconds, False)
             epochs[epoch].last_s = seconds
-            previous = seq, host, epoch, seconds, tick
+            previous = seq, host, epoch, seconds, device_us
     _check(descriptor["rows"] == counts["emg_raw.csv"] == counts["emg_timing.csv"],
            "Raw timing row count disagrees with waveform or manifest")
     return epochs
@@ -210,8 +209,8 @@ def _standardized(bundle: ZipFile, descriptor: dict, audit: dict, counts: dict,
                            f"Standardized grid mismatch at row {index}")
                 if raw_timing is not None:
                     raw_row = next(raw_timing)
-                    _check(epoch == int(raw_row[2])
-                           and abs(stamp - float(raw_row[6])) <= 5.1e-7,
+                    _check(epoch == int(raw_row[3])
+                           and abs(stamp - float(raw_row[5])) <= 5.1e-7,
                            f"Passthrough timestamp or epoch differs from raw at row {index}")
                 if mask & int(BIT_DROPOUT_FILL):
                     _check(enabled and not any(channels),
@@ -299,6 +298,13 @@ def _intervals(bundle: ZipFile, descriptor: dict, audit: dict, counts: dict, rat
                 _check(start < end and fill == ("zero_fill" if enabled else "none")
                        and span.first_s <= start and end <= span.last_s + raw_tolerance(epoch),
                        f"Dropout interval is outside its raw epoch at row {i}")
+            elif kind in {
+                "rail_saturation",
+                "scan_timing_anomaly",
+                "slot_value_conflict",
+                "disconnect_gap",
+            }:
+                _check(fill == "none", f"Raw anomaly interval has unexpected fill at row {i}")
             else:
                 span = standard[epoch]
                 _check(kind in {"rate_degraded", "filter_warmup", "filter_hot_reload"}
@@ -328,6 +334,29 @@ def _intervals(bundle: ZipFile, descriptor: dict, audit: dict, counts: dict, rat
                "Dropout duration disagrees with quality.json")
 
 
+def _slot_gaps(bundle: ZipFile, descriptors: dict) -> None:
+    if EMG_SLOT_GAPS_FILENAME not in descriptors:
+        return
+    descriptor = descriptors[EMG_SLOT_GAPS_FILENAME]
+    row_count = 0
+    with _csv_rows(bundle, EMG_SLOT_GAPS_FILENAME, EMG_SLOT_GAP_COLUMNS) as rows:
+        for i, row in enumerate(rows, start=1):
+            epoch_s, stream_s, start_s_slot, end_s_slot, gap_s, t0_s, t1_s, reason = row
+            epoch, stream_id, start_slot, end_slot, gap_slots = map(
+                int, (epoch_s, stream_s, start_s_slot, end_s_slot, gap_s)
+            )
+            t0, t1 = float(t0_s), float(t1_s)
+            _check(
+                epoch >= 0 and stream_id >= 0 and 0 <= start_slot < end_slot
+                and gap_slots == end_slot - start_slot
+                and math.isfinite(t0) and math.isfinite(t1) and t0 <= t1
+                and reason in EMG_SLOT_GAP_REASONS,
+                f"Invalid {EMG_SLOT_GAPS_FILENAME} row at line {i}",
+            )
+            row_count += 1
+    _check(descriptor["rows"] == row_count, "Slot gap row count disagrees with manifest")
+
+
 def _alignment_anchors(bundle: ZipFile, descriptors: dict, quality: dict) -> None:
     audit = quality["cross_stream_alignment"]
     if audit.get("method") == "bypassed_emg_only":
@@ -354,8 +383,8 @@ def _alignment_anchors(bundle: ZipFile, descriptors: dict, quality: dict) -> Non
                            "Frontier anchor sequence regressed")
                     while raw is not None and int(raw[0]) < seq_int:
                         raw = next(timing, None)
-                    _check(raw is not None and int(raw[0]) == seq_int and int(raw[1]) == host
-                           and math.isclose(float(raw[6]), stamp, rel_tol=0, abs_tol=1.1e-9),
+                    _check(raw is not None and int(raw[0]) == seq_int and int(raw[2]) == host
+                           and math.isclose(float(raw[5]), stamp, rel_tol=0, abs_tol=1.1e-9),
                            "Frontier anchor does not match its raw timing row")
                     last_seq = seq_int
                 previous = host, stamp
@@ -432,6 +461,7 @@ def inspect_dual_stream(bundle: ZipFile, manifest: dict, quality: dict, counts: 
         stage = "quality_intervals_aligned"
         _intervals(bundle, descriptors[EMG_INTERVALS_FILENAME], audit, counts,
                    rates, raw, standard, flag_spans)
+        _slot_gaps(bundle, descriptors)
         checks[stage] = True
         stage = "frontier_alignment_valid"
         _alignment_anchors(bundle, descriptors, quality)

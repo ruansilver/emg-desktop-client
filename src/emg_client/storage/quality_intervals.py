@@ -43,6 +43,7 @@ _RAW_INTERVAL_DEFAULTS: dict[str, tuple[str, str]] = {
     "rail_saturation": ("warning", "raw_arrival"),
     "scan_timing_anomaly": ("warning", "raw_arrival"),
     "slot_value_conflict": ("warning", "raw_reorder"),
+    "disconnect_gap": ("invalid", "ble_link"),
 }
 
 

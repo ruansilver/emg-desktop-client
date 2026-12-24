@@ -16,6 +16,15 @@ from pathlib import Path
 
 from emg_client.cloud.auth_client import ApiError, AuthClient
 from emg_client.storage.sqlite_repo import LocalSessionRecord, SessionLedger
+from emg_client.storage.upload_eligibility import (
+    MAX_UPLOAD_DURATION_SEC,
+    MAX_UPLOAD_SIZE_BYTES,
+    UploadEligibility,
+    UploadEligibilityError,
+    evaluate_ledger_record_fast,
+    evaluate_upload_eligibility,
+    evaluate_zip_upload_eligibility,
+)
 
 DEFAULT_CHUNK_SIZE = 5 * 1024 * 1024
 MAX_INGEST_POLL_INTERVAL = 10.0
@@ -153,84 +162,100 @@ class ResumableUploadWorker:
                 raise RuntimeError(f"Bundle changed during upload preparation: {path}")
         size = info.st_size
         file_hash = record.sha256
-        job = self.ledger.get_upload_job_for_session(record.session_id, file_hash=file_hash)
-        job_id = self._job_id or (job or {}).get("job_id") or uuid.uuid4().hex
-        upload_id = str(job.get("upload_id")) if job and job.get("upload_id") else None
-        sent = int(job.get("bytes_sent", 0)) if upload_id else 0
-        self._save_job(
-            job_id,
-            record.session_id,
-            status="uploading",
-            upload_id=upload_id,
-            file_hash=file_hash,
-            bytes_sent=sent,
-            total_bytes=size,
-            error=None,
-            matching_record=record,
-        )
-        try:
-            progress = None
-            if upload_id is not None:
-                try:
-                    progress = self._progress(upload_id)
-                except ApiError as exc:
-                    if exc.status_code != 404:
-                        raise
-                if (
-                    progress is None
-                    or progress.get("fileHash") not in (None, "", file_hash)
-                    or progress.get("status") == "failed"
-                ):
-                    progress = None
-                    upload_id = None
-                    sent = 0
-                elif (progress.get("status") == "completed"
-                      and self._ingest_status(progress) in FAILED_INGEST_STATES):
-                    sent = size
-                    self._save_job(
-                        job_id, record.session_id, status="ingesting", upload_id=upload_id,
-                        file_hash=file_hash, bytes_sent=size, total_bytes=size, error=None,
-                    )
-                    progress = self._reingest(upload_id)
-                    if progress is None:
+
+        # Single-open unified upload eligibility gate + chunk stream (08 §2.3, DEC-023/025-027):
+        # runs BEFORE any network request across single, batch, and resumable-retry uploads,
+        # while opening an unchanged bundle archive at most once.
+        with path.open("rb") as stream:
+            opened_info = os.fstat(stream.fileno())
+            # Windows Python can expose different ctime semantics for stat
+            # and fstat. Compare change times only within the same API.
+            if (
+                not os.path.samestat(info, opened_info)
+                or info.st_size != opened_info.st_size
+                or info.st_mtime_ns != opened_info.st_mtime_ns
+                or not _same_file(info, path.stat())
+            ):
+                raise RuntimeError(f"Bundle changed during upload: {path}")
+
+            eligibility, manifest, _quality = evaluate_zip_upload_eligibility(
+                stream,
+                file_size=size,
+                verify_member_hashes=True,
+            )
+            if not eligibility.eligible:
+                raise UploadEligibilityError(eligibility)
+            bundle_schema_version = str((manifest or {}).get("schema_version") or "1.0")
+
+            job = self.ledger.get_upload_job_for_session(record.session_id, file_hash=file_hash)
+            job_id = self._job_id or (job or {}).get("job_id") or uuid.uuid4().hex
+            upload_id = str(job.get("upload_id")) if job and job.get("upload_id") else None
+            sent = int(job.get("bytes_sent", 0)) if upload_id else 0
+            self._save_job(
+                job_id,
+                record.session_id,
+                status="uploading",
+                upload_id=upload_id,
+                file_hash=file_hash,
+                bytes_sent=sent,
+                total_bytes=size,
+                error=None,
+                matching_record=record,
+            )
+            try:
+                progress = None
+                if upload_id is not None:
+                    try:
+                        progress = self._progress(upload_id)
+                    except ApiError as exc:
+                        if exc.status_code != 404:
+                            raise
+                    if (
+                        progress is None
+                        or progress.get("fileHash") not in (None, "", file_hash)
+                        or progress.get("status") == "failed"
+                    ):
+                        progress = None
                         upload_id = None
                         sent = 0
-            if upload_id is None:
-                upload_id, chunk_size, uploaded_chunks = self._init_upload(record, path)
-                self._save_job(
-                    job_id,
-                    record.session_id,
-                    status="uploading",
-                    upload_id=upload_id,
-                    file_hash=file_hash,
-                    bytes_sent=0,
-                    total_bytes=size,
-                    error=None,
-                )
-            else:
-                chunk_size = int(progress.get("chunkSize") or self.chunk_size)
-                uploaded_chunks = {int(item) for item in progress.get("uploadedChunks", [])}
-            # Completion may clear the server's chunk indexes before ingest finishes.
-            if progress is None or progress.get("status") != "completed":
-                if chunk_size < 1:
-                    raise ValueError(f"Invalid upload chunk size: {chunk_size}")
-                total_chunks = (size + chunk_size - 1) // chunk_size
-                sent = sum(
-                    min(chunk_size, size - index * chunk_size)
-                    for index in uploaded_chunks
-                    if 0 <= index < total_chunks
-                )
-                with path.open("rb") as stream:
-                    opened_info = os.fstat(stream.fileno())
-                    # Windows Python can expose different ctime semantics for stat
-                    # and fstat. Compare change times only within the same API.
-                    if (
-                        not os.path.samestat(info, opened_info)
-                        or info.st_size != opened_info.st_size
-                        or info.st_mtime_ns != opened_info.st_mtime_ns
-                        or not _same_file(info, path.stat())
-                    ):
-                        raise RuntimeError(f"Bundle changed during upload: {path}")
+                    elif (progress.get("status") == "completed"
+                          and self._ingest_status(progress) in FAILED_INGEST_STATES):
+                        sent = size
+                        self._save_job(
+                            job_id, record.session_id, status="ingesting", upload_id=upload_id,
+                            file_hash=file_hash, bytes_sent=size, total_bytes=size, error=None,
+                        )
+                        progress = self._reingest(upload_id)
+                        if progress is None:
+                            upload_id = None
+                            sent = 0
+                if upload_id is None:
+                    upload_id, chunk_size, uploaded_chunks = self._init_upload(
+                        record, path, bundle_schema_version=bundle_schema_version,
+                    )
+                    self._save_job(
+                        job_id,
+                        record.session_id,
+                        status="uploading",
+                        upload_id=upload_id,
+                        file_hash=file_hash,
+                        bytes_sent=0,
+                        total_bytes=size,
+                        error=None,
+                    )
+                else:
+                    chunk_size = int(progress.get("chunkSize") or self.chunk_size)
+                    uploaded_chunks = {int(item) for item in progress.get("uploadedChunks", [])}
+                # Completion may clear the server's chunk indexes before ingest finishes.
+                if progress is None or progress.get("status") != "completed":
+                    if chunk_size < 1:
+                        raise ValueError(f"Invalid upload chunk size: {chunk_size}")
+                    total_chunks = (size + chunk_size - 1) // chunk_size
+                    sent = sum(
+                        min(chunk_size, size - index * chunk_size)
+                        for index in uploaded_chunks
+                        if 0 <= index < total_chunks
+                    )
                     for index in range(total_chunks):
                         if index in uploaded_chunks:
                             continue
@@ -254,12 +279,30 @@ class ResumableUploadWorker:
                             total_bytes=size,
                             error=None,
                         )
-                self._wait_until_open()
-                if not _same_file(info, path.stat()):
-                    raise RuntimeError(f"Bundle changed during upload: {path}")
-                self._request_with_backoff(
-                    "POST", f"/uploads/{upload_id}/complete", json={"expectedFileHash": file_hash}
+                    self._wait_until_open()
+                    if not _same_file(info, path.stat()):
+                        raise RuntimeError(f"Bundle changed during upload: {path}")
+                    self._request_with_backoff(
+                        "POST", f"/uploads/{upload_id}/complete",
+                        json={"expectedFileHash": file_hash},
+                    )
+            except Exception as exc:
+                paused = isinstance(exc, CancelledError)
+                self._save_job(
+                    job_id,
+                    record.session_id,
+                    status="paused" if paused else "failed",
+                    upload_id=(
+                        None if isinstance(exc, ApiError) and exc.status_code == 422 else upload_id
+                    ),
+                    file_hash=file_hash,
+                    bytes_sent=sent,
+                    total_bytes=size,
+                    error=str(exc),
                 )
+                raise
+
+        try:
             sent = size
             if progress is None or self._ingest_status(progress) not in TERMINAL_INGEST_STATES:
                 self._save_job(
@@ -323,7 +366,13 @@ class ResumableUploadWorker:
                 fields["status"], fields["file_hash"], fields["bytes_sent"], fields["total_bytes"],
             )
 
-    def _init_upload(self, record: LocalSessionRecord, path: Path) -> tuple[str, int, set[int]]:
+    def _init_upload(
+        self,
+        record: LocalSessionRecord,
+        path: Path,
+        *,
+        bundle_schema_version: str = "1.0",
+    ) -> tuple[str, int, set[int]]:
         # The platform resumes by filename and byte size. Include the content hash so
         # same-sized replacements cannot pick up chunks from an older upload.
         stem = re.sub(r"[^A-Za-z0-9._-]", "_", path.stem)[:186].replace("..", "_")
@@ -336,7 +385,7 @@ class ResumableUploadWorker:
             "tags": _platform_tags(record.tags),
             "source": "desktop",
             "fileFormat": "emg_session_bundle_v1",
-            "bundleSchemaVersion": "1.0",
+            "bundleSchemaVersion": str(bundle_schema_version or "1.0"),
         }
         response = self._request_with_backoff("POST", "/uploads", json=payload)
         data = response.json()
@@ -600,6 +649,11 @@ class CloudUploadManager:
                 if previous and previous.snapshot.active:
                     skipped.append(UploadSkipped(sid, "active", previous.future))
                     continue
+                if skip_uploaded:
+                    fast_check = evaluate_ledger_record_fast(record)
+                    if not fast_check.eligible:
+                        skipped.append(UploadSkipped(sid, fast_check.code))
+                        continue
                 task_id = uuid.uuid4().hex
                 error = None
                 bundle_sha256, sent, total = record.sha256, 0, record.size_bytes
@@ -760,6 +814,8 @@ class CloudUploadManager:
 
 __all__ = [
     "BatchUploadSubmission", "CloudUploadManager", "CollectionUploadGate", "DEFAULT_CHUNK_SIZE",
-    "ResumableUploadWorker", "TERMINAL_INGEST_STATES", "UploadFrozen", "UploadResult",
-    "UploadSkipped", "UploadSubmission", "UploadTaskSnapshot",
+    "MAX_UPLOAD_DURATION_SEC", "MAX_UPLOAD_SIZE_BYTES", "ResumableUploadWorker",
+    "TERMINAL_INGEST_STATES", "UploadEligibility", "UploadEligibilityError", "UploadFrozen",
+    "UploadResult", "UploadSkipped", "UploadSubmission", "UploadTaskSnapshot",
+    "evaluate_upload_eligibility", "evaluate_zip_upload_eligibility",
 ]

@@ -27,6 +27,7 @@ from emg_client.contracts.ipc import (
     ControlCommandType,
     ProcessRole,
     QueueAccounting,
+    SessionParticipants,
     StatusEvent,
     StatusEventType,
 )
@@ -37,6 +38,9 @@ from emg_client.emg.ble_source import (
     BleCommandRejected,
     BleDiscoveredDevice,
     BleGattTransport,
+    NonV5FirmwareError,
+    V5HardwareFaultError,
+    calculate_reconnect_backoff_ms,
     filter_and_rank_discovered_devices,
 )
 from emg_client.emg.contracts import (
@@ -45,6 +49,11 @@ from emg_client.emg.contracts import (
     EmgBatch,
     EmgRecordedPacket,
     EmgResampledBatch,
+    RawQualityInterval,
+    SlotGapInterval,
+    V5ClockProbeSample,
+    V5MarkKind,
+    rate_hz_to_v5_code,
 )
 from emg_client.emg.filter_config import EmgPipelineConfig, FilterEpochEvent
 from emg_client.emg.mock_source import DEFAULT_MOCK_DEVICE_ID, MockEmgSource
@@ -120,6 +129,7 @@ class P2EmgRuntime:
         idle_cmd_timeout_sec: float = 0.02,
         realtime_mock_pacing: bool = True,
         segments_per_packet: int = BleConstants.FAD3_DEFAULT_MAX_N,
+        clock_probe_interval_sec: float = 60.0,
         pid: int | None = None,
     ) -> None:
         self._config = config
@@ -187,6 +197,31 @@ class P2EmgRuntime:
         self._preview_enabled: bool = False
         self._shutting_down: bool = False
         self._session_id: str | None = None
+        self._collection_mode: str = config.collection_mode
+        self._emg_only_auto_resume: bool = False
+        self._tail_integrity: str = "verified"
+        self._tail_integrity_reason: str | None = None
+        self._disconnect_count: int = 0
+        self._disconnect_ended_session: bool = False
+        self._resume_rejected: bool = False
+        self._resume_rejection_reason: str | None = None
+        self._reconnecting_for_resume: bool = False
+        self._reconnect_attempt_index: int = 0
+        self._next_resume_attempt_ns: int = 0
+        self._disconnect_start_host_ns: int | None = None
+        self._disconnect_start_stream_s: float = 0.0
+        self._disconnect_clock_epoch: int = 0
+        self._disconnect_stream_id: int = 0
+        self._disconnect_last_slot: int = 0
+        self._session_device_id: str | None = None
+        self._session_device_uid_hex: str | None = None
+        self._session_hardware_rate_hz: int = self._source.sample_rate_hz
+        self._saved_source_auto_reconnect: bool | None = None
+        self._clock_probe_interval_sec: float = max(0.001, float(clock_probe_interval_sec))
+        self._last_clock_probe_mono_ns: int = 0
+        self._clock_probe_count: int = 0
+        self._session_wall_start_mono_ns: int | None = None
+        self._session_wall_end_mono_ns: int | None = None
         self._session_errors: list[dict[str, Any]] = []
         self._recording_complete = True
         self._last_heartbeat_mono: float = time.monotonic()
@@ -234,7 +269,395 @@ class P2EmgRuntime:
     def _is_streaming_active(self) -> bool:
         return bool(
             (self._session_active or self._preview_enabled)
-            and self._source.is_streaming
+            and (self._source.is_streaming or self._reconnecting_for_resume)
+        )
+
+    def _is_ble_session_disconnected(self) -> bool:
+        if not isinstance(self._source, BleakEmgSource):
+            return False
+        return bool(
+            not self._source.is_connected
+            or not self._source.transport.is_connected()
+            or self._source._unexpected_disconnect_pending
+        )
+
+    def _save_and_disable_source_auto_reconnect(self) -> None:
+        if isinstance(self._source, BleakEmgSource) and self._saved_source_auto_reconnect is None:
+            self._saved_source_auto_reconnect = bool(self._source._enable_auto_reconnect)
+            self._source._enable_auto_reconnect = False
+
+    def _restore_source_auto_reconnect(self) -> None:
+        if (
+            isinstance(self._source, BleakEmgSource)
+            and self._saved_source_auto_reconnect is not None
+        ):
+            self._source._enable_auto_reconnect = self._saved_source_auto_reconnect
+            self._saved_source_auto_reconnect = None
+
+    def _compute_recording_duration_sec(self) -> float | None:
+        wall_s: float | None = None
+        if self._session_wall_start_mono_ns is not None:
+            end_ns = (
+                self._session_wall_end_mono_ns
+                if self._session_wall_end_mono_ns is not None
+                else self._source.clock_mono_ns()
+            )
+            wall_s = max(0.0, (end_ns - self._session_wall_start_mono_ns) / 1_000_000_000.0)
+        segments = self._recording.resampler.raw_slot_segments()
+        stream_s: float | None = None
+        if segments:
+            stream_s = max(0.0, float(segments[-1].end_s) - float(segments[0].start_s))
+        if wall_s is None and stream_s is None:
+            return None
+        return round(max(wall_s or 0.0, stream_s or 0.0), 6)
+
+    def _maybe_send_clock_probe(self, *, force: bool = False) -> V5ClockProbeSample | None:
+        """Issue V5 CLOCK_PROBE for continuous/discrete BLE sessions and forward to P4."""
+        if not self._session_active or self._collection_mode == "emg_only":
+            return None
+        if not isinstance(self._source, BleakEmgSource):
+            return None
+        if not self._source.is_connected or not self._source.transport.is_connected():
+            return None
+        now_ns = self._source.clock_mono_ns()
+        interval_ns = round(self._clock_probe_interval_sec * 1_000_000_000)
+        if not force and self._last_clock_probe_mono_ns > 0 and (
+            now_ns - self._last_clock_probe_mono_ns
+        ) < interval_ns:
+            return None
+        try:
+            probe = self._source.send_clock_probe()
+        except (RuntimeError, ConnectionError, TimeoutError, BleCommandRejected):
+            return None
+        self._clock_probe_count += 1
+        self._last_clock_probe_mono_ns = probe.t4_host_ns
+        self._enqueue_recording(
+            EmgRecordedPacket(clock_probes=(probe,)),
+            record_to_storage=True,
+        )
+        return probe
+
+    def _emit_disconnect_gap_to_storage(
+        self,
+        *,
+        end_host_ns: int,
+        resumed: bool,
+        reason_detail: str = "",
+    ) -> None:
+        start_host_ns = (
+            self._disconnect_start_host_ns
+            if self._disconnect_start_host_ns is not None
+            else end_host_ns
+        )
+        period_s = 1.0 / float(max(1, self._session_hardware_rate_hz))
+        gap_s = max(period_s, (end_host_ns - start_host_ns) / 1_000_000_000.0)
+        start_s = float(self._disconnect_start_stream_s)
+        end_s = start_s + gap_s
+        est_slots = max(1, round(gap_s * self._session_hardware_rate_hz))
+        detail = (
+            f"disconnect_index={self._disconnect_count};"
+            f"host_start_ns={start_host_ns};host_end_ns={end_host_ns};"
+            f"resumed={'true' if resumed else 'false'}"
+        )
+        if reason_detail:
+            detail += f";reason={reason_detail}"
+        disc_interval = RawQualityInterval(
+            start_s=start_s,
+            end_s=end_s,
+            clock_epoch=self._disconnect_clock_epoch,
+            interval_type="disconnect_gap",
+            detail=detail,
+        )
+        disc_slot_gap = SlotGapInterval(
+            clock_epoch=self._disconnect_clock_epoch,
+            stream_id=self._disconnect_stream_id,
+            start_slot=self._disconnect_last_slot,
+            end_slot=self._disconnect_last_slot + est_slots,
+            settled_host_ns=end_host_ns,
+            start_s=start_s,
+            end_s=end_s,
+            reason="disconnect_unknown",
+        )
+        self._enqueue_recording(
+            EmgRecordedPacket(
+                raw_quality_intervals=(disc_interval,),
+                slot_gap_intervals=(disc_slot_gap,),
+            ),
+            record_to_storage=True,
+        )
+
+    def _handle_active_session_ble_disconnect(self) -> None:
+        """Tiered BLE disconnect handling per DEC-026 & DEC-011."""
+        assert isinstance(self._source, BleakEmgSource)
+        self._drain_received_tail(record_to_storage=True)
+        disconnect_host_ns = self._source.clock_mono_ns()
+        self._source._unexpected_disconnect_pending = False
+
+        last_stream_s = (
+            float(self._reorder._last_stream)
+            if self._reorder._last_stream is not None
+            else float(self._recording._gap_last_s or 0.0)
+        )
+        last_epoch = (
+            int(self._recording.resampler.active_output_epoch)
+            if self._recording.resampler.active_output_epoch is not None
+            else (
+                int(self._reorder.clock_epoch_id)
+                if self._reorder.clock_epoch_id is not None
+                else 0
+            )
+        )
+        last_stream_id = (
+            int(self._reorder.active_stream_id)
+            if self._reorder.active_stream_id is not None
+            else int(self._source.last_stream_id)
+        )
+        last_slot = (
+            int(self._reorder.max_seen_slot) + 1
+            if self._reorder.max_seen_slot is not None
+            else 0
+        )
+
+        self._disconnect_count += 1
+        self._tail_integrity = "unknown"
+        self._tail_integrity_reason = "ble_unexpected_disconnect"
+        self._disconnect_start_host_ns = disconnect_host_ns
+        self._disconnect_start_stream_s = last_stream_s
+        self._disconnect_clock_epoch = last_epoch
+        self._disconnect_stream_id = last_stream_id
+        self._disconnect_last_slot = last_slot
+
+        if self._collection_mode == "emg_only" and self._emg_only_auto_resume:
+            # Flush pre-disconnect reorder/micro-batcher without sealing the resampler yet;
+            # next resumed epoch triggers clean resampler epoch break + 0x40 + IIR reset.
+            self._consume_ordered(self._reorder.flush_all(), record_to_storage=True)
+            self.flush_pending_samples(record_to_storage=True)
+            self._reconnecting_for_resume = True
+            self._reconnect_attempt_index = 0
+            self._next_resume_attempt_ns = disconnect_host_ns
+            self.emit_status(
+                StatusEventType.EMG_LINK_STATE,
+                payload={
+                    "session_id": self._session_id,
+                    "collection_mode": self._collection_mode,
+                    "state": "disconnected_reconnecting",
+                    "has_disconnect": True,
+                    "disconnect_count": self._disconnect_count,
+                    "tail_integrity": "unknown",
+                    "auto_resume_enabled": True,
+                    "banner_text": (
+                        f"数据存在断联（已断连 {self._disconnect_count} 次，"
+                        "正在重连并校验同设备与同配置）"
+                    ),
+                },
+            )
+            return
+
+        # continuous / discrete (or emg_only without auto-resume): end safely & mark unknown
+        self._finish_recording(record_to_storage=True)
+        self._session_wall_end_mono_ns = disconnect_host_ns
+        self._disconnect_ended_session = True
+        self._session_active = False
+        self._source._streaming = False
+        self._source._stream_start_requested = False
+        self._restore_source_auto_reconnect()
+        self.emit_status(
+            StatusEventType.EMG_LINK_STATE,
+            payload={
+                "session_id": self._session_id,
+                "collection_mode": self._collection_mode,
+                "state": "disconnected_session_ended",
+                "has_disconnect": True,
+                "disconnect_count": self._disconnect_count,
+                "tail_integrity": "unknown",
+                "disconnect_ended_session": True,
+                "auto_resume_enabled": False,
+                "banner_text": (
+                    "蓝牙已断连，本次采集已安全结束并存盘（尾部完整性未核实，仅保留本地）"
+                ),
+            },
+        )
+        self.emit_status(
+            StatusEventType.SESSION_STOPPED,
+            payload=self.build_telemetry_payload(
+                live_rate=False,
+                session_terminal=True,
+                disconnect_ended_session=True,
+            ),
+        )
+
+    def _verify_resume_identity_and_config(self) -> tuple[bool, str]:
+        """Strictly verify same device identity & core hardware config before emg_only resume."""
+        assert isinstance(self._source, BleakEmgSource)
+        if (
+            self._session_device_id is not None
+            and self._source.device_id != self._session_device_id
+        ):
+            return (
+                False,
+                f"断连重连设备地址不匹配（原 {self._session_device_id}，"
+                f"现 {self._source.device_id}），拒绝续录",
+            )
+        reconnected_uid = (
+            self._source.device_info.device_uid_hex
+            if self._source.device_info is not None
+            else self._source.link_diagnostics.device_uid_hex
+        )
+        if (
+            self._session_device_uid_hex is not None
+            and reconnected_uid != self._session_device_uid_hex
+        ):
+            return (
+                False,
+                f"断连重连设备 UID 不匹配（原 {self._session_device_uid_hex}，"
+                f"现 {reconnected_uid}），禁止跨设备拼接续录",
+            )
+        fad0 = self._source.fad0_capabilities
+        if fad0 is not None:
+            if fad0.is_hw_fault:
+                return (
+                    False,
+                    f"重连设备处于硬件故障态（hw_state=0x{fad0.hw_state:02X}），拒绝续录",
+                )
+            expected_rate_code = rate_hz_to_v5_code(self._session_hardware_rate_hz)
+            if not (fad0.supported_rates_mask & (1 << expected_rate_code)):
+                return (
+                    False,
+                    f"重连设备不支持原核心采样率 {self._session_hardware_rate_hz} Hz，拒绝续录",
+                )
+        if self._source.sample_rate_hz != self._session_hardware_rate_hz:
+            return (
+                False,
+                f"重连核心采样率不一致（原 {self._session_hardware_rate_hz} Hz，"
+                f"现 {self._source.sample_rate_hz} Hz），拒绝续录",
+            )
+        return True, ""
+
+    def _reject_emg_only_resume(self, reason: str) -> None:
+        """Reject mismatched device/config on emg_only reconnect and safely close the session."""
+        assert isinstance(self._source, BleakEmgSource)
+        now_ns = self._source.clock_mono_ns()
+        try:
+            self._source.disconnect()
+        except Exception:
+            pass
+        self._emit_disconnect_gap_to_storage(
+            end_host_ns=now_ns, resumed=False, reason_detail="resume_rejected"
+        )
+        self._finish_recording(record_to_storage=True)
+        self._reconnecting_for_resume = False
+        self._resume_rejected = True
+        self._resume_rejection_reason = reason
+        self._disconnect_ended_session = True
+        self._session_active = False
+        self._session_wall_end_mono_ns = now_ns
+        self._restore_source_auto_reconnect()
+        self.emit_status(
+            StatusEventType.EMG_LINK_STATE,
+            payload={
+                "session_id": self._session_id,
+                "collection_mode": self._collection_mode,
+                "state": "resume_rejected",
+                "has_disconnect": True,
+                "disconnect_count": self._disconnect_count,
+                "tail_integrity": "unknown",
+                "resume_rejected": True,
+                "reason": reason,
+                "banner_text": f"断连续录校验失败并已安全收尾：{reason}",
+            },
+        )
+        self.emit_status(
+            StatusEventType.ERROR,
+            payload=self.build_telemetry_payload(
+                live_rate=False,
+                error=reason,
+                resume_rejected=True,
+                session_terminal=True,
+            ),
+        )
+        self.emit_status(
+            StatusEventType.SESSION_STOPPED,
+            payload=self.build_telemetry_payload(
+                live_rate=False,
+                session_terminal=True,
+                disconnect_ended_session=True,
+                resume_rejected=True,
+            ),
+        )
+
+    def _step_emg_only_resume(self) -> None:
+        """Attempt one non-blocking reconnect + identity/config verification for emg_only."""
+        assert isinstance(self._source, BleakEmgSource)
+        now_ns = self._source.clock_mono_ns()
+        if now_ns < self._next_resume_attempt_ns:
+            return
+        self._reconnect_attempt_index += 1
+        try:
+            self._source._prepare_reconnect()
+            connected_p1 = self._source._reconnect_once(
+                recover_phase2=False,
+                scan_timeout_s=min(1.0, self._source.ble_config.scan_timeout_ms / 1000.0),
+            )
+        except (BleCommandRejected, NonV5FirmwareError, V5HardwareFaultError) as exc:
+            self._reject_emg_only_resume(f"重连握手被设备拒绝或硬件异常：{exc}")
+            return
+
+        if not connected_p1:
+            delay_ms = calculate_reconnect_backoff_ms(
+                self._reconnect_attempt_index,
+                base_ms=self._source.ble_config.reconnect_backoff_base_ms,
+                max_ms=min(self._source.ble_config.reconnect_backoff_max_ms, 5000),
+            )
+            self._next_resume_attempt_ns = self._source.clock_mono_ns() + delay_ms * 1_000_000
+            return
+
+        ok, reason = self._verify_resume_identity_and_config()
+        if not ok:
+            self._reject_emg_only_resume(reason)
+            return
+
+        try:
+            self._source._perform_phase2_start()
+        except (BleCommandRejected, NonV5FirmwareError, V5HardwareFaultError) as exc:
+            self._reject_emg_only_resume(f"重连启动采样流失败：{exc}")
+            return
+        except Exception:
+            delay_ms = calculate_reconnect_backoff_ms(
+                self._reconnect_attempt_index,
+                base_ms=self._source.ble_config.reconnect_backoff_base_ms,
+                max_ms=min(self._source.ble_config.reconnect_backoff_max_ms, 5000),
+            )
+            self._next_resume_attempt_ns = self._source.clock_mono_ns() + delay_ms * 1_000_000
+            return
+
+        cfg_resp = self._source.last_set_config_response
+        expected_rc = rate_hz_to_v5_code(self._session_hardware_rate_hz)
+        if cfg_resp is not None and cfg_resp.rate_code != expected_rc:
+            self._reject_emg_only_resume(
+                f"重连后设备生效采样率码不匹配（期望 {expected_rc}，"
+                f"实际 {cfg_resp.rate_code}），拒绝续录"
+            )
+            return
+
+        resume_host_ns = self._source.clock_mono_ns()
+        self._emit_disconnect_gap_to_storage(end_host_ns=resume_host_ns, resumed=True)
+        self._reconnecting_for_resume = False
+        self._reconnect_attempt_index = 0
+        self._disconnect_start_host_ns = None
+        self.emit_status(
+            StatusEventType.EMG_LINK_STATE,
+            payload={
+                "session_id": self._session_id,
+                "collection_mode": self._collection_mode,
+                "state": "reconnected_resumed",
+                "has_disconnect": True,
+                "disconnect_count": self._disconnect_count,
+                "tail_integrity": "unknown",
+                "auto_resume_enabled": True,
+                "resumed_stream_id": self._source.active_stream_id,
+                "device_uid_hex": self._session_device_uid_hex,
+                "banner_text": f"数据存在断联（已断连 {self._disconnect_count} 次，已校验并续录）",
+            },
         )
 
     def _live_arrival_rate(self, now: float) -> float | None:
@@ -287,6 +710,18 @@ class P2EmgRuntime:
             "preview_active": self.preview_active,
             "session_success": self._recording_complete,
             "session_id": self._session_id,
+            "collection_mode": self._collection_mode,
+            "emg_only_auto_resume_on_disconnect": self._emg_only_auto_resume,
+            "tail_integrity": self._tail_integrity,
+            "tail_integrity_reason": self._tail_integrity_reason,
+            "disconnect_count": self._disconnect_count,
+            "has_disconnect": self._disconnect_count > 0,
+            "disconnect_ended_session": self._disconnect_ended_session,
+            "resume_rejected": self._resume_rejected,
+            "resume_rejection_reason": self._resume_rejection_reason,
+            "reconnecting_for_resume": self._reconnecting_for_resume,
+            "clock_probe_count": self._clock_probe_count,
+            "recording_duration_sec": self._compute_recording_duration_sec(),
             "source_kind": self._source.source_kind,
             "device_id": self._source.device_id,
             "bluez_adapter": self._bluez_adapter,
@@ -542,11 +977,21 @@ class P2EmgRuntime:
 
     def acquire_and_process_once(self, read_timeout_s: float | None = None) -> EmgBatch | None:
         """Read once, flushing a full/due micro-window without blocking commands."""
+        if self._session_active and self._reconnecting_for_resume:
+            self._step_emg_only_resume()
+            return None
+
+        if self._session_active and self._is_ble_session_disconnected():
+            self._handle_active_session_ble_disconnect()
+            return None
+
         if not self._is_streaming_active():
             if self._session_active or self._preview_enabled:
                 due = self._pop_due_reorder()
                 return self.flush_pending_samples() or due
             return None
+
+        self._maybe_send_clock_probe(force=False)
 
         timeout = self._read_timeout_sec if read_timeout_s is None else float(read_timeout_s)
         if self._micro_batcher.sample_count:
@@ -561,6 +1006,9 @@ class P2EmgRuntime:
             self._handle_ble_rejection(exc, operation="recover_stream")
             return None
         if raw_batch is None or raw_batch.sample_count == 0:
+            if self._session_active and self._is_ble_session_disconnected():
+                self._handle_active_session_ble_disconnect()
+                return None
             due = self._pop_due_reorder()
             return self._process_raw_batch(self._micro_batcher.flush_due(time.monotonic())) or due
         accepted = self._accept_raw(raw_batch)
@@ -614,6 +1062,8 @@ class P2EmgRuntime:
         self._recording_complete = False
         self._session_active = False
         self._preview_enabled = False
+        self._reconnecting_for_resume = False
+        self._restore_source_auto_reconnect()
         detail: dict[str, Any] = {
             "error": f"Failed to start EMG session ({operation}, {type(exc).__name__}): {exc}",
             "operation": operation, "error_type": type(exc).__name__,
@@ -1203,14 +1653,50 @@ class P2EmgRuntime:
             self._session_id = str(cmd.payload.get("session_id", "default"))
             self._session_errors = []
             self._recording_complete = True
+            self._tail_integrity = "verified"
+            self._tail_integrity_reason = None
+            self._disconnect_count = 0
+            self._disconnect_ended_session = False
+            self._resume_rejected = False
+            self._resume_rejection_reason = None
+            self._reconnecting_for_resume = False
+            self._reconnect_attempt_index = 0
+            self._next_resume_attempt_ns = 0
+            self._disconnect_start_host_ns = None
+            self._disconnect_start_stream_s = 0.0
+            self._disconnect_clock_epoch = 0
+            self._disconnect_stream_id = 0
+            self._disconnect_last_slot = 0
+            self._clock_probe_count = 0
+            self._last_clock_probe_mono_ns = 0
+            self._session_wall_start_mono_ns = None
+            self._session_wall_end_mono_ns = None
             try:
                 if self._scan_thread is not None:
                     raise RuntimeError("Stop scanning before starting collection")
-                requested_emg = (
-                    AppConfig.from_dict(cmd.payload["config"]).emg
+                session_app_cfg = (
+                    AppConfig.from_dict(cmd.payload["config"])
                     if "config" in cmd.payload
-                    else self._config.emg
+                    else self._config
                 )
+                raw_mode = str(
+                    cmd.payload.get(
+                        "mode",
+                        cmd.payload.get("collection_mode", session_app_cfg.collection_mode),
+                    )
+                ).strip().lower()
+                participants = SessionParticipants.for_mode(raw_mode)
+                self._collection_mode = participants.mode
+                req_auto_resume = (
+                    bool(cmd.payload["emg_only_auto_resume_on_disconnect"])
+                    if "emg_only_auto_resume_on_disconnect" in cmd.payload
+                    else bool(session_app_cfg.emg_only_auto_resume_on_disconnect)
+                )
+                # DEC-026: disconnect auto-resume is strictly restricted to emg_only mode.
+                self._emg_only_auto_resume = bool(
+                    self._collection_mode == "emg_only" and req_auto_resume
+                )
+                requested_emg = session_app_cfg.emg
                 requested_emg.validate()
                 seamless = (
                     self._preview_enabled
@@ -1272,10 +1758,24 @@ class P2EmgRuntime:
                         operation = "start_stream"
                         self._source.start_stream()
                 self._session_active = True
-                self._session_start_mono = self._source.clock_mono_ns() / 1e9
+                self._session_device_id = self._source.device_id
+                self._session_hardware_rate_hz = self._source.sample_rate_hz
+                if isinstance(self._source, BleakEmgSource):
+                    info = self._source.device_info
+                    self._session_device_uid_hex = (
+                        info.device_uid_hex
+                        if info is not None
+                        else self._source.link_diagnostics.device_uid_hex
+                    )
+                    self._save_and_disable_source_auto_reconnect()
+                else:
+                    self._session_device_uid_hex = None
+                self._session_wall_start_mono_ns = self._source.clock_mono_ns()
+                self._session_start_mono = self._session_wall_start_mono_ns / 1e9
                 self._last_live_quality_mono = time.monotonic()
                 if self._waveform is not None:
                     self._waveform.reset()
+                self._maybe_send_clock_probe(force=True)
                 self.emit_status(
                     StatusEventType.SESSION_STARTED,
                     correlation_id=cmd.command_id,
@@ -1287,6 +1787,33 @@ class P2EmgRuntime:
             return True
 
         if cmd.command_type == ControlCommandType.STOP_SESSION:
+            if self._session_active and self._reconnecting_for_resume:
+                now_ns = self._source.clock_mono_ns()
+                self._emit_disconnect_gap_to_storage(
+                    end_host_ns=now_ns, resumed=False, reason_detail="stopped_while_reconnecting"
+                )
+                self._finish_recording(record_to_storage=True)
+                self._reconnecting_for_resume = False
+                self._session_active = False
+                self._tail_integrity = "unknown"
+                self._session_wall_end_mono_ns = now_ns
+                self._restore_source_auto_reconnect()
+                self.emit_status(
+                    StatusEventType.SESSION_STOPPED,
+                    correlation_id=cmd.command_id,
+                    payload=self.build_telemetry_payload(live_rate=False),
+                )
+                return True
+
+            if not self._session_active and self._disconnect_ended_session:
+                self._restore_source_auto_reconnect()
+                self.emit_status(
+                    StatusEventType.SESSION_STOPPED,
+                    correlation_id=cmd.command_id,
+                    payload=self.build_telemetry_payload(live_rate=False),
+                )
+                return True
+
             # When preview is enabled and the link is still alive (not shutting down),
             # seal the session boundary cleanly and immediately return to live preview.
             keep_preview = (
@@ -1297,9 +1824,36 @@ class P2EmgRuntime:
                 and self._source.is_streaming
             )
             if keep_preview:
+                self._maybe_send_clock_probe(force=True)
+                if isinstance(self._source, BleakEmgSource) and self._source.active_stream_id != 0:
+                    try:
+                        mark_resp = self._source.send_mark(V5MarkKind.RECORD_END)
+                        self._reorder.begin_mark_record_end(
+                            mark_resp.stream_id,
+                            mark_resp.mark_slot,
+                            self._source.clock_mono_ns(),
+                            pending_device_samples=mark_resp.pending_samples,
+                        )
+                        self._drain_received_tail(record_to_storage=True)
+                        if (
+                            not self._reorder.mark_drain_state.completed
+                            and mark_resp.pending_samples == 0
+                        ):
+                            tail_batches, _ = self._reorder.complete_mark_drain_from_device_empty(
+                                self._source.clock_mono_ns()
+                            )
+                            self._consume_ordered(tail_batches, record_to_storage=True)
+                        if not self._reorder.mark_drain_state.completed:
+                            self._tail_integrity = "unknown"
+                            self._tail_integrity_reason = "mark_record_end_incomplete"
+                    except (RuntimeError, ConnectionError, TimeoutError, BleCommandRejected):
+                        self._tail_integrity = "unknown"
+                        self._tail_integrity_reason = "mark_record_end_failed"
                 self._drain_received_tail(record_to_storage=True)
                 self._finish_recording(record_to_storage=True)
+                self._session_wall_end_mono_ns = self._source.clock_mono_ns()
                 self._session_active = False
+                self._restore_source_auto_reconnect()
                 payload = self.build_telemetry_payload(live_rate=False)
                 if isinstance(self._source, BleakEmgSource):
                     payload["quality_metrics"]["stop_command"] = {
@@ -1316,11 +1870,15 @@ class P2EmgRuntime:
                 return True
 
             # Standard stop path (low-level callers without preview, or SHUTDOWN):
-            # send cmd=5 while keeping the Phase 1 link alive.
+            # send V5 STOP_STREAM while keeping the Phase 1 link alive.
             stop_errors: list[dict[str, str]] = []
+            stop_resp: Any = None
+            was_session_active = self._session_active
+            if was_session_active:
+                self._maybe_send_clock_probe(force=True)
             try:
                 if self._source.is_streaming:
-                    self._source.stop_stream()
+                    stop_resp = self._source.stop_stream()
             except Exception as exc:
                 error = {"error": f"Error stopping EMG stream ({type(exc).__name__}): {exc}",
                          "operation": "stop_stream", "error_type": type(exc).__name__}
@@ -1329,6 +1887,13 @@ class P2EmgRuntime:
                     StatusEventType.ERROR, correlation_id=cmd.command_id,
                     payload={**error, "traceback": traceback.format_exc()},
                 )
+            if (
+                was_session_active
+                and isinstance(self._source, BleakEmgSource)
+                and (stop_resp is None or getattr(stop_resp, "drained_flag", 0) != 1)
+            ):
+                self._tail_integrity = "unknown"
+                self._tail_integrity_reason = "stop_stream_not_drained"
             record_stop_tail = self._session_active or not self._preview_enabled
             try:
                 self._drain_received_tail(record_to_storage=record_stop_tail)
@@ -1345,7 +1910,10 @@ class P2EmgRuntime:
                 self._finish_recording(record_to_storage=True)
             else:
                 self._micro_batcher.clear()
+            if was_session_active:
+                self._session_wall_end_mono_ns = self._source.clock_mono_ns()
             self._session_active = False
+            self._restore_source_auto_reconnect()
             payload = self.build_telemetry_payload(live_rate=False)
             if isinstance(self._source, BleakEmgSource):
                 payload["quality_metrics"]["stop_command"] = {
@@ -1600,6 +2168,8 @@ class P2EmgRuntime:
                         break
                     if not self._deferred_commands and self._is_streaming_active():
                         self.acquire_and_process_once(read_timeout_s=self._read_timeout_sec)
+                        if self._reconnecting_for_resume:
+                            time.sleep(0.005)
                 else:
                     if self._session_active:
                         self.flush_pending_samples()

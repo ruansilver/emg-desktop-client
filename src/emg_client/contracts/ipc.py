@@ -41,6 +41,7 @@ class StatusEventType(StrEnum):
     PONG = "pong"
     HEARTBEAT = "heartbeat"
     EMG_QUALITY = "emg_quality"
+    EMG_LINK_STATE = "emg_link_state"
     SESSION_STARTED = "session_started"
     SESSION_STOPPING = "session_stopping"
     SESSION_STOPPED = "session_stopped"
@@ -51,6 +52,98 @@ class StatusEventType(StrEnum):
     DEVICE_CONFIGURED = "device_configured"
     ERROR = "error"
     SHUTTING_DOWN = "shutting_down"
+
+
+VALID_SESSION_MODES: frozenset[str] = frozenset({"continuous", "discrete", "emg_only"})
+
+
+@dataclass(frozen=True, slots=True)
+class SessionParticipants:
+    """Explicit per-mode session producer/process participation contract (04 §1.1, REQ-013)."""
+
+    mode: str
+    producers: frozenset[ProcessRole]
+    vision_status: str
+    alignment_enabled: bool
+
+    def __post_init__(self) -> None:
+        norm_mode = str(self.mode).strip().lower()
+        if norm_mode not in VALID_SESSION_MODES:
+            raise ValueError(
+                f"Invalid session mode {self.mode!r}; expected one of {sorted(VALID_SESSION_MODES)}"
+            )
+        object.__setattr__(self, "mode", norm_mode)
+        if ProcessRole.P2_EMG not in self.producers:
+            raise ValueError("SessionParticipants must always include P2-EMG")
+        if norm_mode == "emg_only":
+            if ProcessRole.P3_VISION in self.producers:
+                raise ValueError("emg_only mode must not include P3-VISION participant")
+            if self.vision_status != "not_applicable" or self.alignment_enabled:
+                raise ValueError(
+                    "emg_only requires vision_status='not_applicable' and alignment_enabled=False"
+                )
+
+    @classmethod
+    def for_mode(cls, mode: str) -> SessionParticipants:
+        norm = str(mode).strip().lower()
+        if norm == "emg_only":
+            return cls(
+                mode="emg_only",
+                producers=frozenset({ProcessRole.P2_EMG}),
+                vision_status="not_applicable",
+                alignment_enabled=False,
+            )
+        if norm in ("continuous", "discrete"):
+            return cls(
+                mode=norm,
+                producers=frozenset({ProcessRole.P2_EMG, ProcessRole.P3_VISION}),
+                vision_status="active",
+                alignment_enabled=True,
+            )
+        raise ValueError(
+            f"Invalid session mode {mode!r}; expected one of {sorted(VALID_SESSION_MODES)}"
+        )
+
+    @property
+    def includes_vision(self) -> bool:
+        return ProcessRole.P3_VISION in self.producers
+
+    @property
+    def worker_roles(self) -> tuple[ProcessRole, ...]:
+        if self.includes_vision:
+            return (ProcessRole.P2_EMG, ProcessRole.P3_VISION, ProcessRole.P4_STORAGE)
+        return (ProcessRole.P2_EMG, ProcessRole.P4_STORAGE)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "mode": self.mode,
+            "producers": sorted(role.value for role in self.producers),
+            "vision_status": self.vision_status,
+            "alignment_enabled": self.alignment_enabled,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> SessionParticipants:
+        mode = str(data.get("mode", "continuous")).strip().lower()
+        raw_producers = data.get("producers")
+        if raw_producers is None:
+            return cls.for_mode(mode)
+        producers = frozenset(ProcessRole(str(role)) for role in raw_producers)
+        vision_status = str(
+            data.get(
+                "vision_status",
+                "active" if ProcessRole.P3_VISION in producers else "not_applicable",
+            )
+        )
+        alignment_enabled = bool(
+            data.get("alignment_enabled", ProcessRole.P3_VISION in producers)
+        )
+        return cls(
+            mode=mode,
+            producers=producers,
+            vision_status=vision_status,
+            alignment_enabled=alignment_enabled,
+        )
 
 
 @dataclass(slots=True)

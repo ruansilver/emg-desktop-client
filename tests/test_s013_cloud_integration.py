@@ -40,7 +40,7 @@ def _bundle(root: Path, size: int = 131_000) -> Path:
         bundle.writestr(
             "manifest.json", json.dumps({"session_id": "session-1", "mode": "continuous"})
         )
-        bundle.writestr("quality.json", json.dumps({"source_kind": "mock"}))
+        bundle.writestr("quality.json", json.dumps({"source_kind": "ble"}))
         bundle.writestr("payload.bin", b"x" * size)
     return path
 

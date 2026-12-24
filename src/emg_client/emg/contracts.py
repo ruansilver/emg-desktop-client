@@ -985,6 +985,7 @@ RawQualityIntervalType = Literal[
     "rail_saturation",
     "scan_timing_anomaly",
     "slot_value_conflict",
+    "disconnect_gap",
 ]
 RAW_QUALITY_INTERVAL_TYPES: tuple[RawQualityIntervalType, ...] = (
     "dropout_gap",
@@ -992,6 +993,7 @@ RAW_QUALITY_INTERVAL_TYPES: tuple[RawQualityIntervalType, ...] = (
     "rail_saturation",
     "scan_timing_anomaly",
     "slot_value_conflict",
+    "disconnect_gap",
 )
 
 
@@ -1030,12 +1032,13 @@ class RawQualityInterval:
 
 @dataclass(slots=True)
 class EmgRecordedPacket:
-    """Independently deliver raw arrivals or standardized rows to storage."""
+    """Independently deliver raw arrivals, standardized rows, gaps, or CLOCK_PROBEs to storage."""
 
     raw_batch: EmgBatch | None = None
     standardized_batch: EmgStandardizedBatch | None = None
     raw_quality_intervals: tuple[RawQualityInterval, ...] = ()
     slot_gap_intervals: tuple[SlotGapInterval, ...] = ()
+    clock_probes: tuple[V5ClockProbeSample, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)

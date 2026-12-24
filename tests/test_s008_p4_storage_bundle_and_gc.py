@@ -270,6 +270,7 @@ def test_continuous_bundle_writer_dual_emg_flat_zip_and_offline_backfill(
         assert names == {
             "emg_timing.csv",
             "emg_quality_intervals.csv",
+            "emg_slot_gaps.csv",
             "emg_status.rle.csv",
             "alignment_anchors.csv",
             "vision_timing.csv",
@@ -295,7 +296,7 @@ def test_continuous_bundle_writer_dual_emg_flat_zip_and_offline_backfill(
 
         files_by_stream = {fd["stream"]: fd for fd in manifest_data["files"]}
         assert set(files_by_stream.keys()) == {
-            "emg", "emg_raw", "emg_timing", "hand_landmarks", "quality",
+            "emg", "emg_raw", "emg_timing", "emg_slot_gaps", "hand_landmarks", "quality",
             "alignment_anchors", "vision_timing", "emg_status", "emg_quality_intervals"
         }
         assert files_by_stream["emg"]["path"] == "emg.csv"
@@ -406,22 +407,35 @@ def test_discrete_bundle_writer_events_csv_alignment_and_contract(tmp_path: Path
         offset_host_mono_ns=None,
         detection_status=DiscreteDetectionStatus.TIMEOUT_NO_MOTION,
     )
-    # Event 3: timeout_truncated with special characters in name to verify CSV escaping
+    # Event 3: timeout_truncated -> excluded from events.csv per DEC-028, kept in events_timing.csv
     ev3 = DiscreteGestureEvent(
+        start=0.0,
+        end=0.0,
+        name="超时截断",
+        kind="gesture",
+        trial_no=3,
+        gesture_code=3,
+        onset_host_mono_ns=host_base_ns + int(0.06 * NS_PER_SEC),
+        offset_host_mono_ns=host_base_ns + int(0.16 * NS_PER_SEC),
+        detection_status=DiscreteDetectionStatus.TIMEOUT_TRUNCATED,
+    )
+    # Event 4: detected gesture with comma in name to verify CSV escaping
+    ev4 = DiscreteGestureEvent(
         start=0.0,
         end=0.0,
         name="前,后",
         kind="gesture",
-        trial_no=3,
-        gesture_code=3,
+        trial_no=4,
+        gesture_code=4,
         onset_host_mono_ns=host_base_ns + int(0.08 * NS_PER_SEC),
         offset_host_mono_ns=host_base_ns + int(0.18 * NS_PER_SEC),
-        detection_status=DiscreteDetectionStatus.TIMEOUT_TRUNCATED,
+        detection_status=DiscreteDetectionStatus.DETECTED,
     )
 
     assert writer.write_discrete_event(ev1) is True
     assert writer.write_discrete_event(ev2) is False
-    assert writer.write_discrete_event(ev3) is True
+    assert writer.write_discrete_event(ev3) is False
+    assert writer.write_discrete_event(ev4) is True
 
     summary = writer.finalize()
     assert summary.event_rows == 2
@@ -431,6 +445,7 @@ def test_discrete_bundle_writer_events_csv_alignment_and_contract(tmp_path: Path
         assert set(zf.namelist()) == {
             "emg_timing.csv",
             "emg_quality_intervals.csv",
+            "emg_slot_gaps.csv",
             "emg_status.rle.csv",
             "alignment_anchors.csv",
             "events_timing.csv",
@@ -454,10 +469,10 @@ def test_discrete_bundle_writer_events_csv_alignment_and_contract(tmp_path: Path
         assert reader[2][2] == "前,后"
 
         quality_data = json.loads(zf.read(QUALITY_FILENAME).decode("utf-8"))
-        assert quality_data["discrete_events_received"] == 3
+        assert quality_data["discrete_events_received"] == 4
         assert quality_data["discrete_events_written"] == 2
         assert quality_data["discrete_status_counts"] == {
-            "detected": 1,
+            "detected": 2,
             "timeout_no_motion": 1,
             "timeout_truncated": 1,
         }
@@ -676,13 +691,14 @@ def test_storage_garbage_collector_startup_sweep_quota_and_unuploaded_protection
     assert usage_before.low_disk_space_warning is True
     assert len(usage_before.recommendations) >= 4
 
-    # Run startup sweep (cleans orphaned partials & expired log, protects active partial,
-    # leaves uploaded cache & raw videos untouched because auto_clean_* are False)
+    # Run startup sweep (DEC-030: unique non-empty .partial without formal ZIP is PROTECTED;
+    # .zip.partial temp archive & video .partial & expired log are cleaned; active partial skipped)
     startup_res = collector.run_startup_sweep(active_session_ids=("active_live_session",))
-    assert len(startup_res.removed_partial_paths) == 3
+    assert len(startup_res.removed_partial_paths) == 2
+    assert str(orphan_partial_dir) in startup_res.protected_unpacked_partial_paths
     assert len(startup_res.skipped_active_partial_paths) == 1
     assert active_partial_dir.exists()
-    assert not orphan_partial_dir.exists()
+    assert orphan_partial_dir.exists()
     assert not orphan_zip_partial.exists()
     assert not orphan_video_partial.exists()
     assert not expired_log.exists()
@@ -807,7 +823,7 @@ def test_spawn_p2_p3_p4_end_to_end_pipeline_session_bundle_creation(
         assert bundle_summary["session_id"] == session_id
         assert bundle_summary["emg_raw_rows"] == emg_stop["sample_accounting"]["enqueued"] > 100
         assert bundle_summary["emg_rows"] == emg_stop["standardized_rows"]
-        assert bundle_summary["emg_rows"] == (bundle_summary["emg_raw_rows"] + 1) // 2
+        assert bundle_summary["emg_rows"] == bundle_summary["emg_raw_rows"]
         assert bundle_summary["hand_landmark_rows"] >= 1
         assert bundle_summary["partial_dir_cleaned"] is True
 
@@ -818,6 +834,7 @@ def test_spawn_p2_p3_p4_end_to_end_pipeline_session_bundle_creation(
             assert set(zf.namelist()) == {
                 "emg_timing.csv",
                 "emg_quality_intervals.csv",
+                "emg_slot_gaps.csv",
                 "emg_status.rle.csv",
                 "alignment_anchors.csv",
                 "vision_timing.csv",

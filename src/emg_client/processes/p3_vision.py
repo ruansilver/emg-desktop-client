@@ -223,6 +223,7 @@ class P3VisionRuntime:
         self.discrete_event_accounting = QueueAccounting(
             queue_name="P3-VISION->P4.discrete_events"
         )
+        self._session_discrete_base: tuple[int, int, int] = (0, 0, 0)
 
         self._time_aligner: EmgTimeAnchorBuffer = (
             time_aligner if time_aligner is not None else EmgTimeAnchorBuffer()
@@ -649,6 +650,12 @@ class P3VisionRuntime:
         self._stream_backfill = config_payload is not None
         self._capture_timestamps_s.clear()
         self._capture_fps = 0.0
+        with self._queue_lock:
+            self._session_discrete_base = (
+                self.discrete_event_accounting.produced,
+                self.discrete_event_accounting.enqueued,
+                self.discrete_event_accounting.drop_overflow,
+            )
         return start_ns
 
     def _ensure_shm_writer(self, profile: CameraNegotiatedProfile) -> None:
@@ -944,9 +951,10 @@ class P3VisionRuntime:
         )
         bf_summary = self._last_backfill_summary
         with self._queue_lock:
-            generated_events = self.discrete_event_accounting.produced
-            enqueued_events = self.discrete_event_accounting.enqueued
-            event_queue_drop_overflow = self.discrete_event_accounting.drop_overflow
+            base_prod, base_enq, base_drop = self._session_discrete_base
+            generated_events = self.discrete_event_accounting.produced - base_prod
+            enqueued_events = self.discrete_event_accounting.enqueued - base_enq
+            event_queue_drop_overflow = self.discrete_event_accounting.drop_overflow - base_drop
         return VisionStreamDiagnostics(
             camera_id=self._source.camera_id,
             source_kind=self._source.source_kind,
@@ -1041,9 +1049,9 @@ class P3VisionRuntime:
             "tracked_frame_accounting": tracked_acc,
             "gui_accounting": gui_acc,
             "discrete_event_accounting": disc_acc,
-            "generated_events": disc_acc["produced"],
-            "enqueued_events": disc_acc["enqueued"],
-            "event_queue_drop_overflow": disc_acc["drop_overflow"],
+            "generated_events": diag.generated_events,
+            "enqueued_events": diag.enqueued_events,
+            "event_queue_drop_overflow": diag.event_queue_drop_overflow,
             "motion_config": motion_config,
             "motion_feedback": motion_feedback,
             "discrete_snapshot": discrete_snapshot.to_dict(),

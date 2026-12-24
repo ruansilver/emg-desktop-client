@@ -29,6 +29,7 @@ from emg_client.contracts.ipc import (
     ControlCommandType,
     ProcessRole,
     QueueAccounting,
+    SessionParticipants,
     StatusEvent,
     StatusEventType,
 )
@@ -39,6 +40,7 @@ from emg_client.storage.bundle_writer import (
     DEFAULT_PRODUCER,
     DEFAULT_SOURCE,
     BundleFinalizeSummary,
+    InsufficientDiskSpaceError,
     SessionBundleWriter,
 )
 from emg_client.storage.garbage_collector import (
@@ -148,6 +150,8 @@ class P4StorageRuntime:
         self._session_active = False
         self._session_id: str | None = None
         self._collection_mode: str = "continuous"
+        self._participants: SessionParticipants = SessionParticipants.for_mode("continuous")
+        self._session_discrete_consumed_base: int = 0
         self._last_finalize_summary: BundleFinalizeSummary | None = None
         self._last_gc_result: GcSweepResult | None = None
         self._last_usage_report: StorageUsageReport = self._gc.inspect_usage()
@@ -158,6 +162,7 @@ class P4StorageRuntime:
         self._required_backfill = False
         self._expected_camera_id = self._config.vision.camera_id
         self._last_recovery_path: str | None = None
+        self._last_partial_dir: str | None = None
 
         if self._run_gc_on_startup:
             self.run_startup_gc()
@@ -177,6 +182,10 @@ class P4StorageRuntime:
     @property
     def collection_mode(self) -> str:
         return self._collection_mode
+
+    @property
+    def participants(self) -> SessionParticipants:
+        return self._participants
 
     @property
     def writer(self) -> SessionBundleWriter | None:
@@ -271,6 +280,8 @@ class P4StorageRuntime:
             "session_active": self._session_active,
             "session_id": self._session_id,
             "collection_mode": self._collection_mode,
+            "participants": self._participants.to_dict(),
+            "vision_status": self._participants.vision_status,
             "data_root_dir": str(self._gc.data_root_dir),
             "emg_rows_written": writer.emg_rows_written if writer is not None else 0,
             "emg_raw_rows_written": writer.emg_raw_rows_written if writer is not None else 0,
@@ -278,6 +289,7 @@ class P4StorageRuntime:
                 writer.hand_landmark_rows_written if writer is not None else 0
             ),
             "event_rows_written": writer.event_rows_written if writer is not None else 0,
+            "events_received": writer.events_received if writer is not None else 0,
             "time_anchor_count": self._time_aligner.anchor_count,
             "queue_accounting": self._build_queue_accounting_snapshot(),
             "storage_usage": self._last_usage_report.to_dict(),
@@ -497,10 +509,15 @@ class P4StorageRuntime:
         if ((data_root_dir / f"{session_id}.recovery").exists()
                 or (data_root_dir / f"{session_id}.partial/recovery.json").exists()):
             raise FileExistsError("Recovery material already exists for this session")
-        raw_mode = str(payload.get("mode", payload.get("collection_mode", "continuous"))).lower()
-        mode = "discrete" if raw_mode == "discrete" else "continuous"
+        raw_mode = str(
+            payload.get("mode", payload.get("collection_mode", self._config.collection_mode))
+        ).strip().lower()
+        participants = SessionParticipants.for_mode(raw_mode)
+        mode = participants.mode
+        session_cfg: AppConfig | None = None
         if "config" in payload:
-            capture = AppConfig.from_dict(payload["config"]).emg
+            session_cfg = AppConfig.from_dict(payload["config"])
+            capture = session_cfg.emg
             if payload.get("sample_rate_hz", capture.sample_rate_hz) != capture.sample_rate_hz:
                 raise ValueError("Hardware sample rate disagrees with session configuration")
         else:
@@ -509,14 +526,30 @@ class P4StorageRuntime:
                 payload.get("sample_rate_hz", self._config.emg.sample_rate_hz)
             ))
             capture.validate()
-        rate_hint_fps = int(payload.get("rate_hint_fps", self._config.vision.target_fps))
+        rate_hint_fps: int | None = (
+            None
+            if not participants.includes_vision
+            else int(payload.get("rate_hint_fps", self._config.vision.target_fps))
+        )
+        vision_source_kind: str = (
+            "disabled"
+            if not participants.includes_vision
+            else str(
+                payload.get(
+                    "vision_source_kind",
+                    session_cfg.vision.source_kind
+                    if session_cfg is not None
+                    else self._config.vision.source_kind,
+                )
+            )
+        )
         self._set_data_root(data_root_dir, self._config.gc)
 
         start_ns = payload.get("start_host_mono_ns")
         self._time_aligner.clear(
             session_start_host_mono_ns=int(start_ns) if start_ns is not None else None
         )
-        if "emg_anchors" in payload:
+        if participants.includes_vision and "emg_anchors" in payload:
             for t_ns, emg_s in payload["emg_anchors"]:
                 self._time_aligner.record_anchor(int(t_ns), float(emg_s))
 
@@ -529,6 +562,7 @@ class P4StorageRuntime:
             rate_hint_fps=rate_hint_fps,
             producer=str(payload.get("producer", DEFAULT_PRODUCER)),
             source=str(payload.get("source", self._config.cloud.source or DEFAULT_SOURCE)),
+            vision_source_kind=vision_source_kind,
             subject_id=payload.get("subject_id"),
             default_hand_side=str(payload.get("hand_side", "right")),
             infer_hand_side=bool(payload.get("infer_hand_side", True)),
@@ -543,13 +577,17 @@ class P4StorageRuntime:
         self._writer.start()
         self._session_id = session_id
         self._collection_mode = mode
+        self._participants = participants
+        self._session_discrete_consumed_base = self.discrete_event_accounting.consumed
         self._session_active = True
         self._write_error = None
         self._last_recovery_path = None
+        self._last_partial_dir = None
         self._require_stop_proof = bool(payload.get("require_stop_proof", False))
         self._require_resampling_audit = self._require_stop_proof and "config" in payload
         self._required_backfill = bool(
-            payload.get("record_raw_video", self._config.vision.record_raw_video)
+            participants.includes_vision
+            and payload.get("record_raw_video", self._config.vision.record_raw_video)
             and payload.get("offline_full_frame_backfill",
                             self._config.vision.offline_full_frame_backfill)
         )
@@ -558,13 +596,17 @@ class P4StorageRuntime:
     def _stop_and_finalize_session(self, payload: dict[str, Any]) -> BundleFinalizeSummary | None:
         if payload.get("session_id") not in (None, self._session_id):
             raise ValueError("Storage stop refers to another session")
+        includes_vision = self._participants.includes_vision
         self.drain_all_queues()
         expected = [
             ("emg_batches_enqueued", self.emg_batch_accounting, self._emg_data_queue),
             ("emg_samples_enqueued", self.emg_sample_accounting, self._emg_data_queue),
             ("standardized_rows", self.standardized_accounting, self._emg_data_queue),
-            ("vision_frames_enqueued", self.vision_frame_accounting, self._vision_data_queue),
         ]
+        if includes_vision:
+            expected.append(
+                ("vision_frames_enqueued", self.vision_frame_accounting, self._vision_data_queue)
+            )
         deadline = time.monotonic() + 3.0
         # Status and data use separate Queue feeders. An empty get_nowait is
         # not a producer barrier; wait for the exact cumulative terminal counts.
@@ -574,15 +616,26 @@ class P4StorageRuntime:
                 raise TimeoutError("Producer tail did not reach storage before its deadline")
             self.drain_all_queues()
             time.sleep(.002)
-        if (self._discrete_event_queue is not None
+        discrete_channel = (
+            self._discrete_event_queue
+            if self._discrete_event_queue is not None
+            else self._vision_data_queue
+        )
+        if (includes_vision
+                and discrete_channel is not None
                 and payload.get("discrete_events_enqueued") is not None):
-            while self.discrete_event_accounting.consumed < int(
-                payload["discrete_events_enqueued"]
-            ):
+            expected_discrete_enq = int(payload["discrete_events_enqueued"])
+            while self.discrete_event_accounting.consumed < expected_discrete_enq:
                 if time.monotonic() >= deadline:
                     raise TimeoutError("Discrete event tail did not reach storage")
                 self.drain_all_queues()
                 time.sleep(.002)
+            if self.discrete_event_accounting.consumed != expected_discrete_enq:
+                raise ValueError(
+                    f"Discrete event terminal queue counts do not match storage: "
+                    f"expected={expected_discrete_enq}, consumed="
+                    f"{self.discrete_event_accounting.consumed}"
+                )
         if any(channel is not None and payload.get(key) is not None
                and account.consumed != int(payload[key]) for key, account, channel in expected):
             raise ValueError("Producer terminal queue counts do not match storage")
@@ -596,13 +649,13 @@ class P4StorageRuntime:
                 if recovery != reason:
                     raise OSError(recovery)
                 return None
-            if payload.get("vision_stop_success") is False:
+            if includes_vision and payload.get("vision_stop_success") is False:
                 raise ValueError("Vision producer failed or was cancelled")
             if payload.get("producers_complete") is False:
                 raise ValueError("Producer exit or drain was incomplete")
             if self._require_stop_proof and (
                 payload.get("session_id") != self._session_id
-                or payload.get("vision_stop_success") is not True
+                or (includes_vision and payload.get("vision_stop_success") is not True)
                 or payload.get("producers_complete") is not True
                 or (self._emg_data_queue is not None and (
                     payload.get("emg_samples_enqueued") is None
@@ -618,10 +671,63 @@ class P4StorageRuntime:
                 payload.get("reorder_quality"), dict
             ):
                 raise ValueError("Missing terminal EMG reorder audit")
-            result_dir = payload.get("backfill_results_dir")
-            recording = payload.get("video_recording") or {}
-            backfill = payload.get("offline_backfill") or {}
-            required = self._required_backfill or payload.get("backfill_required", False)
+
+            # Verify P3 -> P4 discrete event terminal closure (P0-3: zero silent event loss)
+            discrete_closure: dict[str, Any] | None = None
+            if self._collection_mode == "discrete":
+                vision_diag = payload.get("vision_diagnostics")
+                if not isinstance(vision_diag, dict):
+                    vision_diag = {}
+                p4_received = self._writer.events_received
+                gen = payload.get("session_discrete_events_generated")
+                enq = payload.get("session_discrete_events_enqueued")
+                drop = payload.get("session_discrete_event_drop_overflow")
+                if gen is None and "generated_events" in vision_diag:
+                    gen = vision_diag.get("generated_events")
+                if enq is None and "enqueued_events" in vision_diag:
+                    enq = vision_diag.get("enqueued_events")
+                if drop is None and "event_queue_drop_overflow" in vision_diag:
+                    drop = vision_diag.get("event_queue_drop_overflow")
+                if gen is None and payload.get("discrete_events_generated") is not None:
+                    gen = payload.get("discrete_events_generated")
+                if enq is None and payload.get("discrete_events_enqueued") is not None:
+                    enq = (
+                        int(payload["discrete_events_enqueued"])
+                        - self._session_discrete_consumed_base
+                    )
+                if drop is None and payload.get("discrete_event_drop_overflow") is not None:
+                    drop = payload.get("discrete_event_drop_overflow")
+                drop_int = int(drop) if drop is not None else 0
+                if gen is not None and enq is not None and int(gen) != int(enq) + drop_int:
+                    raise ValueError(
+                        f"Discrete event conservation mismatch: P3.generated_events ({gen}) != "
+                        f"P3.enqueued_events ({enq}) + drop_overflow ({drop_int})"
+                    )
+                if enq is not None and int(enq) != p4_received:
+                    raise ValueError(
+                        f"Discrete event transfer mismatch: P4.events_received ({p4_received}) != "
+                        f"P3.enqueued_events ({enq})"
+                    )
+                if drop_int > 0:
+                    raise ValueError(
+                        f"Discrete event queue overflow: dropped {drop_int} of "
+                        f"{gen if gen is not None else '?'} generated events; session incomplete"
+                    )
+                discrete_closure = {
+                    "p4_events_received": p4_received,
+                    "event_queue_drop_overflow": drop_int,
+                }
+                if gen is not None:
+                    discrete_closure["generated_events"] = int(gen)
+                if enq is not None:
+                    discrete_closure["enqueued_events"] = int(enq)
+
+            result_dir = payload.get("backfill_results_dir") if includes_vision else None
+            recording = (payload.get("video_recording") or {}) if includes_vision else {}
+            backfill = (payload.get("offline_backfill") or {}) if includes_vision else {}
+            required = includes_vision and (
+                self._required_backfill or payload.get("backfill_required", False)
+            )
             if required and (
                 recording.get("session_id") != self._session_id
                 or recording.get("camera_id") != self._expected_camera_id
@@ -642,7 +748,7 @@ class P4StorageRuntime:
                 if (manifest["frame_count"] != recording.get("written_frames")
                         or manifest["frame_count"] != backfill.get("inferred_frames")):
                     raise ValueError("Backfill result/recording frame count mismatch")
-            backfill_path = payload.get("backfill_frames_path")
+            backfill_path = payload.get("backfill_frames_path") if includes_vision else None
             if self._collection_mode == "continuous":
                 if result_dir:
                     self._writer.replace_hand_landmarks(iter_backfill_results(
@@ -665,10 +771,19 @@ class P4StorageRuntime:
                 resampling_quality=payload.get("resampling_quality"),
                 reorder_quality=payload.get("reorder_quality"),
                 filter_epochs=payload.get("filter_epochs"),
-                vision_diagnostics=payload.get("vision_diagnostics"),
+                vision_diagnostics=(payload.get("vision_diagnostics") if includes_vision else None),
                 queue_accounting=self._build_queue_accounting_snapshot(),
-                video_recording=payload.get("video_recording"),
-                offline_backfill=payload.get("offline_backfill"),
+                video_recording=(payload.get("video_recording") if includes_vision else None),
+                offline_backfill=(payload.get("offline_backfill") if includes_vision else None),
+                tail_integrity=payload.get("tail_integrity"),
+                vision_source_kind=(
+                    "disabled" if not includes_vision else payload.get("vision_source_kind")
+                ),
+                recording_duration_sec=payload.get("recording_duration_sec"),
+                raw_slot_segments=payload.get("raw_slot_segments"),
+                disconnect_count=int(payload.get("disconnect_count", 0) or 0),
+                discrete_event_closure=discrete_closure,
+                clock_probes=(payload.get("clock_probes") if includes_vision else None),
             )
             self._last_finalize_summary = summary
             try:
@@ -738,6 +853,25 @@ class P4StorageRuntime:
                     payload=self.build_telemetry_payload(
                         bundle_summary=summary.to_dict() if summary is not None else None,
                     ),
+                )
+            except InsufficientDiskSpaceError as exc:
+                # DEC-030 & 08 §1.7: preserve .partial directory completely intact for user recovery
+                self._last_partial_dir = str(exc.partial_dir)
+                self._writer = None
+                self._session_active = False
+                self._last_usage_report = self._gc.inspect_usage()
+                self.emit_status(
+                    StatusEventType.ERROR,
+                    correlation_id=cmd.command_id,
+                    payload={
+                        "error": str(exc),
+                        "error_code": "insufficient_disk_space",
+                        "session_id": self._session_id,
+                        "partial_dir": str(exc.partial_dir),
+                        "free_bytes": exc.free_bytes,
+                        "required_bytes": exc.required_bytes,
+                        "staging_bytes": exc.staging_bytes,
+                    },
                 )
             except Exception as exc:
                 error = str(exc)
@@ -810,6 +944,23 @@ class P4StorageRuntime:
             try:
                 if self._writer is not None:
                     self._stop_and_finalize_session(cmd.payload)
+            except InsufficientDiskSpaceError as exc:
+                self._last_partial_dir = str(exc.partial_dir)
+                self._writer = None
+                self._session_active = False
+                self.emit_status(
+                    StatusEventType.ERROR,
+                    correlation_id=cmd.command_id,
+                    payload={
+                        "error": f"Shutdown save failed (insufficient disk space): {exc}",
+                        "error_code": "insufficient_disk_space",
+                        "session_id": self._session_id,
+                        "partial_dir": str(exc.partial_dir),
+                        "free_bytes": exc.free_bytes,
+                        "required_bytes": exc.required_bytes,
+                        "staging_bytes": exc.staging_bytes,
+                    },
+                )
             except Exception as exc:
                 error = self._preserve_failed_session(cmd.payload, str(exc))
                 self.emit_status(
