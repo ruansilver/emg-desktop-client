@@ -49,8 +49,10 @@ from emg_client.gui.session_model import SessionTableModel, SessionTableView
 from emg_client.gui.session_model import format_bytes as _format_bytes
 from emg_client.gui.session_tasks import SessionBackend
 from emg_client.gui.task_coordinator import TaskMailbox, TaskSignals
+from emg_client.storage.garbage_collector import UnpackedSessionInfo
 from emg_client.storage.naming import format_local_datetime_tooltip
 from emg_client.storage.sqlite_repo import LocalSessionRecord
+from emg_client.storage.upload_eligibility import UploadEligibility, evaluate_ledger_record_fast
 
 
 class SessionManagementPanel(QWidget):
@@ -80,6 +82,8 @@ class SessionManagementPanel(QWidget):
                 upload_manager.ledger.subscribe_changes(self._mailbox.changed),
             )
         self._records: dict[str, LocalSessionRecord] = {}
+        self._unpacked_sessions: list[UnpackedSessionInfo] = []
+        self._active_session_ids: set[str] = set()
         self._cloud_state: dict[str, dict] = {}
         self._details_text = ""
         self._tag_chips_key = None
@@ -144,6 +148,7 @@ class SessionManagementPanel(QWidget):
         self.mode_filter.addItem("全部模式", None)
         self.mode_filter.addItem("连续", "continuous")
         self.mode_filter.addItem("离散", "discrete")
+        self.mode_filter.addItem("仅肌电", "emg_only")
         self.mode_filter.setAccessibleName("模式筛选")
         self.upload_filter = QComboBox()
         self.upload_filter.addItem("全部上传状态", None)
@@ -302,6 +307,26 @@ class SessionManagementPanel(QWidget):
         self.list_status_label.setWordWrap(True)
         self.list_status_label.hide()
         list_layout.addWidget(self.list_status_label)
+
+        # DEC-030: Unique unpacked / recovery session directories manual management section.
+        self.unpacked_section = CollapsibleSectionCard(
+            "不完整（未封包）数据", "0 项", expanded=True, subtle=True, parent=list_card,
+        )
+        self.unpacked_section.setObjectName("unpackedSessionsSection")
+        unpacked_note = QLabel(
+            "以下目录包含未封包的唯一实测数据（如异常中断或封包失败），系统已永久免自动清理；"
+            "仅支持本地查看或手工删除，禁止上传。"
+        )
+        unpacked_note.setProperty("role", "caption")
+        unpacked_note.setWordWrap(True)
+        self.unpacked_section.body_layout.addWidget(unpacked_note)
+        self.unpacked_list_container = QWidget(self.unpacked_section)
+        self.unpacked_list_layout = QVBoxLayout(self.unpacked_list_container)
+        self.unpacked_list_layout.setContentsMargins(0, 0, 0, 0)
+        self.unpacked_list_layout.setSpacing(6)
+        self.unpacked_section.body_layout.addWidget(self.unpacked_list_container)
+        self.unpacked_section.hide()
+        list_layout.addWidget(self.unpacked_section)
 
         # Right: Scrollable inspector (prevents overlap at 960x600 / 1380x840)
         inspector_scroll = QScrollArea(self.splitter)
@@ -592,10 +617,13 @@ class SessionManagementPanel(QWidget):
             return
         self._query_running = True
         self._query_again = False
+        kwargs: dict[str, Any] = {"checked": self.table_model.checked_session_ids}
+        if self._active_session_ids:
+            kwargs["active_session_ids"] = tuple(sorted(self._active_session_ids))
         self.backend.reads.submit(
             "query", partial(
                 self.backend.query, self._query_version, self._filter_snapshot(),
-                checked=self.table_model.checked_session_ids,
+                **kwargs,
             ),
         )
 
@@ -781,6 +809,7 @@ class SessionManagementPanel(QWidget):
                     self.table_model.forget_session(sid)
                 self._persisted_jobs = result.get("jobs", {})
                 self._replace_records(result["records"])
+                self._render_unpacked_sessions(result.get("unpacked") or [])
                 self.query_applied.emit(result["version"])
             if (self._query_again or result["version"] != self._query_version
                     ) and not self._search_timer.isActive():
@@ -822,6 +851,11 @@ class SessionManagementPanel(QWidget):
             self._storage_busy.discard("delete")
             self.table_model.forget_session(result)
             self.session_deleted.emit(result)
+            self._schedule_query()
+            self._refresh_usage()
+        elif operation == "delete_unpacked":
+            self._storage_busy.discard("delete_unpacked")
+            self._set_list_feedback(f"已手动删除未封包目录：{result}")
             self._schedule_query()
             self._refresh_usage()
         elif operation == "gc":
@@ -887,7 +921,8 @@ class SessionManagementPanel(QWidget):
         labels = {
             "metadata": "自动保存", "query": "查询实验", "snapshot": "读取实验状态",
             "discover": "发现实验", "summary": "登记新实验", "usage": "统计存储",
-            "export": "导出实验", "delete": "删除实验", "gc": "存储清理",
+            "export": "导出实验", "delete": "删除实验", "delete_unpacked": "删除未封包目录",
+            "gc": "存储清理",
             "tags": "保存标签", "retry": "重试 ZIP 同步",
             "upload_start": "开始上传", "cancel_upload": "取消上传",
         }
@@ -970,6 +1005,106 @@ class SessionManagementPanel(QWidget):
     def _select_unuploaded_visible(self) -> None:
         self.table_model.check_visible(only_unuploaded=True)
 
+    @property
+    def unpacked_sessions(self) -> tuple[UnpackedSessionInfo, ...]:
+        return tuple(self._unpacked_sessions)
+
+    def set_active_session_ids(self, session_ids: set[str] | tuple[str, ...]) -> None:
+        self._active_session_ids = {str(sid) for sid in session_ids if str(sid).strip()}
+
+    def _render_unpacked_sessions(self, items: list[UnpackedSessionInfo]) -> None:
+        self._unpacked_sessions = list(items)
+        while self.unpacked_list_layout.count():
+            child = self.unpacked_list_layout.takeAt(0)
+            widget = child.widget()
+            if widget is not None:
+                widget.setParent(None)
+                widget.deleteLater()
+        self.unpacked_section.summary.set_status(
+            f"{len(items)} 项",
+            "warning" if items else "neutral",
+        )
+        self.unpacked_section.setVisible(bool(items))
+        for item in items:
+            row_card = QFrame(self.unpacked_list_container)
+            row_card.setProperty("role", "surface")
+            row_layout = QHBoxLayout(row_card)
+            row_layout.setContentsMargins(8, 6, 8, 6)
+            row_layout.setSpacing(8)
+            info_col = QVBoxLayout()
+            info_col.setSpacing(2)
+            title_row = QHBoxLayout()
+            title_row.setSpacing(6)
+            status_pill = StatusPill("不完整（未封包）", "warning", row_card)
+            sid_lbl = QLabel(f"{item.session_id} · {_format_bytes(item.size_bytes)}", row_card)
+            sid_lbl.setProperty("role", "sectionTitle")
+            title_row.addWidget(status_pill)
+            title_row.addWidget(sid_lbl, 1)
+            info_col.addLayout(title_row)
+            reason_text = {
+                "recovery_directory": "封包失败恢复目录 (.recovery)",
+                "partial_with_recovery_marker": "含恢复标记的未封包目录 (.partial)",
+                "unpacked_partial_no_formal_zip": "无正式 ZIP 的唯一未封包目录 (.partial)",
+            }.get(item.reason, item.reason)
+            path_lbl = QLabel(f"{reason_text} · 路径：{item.path}", row_card)
+            path_lbl.setProperty("role", "caption")
+            path_lbl.setWordWrap(True)
+            info_col.addWidget(path_lbl)
+            row_layout.addLayout(info_col, 1)
+
+            upload_btn = QPushButton("禁止上传", row_card)
+            upload_btn.setProperty("role", "compactGhost")
+            upload_btn.setEnabled(False)
+            upload_btn.setToolTip("不完整（未封包）会话仅本地保留，禁止上传至平台。")
+            open_btn = QPushButton("查看目录", row_card)
+            open_btn.setProperty("role", "compactGhost")
+            open_btn.clicked.connect(
+                lambda _c=False, p=item.path: QDesktopServices.openUrl(QUrl.fromLocalFile(p))
+            )
+            del_btn = QPushButton("手动删除", row_card)
+            del_btn.setProperty("role", "danger")
+            del_btn.clicked.connect(
+                lambda _c=False, info=item: self.delete_unpacked_session(info)
+            )
+            row_layout.addWidget(upload_btn)
+            row_layout.addWidget(open_btn)
+            row_layout.addWidget(del_btn)
+            self.unpacked_list_layout.addWidget(row_card)
+
+    def delete_unpacked_session(
+        self,
+        info: UnpackedSessionInfo,
+        *,
+        confirm: bool = True,
+    ) -> None:
+        if self._closed or "delete_unpacked" in self._storage_busy:
+            return
+        if confirm:
+            answer = QMessageBox.question(
+                self,
+                "手动删除不完整（未封包）数据",
+                f"确定永久删除唯一未封包目录？\n会话 ID：{info.session_id}\n"
+                f"体积：{_format_bytes(info.size_bytes)}\n路径：{info.path}\n"
+                "删除后将无法恢复。",
+                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+                QMessageBox.StandardButton.No,
+            )
+            if answer != QMessageBox.StandardButton.Yes:
+                return
+        self._storage_busy.add("delete_unpacked")
+        self.backend.storage.submit(
+            "delete_unpacked",
+            partial(
+                self.backend.delete_unpacked,
+                info.path,
+                active_session_ids=tuple(sorted(self._active_session_ids)),
+            ),
+        )
+        self._update_cloud_buttons()
+
+    def _upload_eligibility(self, record: LocalSessionRecord) -> UploadEligibility:
+        return evaluate_ledger_record_fast(record)
+
     def _update_batch_controls(self) -> None:
         if not hasattr(self, "upload_button"):
             return
@@ -983,17 +1118,51 @@ class SessionManagementPanel(QWidget):
         frozen = bool(self.upload_manager and self.upload_manager.gate.frozen)
         pending = sum(outcome is None for outcome in self._batch_outcomes.values())
         complete = sum(outcome is True for outcome in self._batch_outcomes.values())
-        failed = len(self._batch_outcomes) - pending - complete
+        failed_ids = [sid for sid, outcome in self._batch_outcomes.items() if outcome is False]
+        failed = len(failed_ids)
+
+        # Evaluate eligibility across checked and retryable sessions (08 §2.3)
+        eligible_checked: list[str] = []
+        ineligible_reasons: list[str] = []
+        for sid in sorted(checked):
+            rec = self._records.get(sid)
+            if rec is None:
+                eligible_checked.append(sid)
+                continue
+            elig = self._upload_eligibility(rec)
+            if elig.eligible:
+                eligible_checked.append(sid)
+            else:
+                ineligible_reasons.append(f"{rec.display_name}：{elig.reason}")
+
+        eligible_failed = [
+            sid
+            for sid in failed_ids
+            if (sid not in self._records or self._upload_eligibility(self._records[sid]).eligible)
+        ]
+
         blocked = (
             "采集期间上传已冻结，停止采集后恢复。"
             if frozen else "正在准备上传…" if self._batch_starting else ""
         )
-        reason = blocked or ("本批上传结束后可提交下一批。" if pending else "")
+        ineligible_hint = (
+            f"所选均为仅本地不可上传项：{ineligible_reasons[0]}"
+            if checked and not eligible_checked and ineligible_reasons
+            else (f"{len(ineligible_reasons)} 项仅本地将自动跳过" if ineligible_reasons else "")
+        )
+        reason = blocked or ("本批上传结束后可提交下一批。" if pending else "") or ineligible_hint
         selection_hint = f"{hidden_count} 项勾选已被当前筛选隐藏" if hidden_count else ""
         self.upload_availability.setText("  ".join(filter(None, (reason, selection_hint))))
         can_submit = bool(self.upload_manager and not blocked)
-        self.batch_upload_button.setEnabled(can_submit and bool(checked) and not pending)
-        self.batch_upload_button.setToolTip(reason or selection_hint)
+        self.batch_upload_button.setEnabled(
+            can_submit and bool(eligible_checked) and not pending
+        )
+        batch_tip = (
+            "\n".join(ineligible_reasons[:4])
+            if (checked and not eligible_checked)
+            else (reason or selection_hint)
+        )
+        self.batch_upload_button.setToolTip(batch_tip)
         self.upload_concurrency_spin.setEnabled(self.upload_manager is not None)
         self.batch_summary.setVisible(bool(self._batch_outcomes))
         self.batch_summary_label.setText(
@@ -1001,8 +1170,13 @@ class SessionManagementPanel(QWidget):
             f"总计 {len(self._batch_outcomes)}  ·  失败 {failed}"
         )
         self.retry_failed_button.setVisible(bool(failed))
-        self.retry_failed_button.setEnabled(can_submit and bool(failed))
-        self.retry_failed_button.setToolTip(blocked)
+        self.retry_failed_button.setEnabled(can_submit and bool(eligible_failed))
+        retry_tip = blocked or (
+            "失败项均不符合平台上传准入条件，无法重试上传。"
+            if failed and not eligible_failed
+            else ""
+        )
+        self.retry_failed_button.setToolTip(retry_tip)
 
     @Slot(int)
     def _set_upload_concurrency(self, value: int) -> None:
@@ -1036,9 +1210,20 @@ class SessionManagementPanel(QWidget):
         )
         self.retry_metadata_button.setEnabled(bool(editable and record.metadata_error))
         self.retry_metadata_button.setVisible(bool(record and record.metadata_error))
-        self.upload_button.setEnabled(available and editable and not complete and not frozen)
-        self.upload_button.setText("已上传" if complete else "上传到平台")
-        self.upload_button.setToolTip("采集期间上传已冻结" if frozen else "")
+        eligibility = self._upload_eligibility(record) if record is not None else None
+        eligible = bool(eligibility and eligibility.eligible)
+        self.upload_button.setEnabled(
+            available and editable and not complete and not frozen and eligible
+        )
+        if complete:
+            self.upload_button.setText("已上传")
+            self.upload_button.setToolTip("")
+        elif record is not None and not eligible:
+            self.upload_button.setText("仅本地（不可上传）")
+            self.upload_button.setToolTip(eligibility.reason if eligibility else "")
+        else:
+            self.upload_button.setText("上传到平台")
+            self.upload_button.setToolTip("采集期间上传已冻结" if frozen else "")
         can_cancel = bool(active and record.session_id not in self._upload_preparing)
         self.cancel_upload_button.setVisible(active)
         self.cancel_upload_button.setEnabled(can_cancel)
@@ -1143,14 +1328,46 @@ class SessionManagementPanel(QWidget):
             self.account_controller.open()
 
     def upload_selected(self) -> None:
-        if (sid := self._selected_id()) and not self._is_upload_locked(sid):
-            self._start_uploads((sid,), "single")
+        record = self._selected_record()
+        if record is None or self._is_upload_locked(record.session_id):
+            return
+        elig = self._upload_eligibility(record)
+        if not elig.eligible:
+            self._set_list_feedback(f"不可上传：{elig.reason}")
+            return
+        self._start_uploads((record.session_id,), "single")
 
     def upload_checked(self) -> None:
-        self._start_uploads(tuple(sorted(self.table_model.checked_session_ids)), "batch")
+        checked = tuple(sorted(self.table_model.checked_session_ids))
+        eligible: list[str] = []
+        skipped: list[str] = []
+        for sid in checked:
+            rec = self._records.get(sid)
+            if rec is not None:
+                elig = self._upload_eligibility(rec)
+                if not elig.eligible:
+                    skipped.append(f"{rec.display_name}：{elig.reason}")
+                    continue
+            eligible.append(sid)
+        if not eligible:
+            if skipped:
+                self._set_list_feedback(
+                    f"所选 {len(skipped)} 项均不符合上传条件：{skipped[0]}",
+                    tooltip="\n".join(skipped),
+                )
+            return
+        self._start_uploads(tuple(eligible), "batch")
 
     def retry_failed_uploads(self) -> None:
-        failed = tuple(sid for sid, outcome in self._batch_outcomes.items() if outcome is False)
+        failed = tuple(
+            sid
+            for sid, outcome in self._batch_outcomes.items()
+            if outcome is False
+            and (sid not in self._records or self._upload_eligibility(self._records[sid]).eligible)
+        )
+        if not failed:
+            self._set_list_feedback("没有符合上传条件的失败项可重试。")
+            return
         self._start_uploads(failed, "retry")
 
     def _start_uploads(self, ids: tuple[str, ...], kind: str) -> None:
@@ -1534,10 +1751,17 @@ class SessionManagementPanel(QWidget):
                     "已上传至平台；等待平台返回实验 ID 或点击“同步云端实验”。"
                 )
         else:
-            self.upload_state_pill.set_status("未上传", "neutral")
-            self.upload_progress_bar.hide()
-            self.upload_progress_label.setText("")
-            self.upload_status.setText("尚未上传；点击“上传到平台”开始分片上传。")
+            elig = self._upload_eligibility(record)
+            if not elig.eligible:
+                self.upload_state_pill.set_status("仅本地保存", "warning")
+                self.upload_progress_bar.hide()
+                self.upload_progress_label.setText("")
+                self.upload_status.setText(f"不可上传：{elig.reason}")
+            else:
+                self.upload_state_pill.set_status("未上传", "neutral")
+                self.upload_progress_bar.hide()
+                self.upload_progress_label.setText("")
+                self.upload_status.setText("尚未上传；点击“上传到平台”开始分片上传。")
 
 
 

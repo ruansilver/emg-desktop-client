@@ -127,7 +127,7 @@ def decode_rle_status(stream: TextIO, expected_rows: int) -> np.ndarray:
 class ResamplingQualityAccumulator:
     """Keep scalar counts for raw gaps and the statuses of one output stream."""
 
-    def __init__(self) -> None:
+    def __init__(self, target_sample_rate_hz: float | None = None) -> None:
         self.raw_samples_received = 0
         self.standardized_samples_written = 0
         self.clock_epoch_breaks = 0
@@ -136,6 +136,39 @@ class ResamplingQualityAccumulator:
         self.max_single_gap_ms = 0.0
         self._gap_buckets = dict.fromkeys(("(0,5]", "(5,20]", "(20,100]", ">100"), 0)
         self._status_counts = dict.fromkeys(("native_clean", *_STATUS_BITS), 0)
+        self._target_fs = float(target_sample_rate_hz) if target_sample_rate_hz else 0.0
+        self._min_stable_rows = (
+            max(1, int(math.ceil(RAW_SLOT_WINDOW_SECONDS * self._target_fs - 1e-12)))
+            if self._target_fs > 0.0
+            else 0
+        )
+        self._completed_stable_rows = 0
+        self._current_stable_run_rows = 0
+        self.warmup_episode_count = 0
+        self._in_warmup = False
+        self.last_row_warming_up = False
+
+    @property
+    def stable_rows_total(self) -> int:
+        if self._min_stable_rows <= 0:
+            return 0
+        active = (
+            self._current_stable_run_rows
+            if self._current_stable_run_rows >= self._min_stable_rows
+            else 0
+        )
+        return self._completed_stable_rows + active
+
+    @property
+    def stable_usable_seconds(self) -> float:
+        if self._target_fs <= 0.0:
+            return 0.0
+        return self.stable_rows_total / self._target_fs
+
+    def _close_stable_run(self) -> None:
+        if self._min_stable_rows > 0 and self._current_stable_run_rows >= self._min_stable_rows:
+            self._completed_stable_rows += self._current_stable_run_rows
+        self._current_stable_run_rows = 0
 
     def observe_gap(self, missing_ms: float, *, dropout: bool = False) -> None:
         """Observe one within-epoch gap by missing duration, excluding one hardware period."""
@@ -158,10 +191,53 @@ class ResamplingQualityAccumulator:
         self._gap_buckets[bucket] += 1
 
     def observe_status(self, status_mask: np.ndarray) -> None:
-        self.standardized_samples_written += len(status_mask)
+        n = len(status_mask)
+        self.standardized_samples_written += n
         self._status_counts["native_clean"] += int(np.count_nonzero(status_mask == STATUS_NATIVE))
         for name, bit in _STATUS_BITS.items():
             self._status_counts[name] += int(np.count_nonzero(status_mask & bit))
+        if n == 0:
+            return
+        warmup = (status_mask & BIT_FILTER_WARMUP) != 0
+        if not np.any(warmup):
+            self._in_warmup = False
+            self.last_row_warming_up = False
+        elif np.all(warmup):
+            if not self._in_warmup:
+                self.warmup_episode_count += 1
+            self._in_warmup = True
+            self.last_row_warming_up = True
+        else:
+            prev = np.empty(n, dtype=np.bool_)
+            prev[0] = self._in_warmup
+            prev[1:] = warmup[:-1]
+            self.warmup_episode_count += int(np.count_nonzero(warmup & ~prev))
+            self._in_warmup = bool(warmup[-1])
+            self.last_row_warming_up = self._in_warmup
+
+        if self._min_stable_rows <= 0:
+            return
+        stable = (status_mask & UNSTABLE_STATUS_MASK) == 0
+        breaks = (status_mask & BIT_AFTER_EPOCH_BREAK) != 0
+        if np.all(stable) and not np.any(breaks):
+            self._current_stable_run_rows += n
+            return
+        if not np.any(stable):
+            self._close_stable_run()
+            return
+        # Transition-only scan (O(transitions), typically 1-4 per batch).
+        change_idx = np.flatnonzero(
+            (stable[1:] != stable[:-1]) | breaks[1:]
+        ) + 1
+        starts = [0, *change_idx.tolist()]
+        ends = [*change_idx.tolist(), n]
+        for s_idx, e_idx in zip(starts, ends, strict=True):
+            if breaks[s_idx]:
+                self._close_stable_run()
+            if stable[s_idx]:
+                self._current_stable_run_rows += e_idx - s_idx
+            else:
+                self._close_stable_run()
 
     def observe_run(self, mask: int, count: int) -> None:
         """Count a validated RLE run without expanding it."""
@@ -170,6 +246,20 @@ class ResamplingQualityAccumulator:
         for name, bit in _STATUS_BITS.items():
             if mask & int(bit):
                 self._status_counts[name] += count
+        if count <= 0:
+            return
+        is_warmup = bool(mask & int(BIT_FILTER_WARMUP))
+        if is_warmup and not self._in_warmup:
+            self.warmup_episode_count += 1
+        self._in_warmup = is_warmup
+        self.last_row_warming_up = is_warmup
+        if self._min_stable_rows > 0:
+            if mask & int(BIT_AFTER_EPOCH_BREAK):
+                self._close_stable_run()
+            if (mask & int(UNSTABLE_STATUS_MASK)) == 0:
+                self._current_stable_run_rows += count
+            else:
+                self._close_stable_run()
 
     def snapshot(self) -> dict[str, Any]:
         total = self.standardized_samples_written
@@ -186,6 +276,9 @@ class ResamplingQualityAccumulator:
                 name: count / total if total else 0.0
                 for name, count in self._status_counts.items()
             },
+            "stable_usable_seconds": self.stable_usable_seconds,
+            "warmup_episode_count": self.warmup_episode_count,
+            "is_currently_warming_up": self.last_row_warming_up,
         }
 
 

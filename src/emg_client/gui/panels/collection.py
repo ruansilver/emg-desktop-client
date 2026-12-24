@@ -1,4 +1,4 @@
-"""Continuous and discrete collection task controls."""
+"""Three-mode collection task controls (continuous, discrete, emg_only) with dynamic bounds."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ from pathlib import Path
 
 from PySide6.QtCore import QSignalBlocker, Qt, Signal
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QFileDialog,
     QFormLayout,
@@ -22,7 +23,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from emg_client.config.models import ConfigValidationError, DiscreteCollectionConfig
+from emg_client.config.models import (
+    DISCRETE_MAX_SESSION_DURATION_SEC,
+    ConfigValidationError,
+    DiscreteCollectionConfig,
+)
 from emg_client.gui.components import (
     CollapsibleSectionCard,
     DraggableTrialListWidget,
@@ -37,23 +42,55 @@ from emg_client.vision.discrete_gesture import (
 )
 
 
+def _format_mmss(total_sec: int) -> str:
+    mins, secs = divmod(max(0, int(total_sec)), 60)
+    return f"{mins:02d}:{secs:02d}"
+
+
 class CollectionTaskPanel(CollapsibleSectionCard):
     """Edit collection settings and snapshot the exact displayed plan when starting."""
 
     changed = Signal()
+    mode_changed = Signal(str)
     start_requested = Signal(object)
     stop_requested = Signal()
     readiness_action_requested = Signal(str)
 
-    def __init__(self, config: DiscreteCollectionConfig) -> None:
+    def __init__(
+        self,
+        config: DiscreteCollectionConfig,
+        *,
+        collection_mode: str = "continuous",
+        emg_only_auto_resume: bool = False,
+    ) -> None:
         super().__init__("采集任务与试次", "待采集", expanded=True)
         self.config = config
         self.catalog = GestureLabelCatalog.from_config(config)
         self._readiness_action_key = ""
 
+        initial_mode = (
+            collection_mode
+            if collection_mode in ("continuous", "discrete", "emg_only")
+            else "continuous"
+        )
         # Core session fields & primary CTA mounted inside the pinned workbench bar.
         self.mode = combo(
-            "采集模式", (("连续采集", "continuous"), ("离散手势", "discrete")), "continuous"
+            "采集模式",
+            (
+                ("连续采集", "continuous"),
+                ("离散手势", "discrete"),
+                ("仅采集肌电", "emg_only"),
+            ),
+            initial_mode,
+        )
+        self.emg_only_auto_resume = QCheckBox("断连后自动续录")
+        self.emg_only_auto_resume.setToolTip(
+            "仅在“仅采集肌电”模式可用（默认关闭，录制中锁定）。"
+            "勾选后若蓝牙断连将持久警示“数据存在断联”，重连校验同设备与同配置后留白切段续写；"
+            "连续/离散模式固定断连即安全结束并存盘。"
+        )
+        self.emg_only_auto_resume.setChecked(
+            bool(emg_only_auto_resume and initial_mode == "emg_only")
         )
         self.subject_id = QLineEdit()
         self.subject_id.setPlaceholderText("受试者 ID (可选)")
@@ -74,6 +111,7 @@ class CollectionTaskPanel(CollapsibleSectionCard):
             lbl.setProperty("role", "caption")
             fields_layout.addWidget(lbl)
             fields_layout.addWidget(widget)
+        fields_layout.addWidget(self.emg_only_auto_resume)
 
         self.start_button = QPushButton("开始采集")
         self.start_button.setProperty("role", "accent")
@@ -130,10 +168,11 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         self.motion_mode = self.motion_section.mode
         self.catalog_section = self._build_catalog_section()
 
+        max_sched = max(1, config.max_schedulable_actions)
         self.trial_count = QSpinBox()
         self.trial_count.setAccessibleName("试次数")
-        self.trial_count.setRange(1, config.max_actions_per_session)
-        self.trial_count.setValue(config.max_actions_per_session)
+        self.trial_count.setRange(1, max_sched)
+        self.trial_count.setValue(min(config.max_actions_per_session, max_sched))
         self.trial_count.setAlignment(Qt.AlignmentFlag.AlignRight)
         self.trial_count.setMinimumWidth(84)
         self.strategy = combo(
@@ -174,19 +213,34 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         self.error.hide()
 
         self.continuous_hint = QLabel(
-            "连续采集模式会持续记录 16 通道 EMG 与 21 点手部关节点，无需预先生成试次。"
+            "连续采集模式持续记录 16 通道 EMG 与 21 点手部关节点，不限时手动停止；"
+            "蓝牙彻底断连时自动安全结束本场并存盘。"
         )
         self.continuous_hint.setProperty("role", "caption")
         self.continuous_hint.setWordWrap(True)
 
+        self.emg_only_hint = QLabel(
+            "仅肌电模式不启动摄像头与视觉进程，无摄像头设备也可直接采集；"
+            "数据仅本地保存（不上传平台），容量覆盖 6 小时以内，可选勾选“断连后自动续录”。"
+        )
+        self.emg_only_hint.setProperty("role", "caption")
+        self.emg_only_hint.setWordWrap(True)
+
         self.body_layout.addWidget(self.error)
         self.body_layout.addWidget(self.continuous_hint)
+        self.body_layout.addWidget(self.emg_only_hint)
         self.body_layout.addWidget(self.discrete_section)
 
         self.mode.currentIndexChanged.connect(self._mode_changed)
+        self.emg_only_auto_resume.toggled.connect(self._auto_resume_toggled)
         self.trial_list.order_changed.connect(self.changed)
+        self._sync_discrete_bounds()
         self._mode_changed()
         self.set_active(False)
+
+    @property
+    def current_mode(self) -> str:
+        return str(self.mode.currentData() or "continuous")
 
     def set_readiness_hint(
         self,
@@ -196,11 +250,7 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         action_label: str | None = None,
         action_key: str = "",
     ) -> None:
-        role = (
-            tone
-            if tone in {"danger", "positive", "warning"}
-            else "muted"
-        )
+        role = tone if tone in {"danger", "positive", "warning"} else "muted"
         self.readiness_label.setText(text)
         if self.readiness_label.property("role") != role:
             self.readiness_label.setProperty("role", role)
@@ -230,6 +280,18 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         self.sub_mode.currentIndexChanged.connect(
             lambda: self._set_timing("sub_mode", self.sub_mode.currentData())
         )
+        self.max_session_duration = LabeledSliderSpin(
+            "单场时长上限",
+            30,
+            DISCRETE_MAX_SESSION_DURATION_SEC,
+            self.config.max_session_duration_sec,
+            suffix=" s",
+        )
+        self.max_session_duration.value_changed.connect(
+            lambda seconds: self._set_timing("max_session_duration_sec", int(seconds))
+        )
+        section.body_layout.addWidget(self.max_session_duration)
+
         for key, title in (
             ("start_pause_sec", "开始停顿"),
             ("prepare_countdown_sec", "准备倒计时"),
@@ -239,7 +301,7 @@ class CollectionTaskPanel(CollapsibleSectionCard):
             control = LabeledSliderSpin(
                 title,
                 0.01,
-                max(value, self.config.max_session_duration_sec),
+                max(value, float(DISCRETE_MAX_SESSION_DURATION_SEC)),
                 value,
                 decimals=2,
                 suffix=" s",
@@ -248,8 +310,20 @@ class CollectionTaskPanel(CollapsibleSectionCard):
             section.body_layout.addWidget(control)
         return section
 
-    def _set_timing(self, key: str, value: str | float) -> None:
+    def _sync_discrete_bounds(self) -> int:
+        max_sched = max(1, int(self.config.max_schedulable_actions))
+        self.config.max_actions_per_session = min(
+            max(1, int(self.config.max_actions_per_session)), max_sched
+        )
+        with QSignalBlocker(self.trial_count):
+            self.trial_count.setRange(1, max_sched)
+            if self.trial_count.value() > max_sched:
+                self.trial_count.setValue(max_sched)
+        return max_sched
+
+    def _set_timing(self, key: str, value: str | float | int) -> None:
         setattr(self.config, key, value)
+        self._sync_discrete_bounds()
         self._show_plan_status()
         self.changed.emit()
 
@@ -370,6 +444,7 @@ class CollectionTaskPanel(CollapsibleSectionCard):
     def _apply_catalog_change(self, selected: int | None = None) -> None:
         self.catalog.apply_to_config(self.config)
         self._refresh_labels(selected)
+        max_sched = self._sync_discrete_bounds()
         plan = self.trial_list.plan
         if plan is not None:
             labels = {label.code: label for label in self.catalog.active_labels()}
@@ -386,13 +461,13 @@ class CollectionTaskPanel(CollapsibleSectionCard):
                 DiscreteTrialPlan(
                     updated,
                     strategy=plan.strategy,
-                    max_actions_per_session=self.config.max_actions_per_session,
+                    max_actions_per_session=max_sched,
                 )
                 if updated
                 else None
             )
             if updated:
-                self.trial_count.setValue(len(updated))
+                self.trial_count.setValue(min(len(updated), max_sched))
         self.error.hide()
         self._show_plan_status()
         self.changed.emit()
@@ -401,12 +476,13 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         if not self.catalog.active_labels():
             self._show_error("请先新增手势标签。")
             return
+        max_sched = self._sync_discrete_bounds()
         self.trial_list.set_plan(
             DiscreteTrialPlan.generate(
                 self.catalog,
                 num_trials=self.trial_count.value(),
                 strategy=self.strategy.currentData(),
-                max_actions_per_session=self.config.max_actions_per_session,
+                max_actions_per_session=max_sched,
             )
         )
         self.error.hide()
@@ -420,24 +496,44 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         return self.config.start_pause_sec + len(plan) * per_trial
 
     def _show_plan_status(self) -> None:
+        max_sched = self.config.max_schedulable_actions
+        limit = self.config.max_session_duration_sec
+        limit_text = _format_mmss(limit)
         plan = self.trial_list.plan
         if plan is None:
-            self.plan_status.setText("离散模式需先生成试次列表。")
+            self.plan_status.setText(
+                f"离散模式需先生成试次列表"
+                f"（当前上限 {limit_text}，动态最多可排 {max_sched} 个试次）。"
+            )
             return
         duration = self._duration_estimate(plan)
-        limit = self.config.max_session_duration_sec
         strategy = self.strategy.itemText(self.strategy.findData(plan.strategy))
-        feedback = f"{strategy} · {len(plan)} 个试次 · 最长约 {duration:g} s"
+        feedback = (
+            f"{strategy} · {len(plan)}/{max_sched} 个试次 · "
+            f"最长约 {duration:g} s / 上限 {limit_text}"
+        )
         if duration > limit + 1e-9:
             feedback += f"，超过 {limit} s 上限"
         self.plan_status.setText(feedback)
 
+    def _auto_resume_toggled(self, _checked: bool) -> None:
+        self.changed.emit()
+
     def _mode_changed(self) -> None:
-        is_discrete = self.mode.currentData() == "discrete"
+        mode = self.current_mode
+        is_discrete = mode == "discrete"
+        is_emg_only = mode == "emg_only"
         self.discrete_section.setVisible(is_discrete)
-        self.continuous_hint.setVisible(not is_discrete)
+        self.continuous_hint.setVisible(mode == "continuous")
+        self.emg_only_hint.setVisible(is_emg_only)
+        # DEC-026: auto-resume checkbox is strictly restricted to emg_only & forced off otherwise.
+        self.emg_only_auto_resume.setVisible(is_emg_only)
+        if not is_emg_only and self.emg_only_auto_resume.isChecked():
+            with QSignalBlocker(self.emg_only_auto_resume):
+                self.emg_only_auto_resume.setChecked(False)
         self.error.hide()
         self._show_plan_status()
+        self.mode_changed.emit(mode)
         self.changed.emit()
 
     def _show_error(self, text: str) -> None:
@@ -445,12 +541,15 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         self.error.show()
 
     def _start(self) -> None:
-        mode = self.mode.currentData()
+        mode = self.current_mode
         subject_id = self.subject_id.text().strip()
-        payload = {
+        payload: dict[str, object] = {
             "collection_mode": mode,
             "subject_id": subject_id or None,
             "hand_side": self.hand_side.currentData(),
+            "emg_only_auto_resume_on_disconnect": bool(
+                mode == "emg_only" and self.emg_only_auto_resume.isChecked()
+            ),
         }
         if mode == "discrete":
             plan = self.trial_list.plan
@@ -469,8 +568,9 @@ class CollectionTaskPanel(CollapsibleSectionCard):
     def set_active(self, active: bool, *, pending: bool = False) -> None:
         editable = not active and not pending
         self.task_fields.setEnabled(editable)
+        self.emg_only_auto_resume.setEnabled(editable and self.current_mode == "emg_only")
         self.discrete_section.setEnabled(editable)
-        self.motion_section.setEnabled(not pending)
+        self.motion_section.setEnabled(not pending and self.current_mode != "emg_only")
         self.start_button.setEnabled(editable)
         self.stop_button.setEnabled(active and not pending)
         if pending:

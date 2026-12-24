@@ -34,7 +34,12 @@ def bundle(path: Path, variant: str = "normal") -> Path:
         archive.writestr(
             "manifest.json",
             json.dumps(
-                {"session_id": "session", "task": "free", "mode": "discrete", "files": ["emg.csv"]}
+                {
+                    "session_id": "session",
+                    "task": "free",
+                    "mode": "discrete",
+                    "files": [{"path": "emg.csv"}],
+                }
             ),
         )
     path.write_bytes(data.getvalue())
@@ -77,7 +82,7 @@ def test_raw_members_and_standard_fallback(tmp_path: Path, variant: str) -> None
             manifest = json.loads(after.read("manifest.json"))
             assert manifest["mode"] == "discrete"
             assert manifest["notes"] == "new notes"
-            assert manifest["files"] == ["emg.csv"]
+            assert manifest["files"] == [{"path": "emg.csv"}]
         if candidate.raw_copy:
             before_raw, after_raw = raw_members(path), raw_members(candidate.path)
             for name in before_raw.keys() - {"manifest.json"}:

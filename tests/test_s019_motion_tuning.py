@@ -176,11 +176,9 @@ def test_workbench_live_apply_save_and_restart_defaults(tmp_path, monkeypatch):
         _wait(lambda: "#1" in tuning.feedback.text())
         assert controller.config.discrete.image_motion_on == .27
         assert "整手" in tuning.feedback.text()
-        # Other auto-saved settings must not accidentally persist the tuning draft/runtime values.
-        window.processing_panel.rectify.setCurrentIndex(
-            window.processing_panel.rectify.findData("rms")
-        )
-        _wait(lambda: AppConfig.load_json(settings).emg.rectify_mode == "rms")
+        # Other auto-saved settings (theme toggle) must not persist un-saved tuning draft values.
+        window.theme_button.click()
+        _wait(lambda: AppConfig.load_json(settings).gui.theme == "dark")
         assert AppConfig.load_json(settings).discrete.image_motion_on == .15
         tuning.save_button.click()
         _wait(lambda: "默认值已保存" in tuning.status.text())

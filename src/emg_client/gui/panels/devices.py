@@ -1,13 +1,23 @@
-"""BLE and mock selection with worker-driven status."""
+"""BLE and mock selection with V5 diagnostics, DEC-012 downgrade confirmation, and hover help."""
 
+from __future__ import annotations
+
+from collections.abc import Callable
 from dataclasses import asdict, replace
+from math import ceil, floor
+from typing import Any
 
 from PySide6.QtCore import QSignalBlocker, Signal
-from PySide6.QtWidgets import QCheckBox, QFormLayout, QLabel, QPushButton, QSizePolicy
+from PySide6.QtWidgets import (
+    QFormLayout,
+    QLabel,
+    QMessageBox,
+    QPushButton,
+    QSizePolicy,
+)
 
 from emg_client.config.models import (
     MAX_HARDWARE_SAMPLE_RATE_HZ,
-    MAX_TARGET_SAMPLE_RATE_HZ,
     MIN_HARDWARE_SAMPLE_RATE_HZ,
     MIN_TARGET_SAMPLE_RATE_HZ,
     EmgConfig,
@@ -18,12 +28,102 @@ from emg_client.gui.components import (
     ActionBanner,
     CollapsibleSectionCard,
     DeviceSelectorRow,
+    HoverHelpManager,
     LabeledSliderSpin,
     MetricBadge,
     StatusPill,
 )
 from emg_client.gui.panels.ble_scan_dialog import BleScanDialog
 from emg_client.gui.panels.controls import combo
+
+
+def analog_fh_for_rate(hardware_rate_hz: int) -> int:
+    """RHS2116 on-chip analog upper cutoff fH matched to V5 hardware rate (02 §3.2)."""
+    rate = int(hardware_rate_hz)
+    if rate <= 250:
+        return 100
+    if rate <= 500:
+        return 200
+    if rate <= 1200:
+        return 500
+    return 1000
+
+
+def plan_hardware_rate_downgrade(
+    config: EmgConfig,
+    new_hw_rate: int,
+) -> dict[str, Any] | None:
+    """Compute linked parameter changes when lowering hardware sample rate (DEC-012).
+
+    Returns None if not a downgrade or no linked parameter needs adjustment.
+    """
+    old_hw = int(config.sample_rate_hz)
+    target_hw = int(new_hw_rate)
+    if target_hw >= old_hw:
+        return None
+
+    old_grid = int(config.resampler.target_sample_rate_hz)
+    new_grid = min(old_grid, target_hw)
+
+    new_limit = round(new_grid / 2.0 - 5.0, 1)
+    old_bp_high = float(config.bandpass_high_hz)
+    new_bp_high = (
+        min(old_bp_high, new_limit) if config.enable_bandpass else old_bp_high
+    )
+
+    old_notch = config.notch_strategy or ("comb" if config.enable_notch else "none")
+    notch_hz = float(config.notch_freq_hz)
+    single_ok = 2.0 < notch_hz <= new_limit
+    comb_min = (
+        (floor(notch_hz * 10) + 1) / 10
+        if (config.enable_bandpass and config.comb_exclude_highcut_edge)
+        else ceil(notch_hz * 10) / 10
+    )
+    comb_ok = single_ok and comb_min <= new_limit
+    new_notch = old_notch
+    if (old_notch == "single" and not single_ok) or (old_notch == "comb" and not comb_ok):
+        new_notch = "none"
+
+    old_fh = analog_fh_for_rate(old_hw)
+    new_fh = analog_fh_for_rate(target_hw)
+
+    changes: list[tuple[str, str, str]] = [
+        ("硬件采样率", f"{old_hw} Hz", f"{target_hw} Hz"),
+    ]
+    affected = False
+    if new_grid != old_grid:
+        affected = True
+        changes.append(("输出网格", f"{old_grid} Hz", f"{new_grid} Hz"))
+    if config.enable_bandpass and new_bp_high < old_bp_high - 1e-6:
+        affected = True
+        changes.append(("带通高截止", f"{old_bp_high:g} Hz", f"{new_bp_high:g} Hz"))
+    if new_notch != old_notch:
+        affected = True
+        notch_names = {"none": "关闭", "single": "单频", "comb": "梳状"}
+        changes.append((
+            "陷波策略",
+            notch_names.get(old_notch, old_notch),
+            notch_names.get(new_notch, new_notch),
+        ))
+    if new_fh != old_fh:
+        affected = True
+        changes.append(("腕带模拟低通 fH", f"{old_fh} Hz", f"{new_fh} Hz"))
+
+    if not affected:
+        return None
+    return {
+        "old_hw_rate": old_hw,
+        "new_hw_rate": target_hw,
+        "old_grid_rate": old_grid,
+        "new_grid_rate": new_grid,
+        "old_bp_high": old_bp_high,
+        "new_bp_high": new_bp_high,
+        "old_notch": old_notch,
+        "new_notch": new_notch,
+        "old_analog_fh": old_fh,
+        "new_analog_fh": new_fh,
+        "changes": changes,
+    }
 
 
 class BleDevicePanel(CollapsibleSectionCard):
@@ -35,10 +135,17 @@ class BleDevicePanel(CollapsibleSectionCard):
     sampling_changed = Signal()
     reorder_window_changed = Signal()
 
-    def __init__(self, config: EmgConfig):
+    def __init__(
+        self,
+        config: EmgConfig,
+        *,
+        downgrade_confirmer: Callable[[dict[str, Any]], bool] | None = None,
+    ):
         super().__init__("EMG 设备", "未连接", expanded=True)
         self.setObjectName("emgDevicePanel")
         self.config = config
+        self._downgrade_confirmer = downgrade_confirmer
+        self.hover_help = HoverHelpManager(self)
         self._connected = False
         self._busy = False
         self._locked = False
@@ -47,10 +154,9 @@ class BleDevicePanel(CollapsibleSectionCard):
         self._maintaining = False
         self._previewing = False
         self._wire_protocol: str | None = None
-        self._effective_tick_unit: str | None = None
         self._reorder_mode: str | None = None
-        self._packet_seq_quality: dict = {}
-        self._mtu_diagnostics: dict = {}
+        self._packet_seq_quality: dict[str, Any] = {}
+        self._mtu_diagnostics: dict[str, Any] = {}
         self._diagnostic_connected = False
         self._ble_devices: list[tuple[str, str]] = []
         self.scan_dialog = BleScanDialog(self)
@@ -61,9 +167,6 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.source = combo(
             "数据源", (("Mock 模拟设备", "mock"), ("蓝牙腕带", "ble")), config.source_kind
         )
-        self.tick_unit = combo(
-            "设备时间戳单位", (("毫秒 (ms)", "ms"), ("微秒 (µs)", "us")), config.tick_unit
-        )
         self.device_row = DeviceSelectorRow("EMG 设备")
         self.device_row.refresh.setText("扫描设备")
         self.sample_rate = LabeledSliderSpin(
@@ -73,49 +176,58 @@ class BleDevicePanel(CollapsibleSectionCard):
             config.sample_rate_hz,
             suffix=" Hz",
         )
-        self.resampling_enabled = QCheckBox("启用重采样")
-        self.resampling_enabled.setChecked(config.resampler.enabled)
-        self.allow_static_upsampling = QCheckBox("允许静态上采样兼容模式")
-        self.allow_static_upsampling.setChecked(config.resampler.allow_static_upsampling)
         self.target_sample_rate = LabeledSliderSpin(
-            "目标记录采样率",
+            "输出网格采样率",
             MIN_TARGET_SAMPLE_RATE_HZ,
             self._target_rate_limit(),
             config.resampler.target_sample_rate_hz,
             suffix=" Hz",
         )
         self.max_interp_gap = LabeledSliderSpin(
-            "允许插值的最大缺失时长", 1, 8, config.resampler.max_interp_gap_ms,
-            decimals=1, suffix=" ms",
+            "最大插值缺口",
+            1.0,
+            8.0,
+            config.resampler.max_interp_gap_ms,
+            decimals=1,
+            suffix=" ms",
         )
         self.reorder_window = LabeledSliderSpin(
-            "重排回填缓冲窗口", 0, 5, config.reorder_window_seconds,
-            decimals=1, suffix=" s",
+            "重排回填窗口",
+            0.0,
+            0.5,
+            config.reorder_window_seconds,
+            decimals=2,
+            suffix=" s",
         )
-        self.reorder_hint = QLabel("预览与记录统一延迟；0.0 s 关闭等待，保留轻量重叠去重。")
+        self.reorder_window.spinbox.setSingleStep(0.05)
+
+        self.reorder_hint = QLabel(
+            "仅在确有缺槽时限时等待，正常连续数据零等待直通；"
+            "0.00 s 关闭等待并保留去重（超出 0.30 s 会增加缺槽时的预览延迟）。"
+        )
         self.reorder_hint.setProperty("role", "caption")
         self.reorder_hint.setWordWrap(True)
-        self.reorder_limit_hint = ActionBanner()
-        self.reorder_limit_hint.dismiss_button.hide()
+
+        self.high_rate_hint = ActionBanner()
+        self.high_rate_hint.dismiss_button.hide()
         self.protocol_rate_hint = ActionBanner()
         self.protocol_rate_hint.dismiss_button.hide()
         self.mtu_hint = ActionBanner()
         self.mtu_hint.dismiss_button.hide()
-        self.upsampling_hint = QLabel(
-            "上采样仅增加记录点数，有效带宽仍受硬件限制。"
-            "可在「高级采样与链路诊断」中设置。"
-        )
-        self.upsampling_hint.setProperty("role", "caption")
-        self.upsampling_hint.setWordWrap(True)
-        self.target_sample_rate.setToolTip(self.upsampling_hint.text())
-        self.lock_hint = QLabel("采集期间锁定，停采后可修改")
+
+        self.lock_hint = QLabel("采集期间已锁定参数，停采后可修改")
         self.lock_hint.setProperty("role", "caption")
+
         self.connect_button = QPushButton("连接")
         self.connect_button.setProperty("role", "accent")
         self.connect_button.setToolTip("连接或断开选中的 EMG 设备")
-        self.rate = MetricBadge("设备均率")
-        self.drops = MetricBadge("丢包")
-        self.ticks = MetricBadge("异常 tick")
+
+        # MON-01 / MON-04 / MON-10 accurate metric names
+        self.rate = MetricBadge("主机回调均率")
+        self.device_rate = MetricBadge("设备扫描均率", "未知")
+        self.drops = MetricBadge("写队列丢样", "原始 0 点 / 标准 0 行")
+        self.ticks = MetricBadge("重排后时间倒退", "0")
+        self.malformed = MetricBadge("线缆错包", "0")
 
         form = QFormLayout()
         form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
@@ -123,6 +235,7 @@ class BleDevicePanel(CollapsibleSectionCard):
         form.addRow("数据源", self.source)
         self.body_layout.addLayout(form)
         self.body_layout.addWidget(self.device_row)
+
         self.device_details = QLabel()
         self.device_details.setProperty("role", "caption")
         self.device_details.setWordWrap(True)
@@ -136,13 +249,11 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.body_layout.addWidget(self.scan_status)
         self.body_layout.addWidget(self.lock_hint)
         self.body_layout.addWidget(self.sample_rate)
-        self.body_layout.addWidget(self.resampling_enabled)
+        self.body_layout.addWidget(self.high_rate_hint)
         self.body_layout.addWidget(self.target_sample_rate)
-        self.body_layout.addWidget(self.upsampling_hint)
         self.body_layout.addWidget(self.max_interp_gap)
         self.body_layout.addWidget(self.reorder_window)
         self.body_layout.addWidget(self.reorder_hint)
-        self.body_layout.addWidget(self.reorder_limit_hint)
         self.body_layout.addWidget(self.protocol_rate_hint)
         self.body_layout.addWidget(self.mtu_hint)
         self.body_layout.addWidget(self.connect_button)
@@ -153,65 +264,73 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.link_summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
         self.body_layout.addWidget(self.link_summary)
 
-        # Keep detailed protocol metrics and tick unit cleanly tucked in an expandable section.
+        # Detailed V5 protocol & link diagnostics
         self.diagnostics_section = CollapsibleSectionCard(
-            "高级采样与链路诊断", expanded=False, subtle=True
+            "设备与链路诊断", expanded=False, subtle=True
         )
         diag_form = QFormLayout()
         diag_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
         diag_form.setSpacing(6)
-        diag_form.addRow("旧协议时间戳单位", self.tick_unit)
-        self.tick_unit.setToolTip("仅用于 0x02；0x03 / 0x04 自动使用微秒，不改写此配置。")
-        self.protocol_status = QLabel("待识别")
+        self.protocol_status = QLabel("待识别（V5 0x05）")
         self.protocol_status.setWordWrap(True)
         diag_form.addRow("线缆协议", self.protocol_status)
         self.mtu_status = QLabel("待连接")
         self.mtu_status.setWordWrap(True)
         diag_form.addRow("链路 MTU", self.mtu_status)
+        self.analog_fh_status = QLabel(f"{analog_fh_for_rate(config.sample_rate_hz)} Hz")
+        diag_form.addRow("腕带模拟 fH", self.analog_fh_status)
         self.diagnostics_section.body_layout.addLayout(diag_form)
-        self.diagnostics_section.body_layout.addWidget(self.allow_static_upsampling)
+
         self.link_status = QLabel("尚未建立连接。")
         self.link_status.setProperty("role", "caption")
         self.link_status.setWordWrap(True)
         self.diagnostics_section.body_layout.addWidget(self.link_status)
         self.diagnostics_section.body_layout.addWidget(self.rate)
+        self.diagnostics_section.body_layout.addWidget(self.device_rate)
+
         self.reorder_status = QLabel("重排回填：待接收数据")
         self.reorder_status.setProperty("role", "caption")
         self.reorder_status.setWordWrap(True)
         self.diagnostics_section.body_layout.addWidget(self.reorder_status)
+
         self.protocol_metrics: dict[str, StatusPill] = {}
         protocol_form = QFormLayout()
         protocol_form.setSpacing(6)
         for key, caption in (
+            ("confirmed_missing_slots", "已确认缺槽（样本）"),
             ("confirmed_missing_packets", "整包遗漏数"),
             ("duplicate_packets_count", "重复整包"),
             ("recovered_out_of_order_packets", "窗内补回整包"),
-            ("wrap24_rollover_count", "24 位回绕次数"),
-            ("estimated_missing_samples", "估计缺样数"),
+            ("slot_value_conflicts", "同槽数值冲突"),
+            ("estimated_missing_samples", "时间间隔异常计数"),
         ):
-            metric = StatusPill("待识别" if key != "estimated_missing_samples" else "—")
+            metric = StatusPill("—")
             metric.setWordWrap(True)
             metric.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Preferred)
             self.protocol_metrics[key] = metric
             protocol_form.addRow(caption, metric)
+        self.protocol_metrics["confirmed_missing_slots"].setToolTip(
+            "V5 按计划槽号精确结算的已确认缺槽样本数；待结算缺口不计入。"
+        )
         self.protocol_metrics["confirmed_missing_packets"].setToolTip(
-            "仅 0x03 支持：重排窗口关闭或停采排空后确认；待结算缺口不计入。"
+            "V5 按 packet_seq 精确统计的已确认整包遗漏数。"
         )
         self.protocol_metrics["estimated_missing_samples"].setToolTip(
-            "按重排后的有序设备时间差估计，单位为采样组，不能等同于整包遗漏。"
+            "仅作实测设备时间间隔异常诊断，不作为 V5 缺槽结算依据。"
         )
         self.diagnostics_section.body_layout.addLayout(protocol_form)
+
         self.reorder_metrics: dict[str, StatusPill] = {}
         for title, rows in (
             ("正常重叠与回填", (
-                ("duplicate_skipped_count", "跳过重叠帧"),
-                ("backfilled_samples_count", "窗内回填帧"),
+                ("duplicate_skipped_count", "跳过重复槽（样本）"),
+                ("backfilled_samples_count", "窗内补回（样本）"),
                 ("max_backfill_lateness_ms", "最大回填迟到"),
             )),
-            ("真正异常", (
-                ("late_dropped_count", "超窗晚到丢弃"),
-                ("buffer_overflow_evicted_count", "缓冲溢出逐出"),
-                ("future_outlier_dropped_count", "未来跳变丢弃"),
+            ("异常统计", (
+                ("late_dropped_count", "超窗晚到丢弃（样本）"),
+                ("buffer_overflow_evicted_count", "缓冲逐出（乱序等待机会减少）"),
+                ("future_outlier_dropped_count", "未来跳变丢弃（样本）"),
             )),
         ):
             label = QLabel(title)
@@ -224,38 +343,148 @@ class BleDevicePanel(CollapsibleSectionCard):
                 self.reorder_metrics[key] = metric
                 metrics_form.addRow(caption, metric)
             self.diagnostics_section.body_layout.addLayout(metrics_form)
-        self.malformed = MetricBadge("线缆错包")
+        self.reorder_metrics["buffer_overflow_evicted_count"].setToolTip(
+            "重排缓冲触及上限时提前弹出最早等待槽，仅表示乱序等待机会减少，不等同于蓝牙丢包。"
+        )
+
         for badge in (self.drops, self.ticks, self.malformed):
             self.diagnostics_section.body_layout.addWidget(badge)
         self.body_layout.addWidget(self.diagnostics_section)
 
+        self._register_hover_help()
         self._set_options()
         self._refresh_enabled()
         self.source.currentIndexChanged.connect(self._source_changed)
-        self.tick_unit.currentIndexChanged.connect(self._tick_unit_changed)
         self.device_row.device.currentIndexChanged.connect(self._device_changed)
         self.device_row.refresh.clicked.connect(self.scan_requested)
-        self.sample_rate.value_changed.connect(self._sampling_edited)
-        self.resampling_enabled.toggled.connect(self._sampling_edited)
-        self.allow_static_upsampling.toggled.connect(self._sampling_edited)
-        self.target_sample_rate.value_changed.connect(self._sampling_edited)
+        self.sample_rate.value_changed.connect(self._hardware_rate_edited)
+        self.target_sample_rate.value_changed.connect(self._target_rate_edited)
         self.max_interp_gap.value_changed.connect(self._gap_edited)
         self.reorder_window.value_changed.connect(self._reorder_window_edited)
         self.connect_button.clicked.connect(self._connect_clicked)
 
+    def _register_hover_help(self) -> None:
+        self.hover_help.register(
+            self.sample_rate,
+            "设置腕带 Intan RHS2116 硬件采样档位。主力推荐 1000 Hz，"
+            "与 1000 Hz 输出网格构成 1:1 槽直通映射，零插值衰减；"
+            "调低采样率若影响输出网格、带通或腕带模拟 fH 将弹窗二次确认。",
+            self._dynamic_sample_rate_help,
+        )
+        self.hover_help.register(
+            self.target_sample_rate,
+            "设置标准流（emg.csv）的规则时间网格频率。等于硬件采样率时采用 V5 1:1 槽直通，"
+            "低于硬件采样率时采用槽对齐 Kaiser-FIR 抗混叠降采；禁止高于硬件采样率的上采样。",
+            self._dynamic_target_rate_help,
+        )
+        self.hover_help.register(
+            self.max_interp_gap,
+            "允许对极短缺槽做线性插值的最大缺失时长（默认 5.0 ms，范围 1–8 ms）。"
+            "插值区间仍会写入 emg_slot_gaps.csv 审计；"
+            "超过此阈值的缺口填零并复位滤波器，避免长段伪造波形。",
+            self._dynamic_locked_help,
+        )
+        self.hover_help.register(
+            self.reorder_window,
+            "仅在确有缺槽时按最早暴露回调时刻限时等待乱序补包，正常连续数据零等待直通（DEC-017）。"
+            "默认 0.15 s（范围 0.00–0.50 s）；0.00 s 关闭等待并保留按槽去重；"
+            "超出 0.30 s 会在缺槽时显著增加实时预览等待延迟。",
+            self._dynamic_reorder_help,
+        )
+
+    def _dynamic_locked_help(self) -> str:
+        if self._locked:
+            return "采集进行中已锁定采样与重排参数，停止采集后可修改。"
+        return ""
+
+    def _dynamic_sample_rate_help(self) -> str:
+        if self._locked:
+            return "采集进行中已锁定硬件采样率，停止采集后可修改。"
+        hw = int(self.sample_rate.value())
+        fh = analog_fh_for_rate(hw)
+        if hw > 1000:
+            return (
+                f"当前 {hw} Hz 高于主力 1000 Hz 档，BLE 带宽余量偏紧，"
+                f"须先在预览中确认到达率稳定后再正式采集（联动模拟 fH = {fh} Hz）。"
+            )
+        return f"当前硬件档联动腕带模拟低通 fH = {fh} Hz，1:1 槽直通上限 {hw} Hz。"
+
+    def _dynamic_target_rate_help(self) -> str:
+        if self._locked:
+            return "采集进行中已锁定输出网格，停止采集后可修改。"
+        hw = int(self.sample_rate.value())
+        grid = int(self.target_sample_rate.value())
+        mode = "1:1 槽直通（零插值衰减）" if grid == hw else f"Kaiser-FIR 降采（{hw}→{grid} Hz）"
+        return f"当前硬件采样率允许的最高输出网格为 {hw} Hz（当前：{mode}）。"
+
+    def _dynamic_reorder_help(self) -> str:
+        if self._locked:
+            return "采集进行中已锁定重排回填窗口，停止采集后可修改。"
+        win = float(self.reorder_window.value())
+        if win > 0.30 + 1e-9:
+            return (
+                f"当前窗口 {win:.2f} s 超过 0.30 s，"
+                f"发生缺槽时预览将额外等待最多 {int(win * 1000)} ms。"
+            )
+        return ""
+
     def _target_rate_limit(self) -> int:
-        if self.allow_static_upsampling.isChecked() or not self.resampling_enabled.isChecked():
-            return MAX_TARGET_SAMPLE_RATE_HZ
         return int(self.sample_rate.value())
 
-    def _sampling_edited(self) -> None:
-        self.config.sample_rate_hz = int(self.sample_rate.value())
-        self.target_sample_rate.set_range(MIN_TARGET_SAMPLE_RATE_HZ, self._target_rate_limit())
+    def _confirm_rate_downgrade(self, plan: dict[str, Any]) -> bool:
+        if self._downgrade_confirmer is not None:
+            return bool(self._downgrade_confirmer(plan))
+        lines = ["降低硬件采样率将联动调整以下参数，是否确认原子下发？", ""]
+        for name, before, after in plan["changes"]:
+            lines.append(f"• {name}：{before}  →  {after}")
+        answer = QMessageBox.question(
+            self,
+            "确认降档与联动参数变更",
+            "\n".join(lines),
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        return answer == QMessageBox.StandardButton.Yes
+
+    def _hardware_rate_edited(self, value: float) -> None:
+        new_hw = int(value)
+        old_hw = int(self.config.sample_rate_hz)
+        if new_hw == old_hw:
+            return
+        plan = plan_hardware_rate_downgrade(self.config, new_hw)
+        if plan is not None and not self._confirm_rate_downgrade(plan):
+            with QSignalBlocker(self.sample_rate):
+                self.sample_rate.set_value(old_hw)
+            return
+
+        self.config.sample_rate_hz = new_hw
+        new_grid = min(int(self.config.resampler.target_sample_rate_hz), new_hw)
+        with QSignalBlocker(self.target_sample_rate):
+            self.target_sample_rate.set_range(MIN_TARGET_SAMPLE_RATE_HZ, new_hw)
+            self.target_sample_rate.set_value(new_grid)
         self.config.resampler = replace(
             self.config.resampler,
-            enabled=self.resampling_enabled.isChecked(),
-            allow_static_upsampling=self.allow_static_upsampling.isChecked(),
-            target_sample_rate_hz=int(self.target_sample_rate.value()),
+            enabled=True,
+            allow_static_upsampling=False,
+            target_sample_rate_hz=new_grid,
+        )
+        self.analog_fh_status.setText(f"{analog_fh_for_rate(new_hw)} Hz")
+        self._reorder_mode = None
+        self._refresh_enabled()
+        self.sampling_changed.emit()
+        self.changed.emit()
+
+    def _target_rate_edited(self, value: float) -> None:
+        hw = int(self.config.sample_rate_hz)
+        new_grid = min(int(value), hw)
+        if new_grid != int(value):
+            with QSignalBlocker(self.target_sample_rate):
+                self.target_sample_rate.set_value(new_grid)
+        self.config.resampler = replace(
+            self.config.resampler,
+            enabled=True,
+            allow_static_upsampling=False,
+            target_sample_rate_hz=new_grid,
         )
         self._reorder_mode = None
         self._refresh_enabled()
@@ -263,12 +492,12 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.changed.emit()
 
     def _gap_edited(self, value: float) -> None:
-        self.config.resampler = replace(self.config.resampler, max_interp_gap_ms=value)
+        self.config.resampler = replace(self.config.resampler, max_interp_gap_ms=float(value))
         self.sampling_changed.emit()
         self.changed.emit()
 
     def _reorder_window_edited(self, value: float) -> None:
-        self.config.reorder_window_seconds = value
+        self.config.reorder_window_seconds = round(float(value), 3)
         self.reorder_window_changed.emit()
         self.changed.emit()
 
@@ -283,7 +512,8 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.link_summary.setText("连接后自动预览并保活，停止采集保持长连接。")
         self.link_status.setText("尚未建立连接。")
         self.rate.set_value("—")
-        self.drops.set_value("0", "neutral")
+        self.device_rate.set_value("未知")
+        self.drops.set_value("原始 0 点 / 标准 0 行", "neutral")
         self.ticks.set_value("0", "neutral")
         self.malformed.set_value("0", "neutral")
         self.reorder_status.setText("重排回填：待接收数据")
@@ -292,15 +522,14 @@ class BleDevicePanel(CollapsibleSectionCard):
 
     def _reset_protocol_display(self) -> None:
         self._wire_protocol = None
-        self._effective_tick_unit = None
         self._reorder_mode = None
         self._packet_seq_quality.clear()
         self._mtu_diagnostics.clear()
         self._diagnostic_connected = False
-        self.protocol_status.setText("待识别")
+        self.protocol_status.setText("待识别（V5 0x05）")
         self.mtu_status.setText("待连接")
-        for key, metric in self.protocol_metrics.items():
-            metric.set_status("—" if key == "estimated_missing_samples" else "待识别")
+        for metric in self.protocol_metrics.values():
+            metric.set_status("—")
         self._refresh_protocol_hints()
 
     def _source_changed(self) -> None:
@@ -314,14 +543,6 @@ class BleDevicePanel(CollapsibleSectionCard):
         self._set_options()
         self._refresh_enabled()
         self.source_changed.emit(self.config.source_kind)
-        self.changed.emit()
-
-    def _tick_unit_changed(self) -> None:
-        self.config.tick_unit = self.tick_unit.currentData()
-        self._effective_tick_unit = None
-        self._reorder_mode = None
-        self._refresh_enabled()
-        self.sampling_changed.emit()
         self.changed.emit()
 
     def _device_changed(self) -> None:
@@ -415,14 +636,7 @@ class BleDevicePanel(CollapsibleSectionCard):
         self._refresh_enabled()
 
     def set_locked(self, locked: bool) -> None:
-        self._locked = locked
-        for control in (
-            self.sample_rate, self.target_sample_rate, self.max_interp_gap, self.resampling_enabled,
-            self.source, self.tick_unit, self.allow_static_upsampling, self.reorder_window,
-        ):
-            control.setToolTip(self.lock_hint.text() if locked else "")
-        if not locked:
-            self.target_sample_rate.setToolTip(self.upsampling_hint.text())
+        self._locked = bool(locked)
         self.device_row.device.setToolTip(
             self.lock_hint.text() if locked else self.device_details.text()
         )
@@ -430,7 +644,7 @@ class BleDevicePanel(CollapsibleSectionCard):
         self._refresh_enabled()
 
     def set_busy(self, busy: bool) -> None:
-        self._busy = busy
+        self._busy = bool(busy)
         self.scan_dialog.set_busy(busy or self._locked or self._connected or self._maintaining)
         if busy and not self._connected:
             self.summary.set_status("正在连接／处理", "warning")
@@ -447,20 +661,13 @@ class BleDevicePanel(CollapsibleSectionCard):
         )
         sampling_editable = idle and not self._scanning
         self.source.setEnabled(source_editable)
-        self.tick_unit.setEnabled(sampling_editable)
         self.device_row.device.setEnabled(editable and is_ble)
         self.device_row.refresh.setEnabled(editable and is_ble)
         self.lock_hint.setVisible(self._locked)
         self.sample_rate.setEnabled(sampling_editable)
-        self.resampling_enabled.setEnabled(sampling_editable)
-        self.target_sample_rate.setEnabled(sampling_editable and self.config.resampler.enabled)
-        self.max_interp_gap.setEnabled(sampling_editable and self.config.resampler.enabled)
+        self.target_sample_rate.setEnabled(sampling_editable)
+        self.max_interp_gap.setEnabled(sampling_editable)
         self.reorder_window.setEnabled(sampling_editable)
-        self.allow_static_upsampling.setEnabled(sampling_editable and self.config.resampler.enabled)
-        self.upsampling_hint.setVisible(
-            self.config.resampler.enabled
-            and self.target_sample_rate.value() >= self.sample_rate.value()
-        )
         self.connect_button.setEnabled(
             idle
             and (
@@ -473,22 +680,19 @@ class BleDevicePanel(CollapsibleSectionCard):
         self._refresh_protocol_hints()
 
     def _refresh_protocol_hints(self) -> None:
-        is_v5 = self._wire_protocol == BleConstants.WIRE_PROTOCOL_V5
-        unit = "us" if is_v5 else self._effective_tick_unit or self.config.tick_unit
-        limited = (
-            self._reorder_mode == "bypassed_coarse_ms_high_rate"
-            if self._reorder_mode is not None
-            else unit == "ms" and self.config.sample_rate_hz > 1000
-        )
-        self.reorder_limit_hint.set_message(
-            "毫秒精度无法区分同毫秒多帧，已自动旁路重叠去重与延迟回填。"
-            "请切换至微秒（µs），或将硬件采样率降至 ≤ 1000 Hz。"
-            if limited else "",
+        hw = int(self.config.sample_rate_hz)
+        self.analog_fh_status.setText(f"{analog_fh_for_rate(hw)} Hz")
+        # DEC-007 high-rate bandwidth warning
+        self.high_rate_hint.set_message(
+            f"当前选择 {hw} Hz（> 1000 Hz 高档），BLE 带宽余量偏紧，"
+            "请先在预览中确认到达率稳定后再正式采集。"
+            if hw > 1000
+            else "",
             tone="warning",
         )
         self.protocol_rate_hint.set_message(
-            "当前采样率低于 100 Hz，存在相邻样本时间差偏大风险。"
-            if self.config.sample_rate_hz < 100 and not is_v5
+            "当前采样率低于 250 Hz，不在 V5 标准固件档位（250/500/1000/1200/2000 Hz）内。"
+            if hw < 250 and self.config.source_kind == "ble"
             else "",
             tone="warning",
         )
@@ -501,7 +705,7 @@ class BleDevicePanel(CollapsibleSectionCard):
                 "不适用（Mock）" if self.config.source_kind == "mock" else "待连接",
             )
         elif not required:
-            detail = "等待协议需求" if self._wire_protocol is None else "按实际通知长度"
+            detail = "等待协议需求" if self._wire_protocol is None else "V5 至少需要 ATT MTU ≥ 55"
             self.mtu_status.setText(f"协商 {mtu or '未知'}\n{detail}")
         else:
             state = "满足" if sufficient is True else "不足" if sufficient is False else "尚未确认"
@@ -509,7 +713,9 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.mtu_hint.set_message(
             f"当前协议需要 ATT MTU ≥ {required}，已协商 {mtu}，不足以容纳完整通知。"
             "请检查设备与蓝牙链路的 MTU 协商。"
-            if connected_ble and required and mtu and sufficient is False else "", tone="warning",
+            if connected_ble and required and mtu and sufficient is False
+            else "",
+            tone="warning",
         )
 
     def update_status(
@@ -543,11 +749,11 @@ class BleDevicePanel(CollapsibleSectionCard):
         if session_active:
             summary_text = "采集中"
         elif preview_active:
-            summary_text = "预览中"
+            summary_text = "预览就绪" if payload.get("first_packet_received", True) else "等待首包"
         elif streaming:
             summary_text = "采集中"
         elif self.connection_ready:
-            summary_text = "连接就绪"
+            summary_text = "配置已生效"
         elif self._busy:
             summary_text = "正在连接"
         else:
@@ -561,22 +767,27 @@ class BleDevicePanel(CollapsibleSectionCard):
                 "idle": "未连接",
                 "connecting": "正在连接",
                 "reconnecting": "正在重连",
-                "connected_phase1": "连接就绪",
-                "streaming": "预览中" if preview_active else "采集中",
+                "read_fad0": "已读 FAD0 能力",
+                "subscribed": "已订阅控制/数据",
+                "configured": "配置已回读生效",
+                "connected_phase1": "配置已回读生效",
+                "waiting_first_packet": "等待首包",
+                "streaming": "预览就绪（有数据）" if preview_active else "采集中",
                 "starting_phase2": "正在开流",
                 "disconnecting": "正在断开",
             }.get(link.get("phase"), link.get("phase", ""))
-            if (link.get("unexpected_disconnect_count") and not self._connected
-                    and self._maintaining):
+            if (
+                link.get("unexpected_disconnect_count")
+                and not self._connected
+                and self._maintaining
+            ):
                 phase = "连接中断／等待恢复"
             mtu = link.get("negotiated_mtu") or "未知"
             self.link_summary.setText(f"状态：{phase} · MTU {mtu}")
             self.link_status.setText(
-                f"{phase} · 保活发送 {link.get('cmd4_heartbeat_sent_count', 0)} / "
-                f"应答 {link.get('heartbeat_ack_count', 0)} / "
-                f"缺应答 {link.get('heartbeat_ack_timeout_count', 0)}\n"
+                f"{phase} · MTU {mtu} · "
                 f"重连 {link.get('reconnect_success_count', 0)} / "
-                f"{link.get('reconnect_attempt_count', 0)} · MTU {mtu}"
+                f"{link.get('reconnect_attempt_count', 0)}"
             )
         elif self._connected and preview_active:
             self.link_summary.setText("状态：Mock 实时预览中")
@@ -595,26 +806,36 @@ class BleDevicePanel(CollapsibleSectionCard):
         self._refresh_enabled()
 
     def update_quality(self, payload: dict) -> None:
-        """Apply accepted telemetry without changing device/connection state.
-
-        EMG_QUALITY omits wire diagnostics and accounting. Keep those readings until
-        a complete heartbeat arrives; absence is not a new zero measurement.
-        """
+        """Apply accepted telemetry without changing device/connection state."""
         if payload.get("source_kind", self.config.source_kind) != self.config.source_kind:
             return
         quality = payload.get("quality_metrics") or {}
         if "effective_hz" in quality:
-            self.rate.set_value(f'{quality["effective_hz"]:.0f} Hz')
+            self.rate.set_value(f"{float(quality['effective_hz']):.0f} Hz")
+        resampling = payload.get("resampling_quality") or {}
+        dev_rates = resampling.get("device_window_rates") or {}
+        dev_hz = dev_rates.get("mean_hz")
+        if dev_hz is None:
+            dev_hz = quality.get("device_scan_rate_hz")
+        self.device_rate.set_value(
+            f"{float(dev_hz):.1f} Hz" if dev_hz is not None else "未知"
+        )
         for key, badge in (
-            ("non_positive_tick_count", self.ticks), ("malformed_packets", self.malformed),
+            ("non_positive_tick_count", self.ticks),
+            ("malformed_packets", self.malformed),
         ):
             if key in quality:
                 value = quality[key]
                 badge.set_value(str(value), "warning" if value else "neutral")
-        accounting = payload.get("sample_accounting") or {}
-        if "drop_overflow" in accounting:
-            drops = accounting["drop_overflow"]
-            self.drops.set_value(str(drops), "warning" if drops else "neutral")
+        sample_acc = payload.get("sample_accounting") or {}
+        std_acc = payload.get("standardized_accounting") or {}
+        if "drop_overflow" in sample_acc or "drop_overflow" in std_acc:
+            raw_drops = int(sample_acc.get("drop_overflow", 0) or 0)
+            std_drops = int(std_acc.get("drop_overflow", 0) or 0)
+            self.drops.set_value(
+                f"原始 {raw_drops} 点 / 标准 {std_drops} 行",
+                "warning" if (raw_drops or std_drops) else "neutral",
+            )
         reorder = payload.get("reorder_quality") or {}
         self._update_protocol_quality(payload, reorder)
         for key, badge in self.reorder_metrics.items():
@@ -623,78 +844,71 @@ class BleDevicePanel(CollapsibleSectionCard):
             value = reorder[key]
             text = f"{value:.1f} ms" if key == "max_backfill_lateness_ms" else str(value)
             anomalous = key in (
-                "late_dropped_count", "buffer_overflow_evicted_count",
+                "late_dropped_count",
+                "buffer_overflow_evicted_count",
                 "future_outlier_dropped_count",
             )
             badge.set_status(text, "warning" if anomalous and value else "neutral")
         if "reorder_mode" in reorder:
             mode = {
-                "active": "时间窗回填",
-                "zero_delay_dedup": "零等待 · 轻量去重",
-                "bypassed_coarse_ms_high_rate": "毫秒高频受限 · 已旁路",
+                "active": "仅缺槽限时回填（连续直通）",
+                "zero_delay_dedup": "零等待 · 按槽去重",
             }.get(reorder["reorder_mode"], reorder["reorder_mode"])
             self.reorder_status.setText(
-                f"{mode} · 窗口 {reorder.get('reorder_window_seconds', 0):.1f} s\n"
-                f"缓冲 {reorder.get('pending_samples', 0)} / "
-                f"{reorder.get('buffer_capacity_samples', 0)} 帧"
+                f"{mode} · 窗口 {float(reorder.get('reorder_window_seconds', 0)):.2f} s\n"
+                f"待补缓冲 {reorder.get('pending_samples', 0)} / "
+                f"{reorder.get('buffer_capacity_samples', 0)} 样本"
             )
         self._refresh_protocol_hints()
 
     def _update_protocol_quality(self, payload: dict, reorder: dict) -> None:
-        # Only called with accepted telemetry. Never infer a protocol from an ungated
-        # heartbeat's link snapshot or persist the auto-detected unit into config.
         if "wire_protocol" in reorder and reorder["wire_protocol"] != self._wire_protocol:
             self._reset_protocol_display()
             self._wire_protocol = reorder["wire_protocol"]
-        if "effective_tick_unit" in reorder:
-            self._effective_tick_unit = reorder["effective_tick_unit"]
         if "reorder_mode" in reorder:
             self._reorder_mode = reorder["reorder_mode"]
         protocol = self._wire_protocol
-        self.protocol_status.setText({
-            BleConstants.WIRE_PROTOCOL_V2: "0x02（旧格式）",
-            BleConstants.WIRE_PROTOCOL_V3:
-                f"0x03（{BleConstants.FAD3_V3_PACKET_BYTES} B）· 已自动锁定 µs",
-            BleConstants.WIRE_PROTOCOL_V4:
-                f"0x04（{BleConstants.FAD3_V4_PACKET_BYTES} B）· 已自动锁定 µs",
-        }.get(protocol, "待识别"))
+        self.protocol_status.setText(
+            f"0x05（V5 {BleConstants.FAD3_HDR_LEN} B 头 · µs 槽直通）"
+            if protocol == BleConstants.WIRE_PROTOCOL_V5
+            else "待识别（V5 0x05）"
+        )
         self._packet_seq_quality.update(reorder.get("packet_seq_quality") or {})
         packet = self._packet_seq_quality
-        for key in ("confirmed_missing_packets", "duplicate_packets_count",
-                    "recovered_out_of_order_packets"):
+        for key in (
+            "confirmed_missing_packets",
+            "duplicate_packets_count",
+            "recovered_out_of_order_packets",
+        ):
             value = packet.get(key)
-            if protocol != BleConstants.WIRE_PROTOCOL_V3:
-                text, tone = ("不适用" if protocol else "待识别"), "neutral"
-            elif packet.get("tracking_complete") is False:
-                text, tone = "跟踪不完整", "warning"
-            elif value is None:
+            if value is None:
                 text, tone = "待统计", "neutral"
             else:
                 text = str(value)
                 tone = "warning" if key == "confirmed_missing_packets" and value else "neutral"
             self.protocol_metrics[key].set_status(text, tone)
-        self.protocol_metrics["confirmed_missing_packets"].setToolTip(
-            "跟踪不完整，无法精确统计；跟踪溢出次数："
-            f"{packet.get('tracking_overflow_count', 0)}"
-            if (protocol == BleConstants.WIRE_PROTOCOL_V3
-                and packet.get("tracking_complete") is False)
-            else "仅 0x03 支持：重排窗口关闭或停采排空后确认；待结算缺口不计入。"
-        )
-        wrap = self.protocol_metrics["wrap24_rollover_count"]
-        if protocol != BleConstants.WIRE_PROTOCOL_V4:
-            wrap.set_status("不适用" if protocol else "待识别")
-        elif "wrap24_rollover_count" in reorder:
-            wrap.set_status(str(reorder["wrap24_rollover_count"]))
+        if "confirmed_missing_slots" in reorder:
+            miss_slots = int(reorder["confirmed_missing_slots"] or 0)
+            self.protocol_metrics["confirmed_missing_slots"].set_status(
+                str(miss_slots), "warning" if miss_slots else "neutral",
+            )
+        if "slot_value_conflicts" in reorder:
+            conflicts = int(reorder["slot_value_conflicts"] or 0)
+            self.protocol_metrics["slot_value_conflicts"].set_status(
+                str(conflicts), "warning" if conflicts else "neutral",
+            )
         quality = payload.get("quality_metrics") or {}
-        if "estimated_missing_samples" in quality:
-            missing = quality["estimated_missing_samples"]
+        if "tick_jump_count" in quality or "estimated_missing_samples" in quality:
+            anom = int(quality.get("tick_jump_count", 0) or 0)
             self.protocol_metrics["estimated_missing_samples"].set_status(
-                str(missing), "warning" if missing else "neutral",
+                str(anom), "warning" if anom else "neutral",
             )
         link = payload.get("ble_link_diagnostics") or {}
         if "is_connected" in payload:
             self._diagnostic_connected = bool(payload["is_connected"])
-        # An explicit None means unknown on the new link; an absent field is sparse.
         for key in ("required_att_mtu", "negotiated_mtu", "mtu_sufficient"):
             if key in link:
                 self._mtu_diagnostics[key] = link[key]
+
+
+__all__ = ["BleDevicePanel", "analog_fh_for_rate", "plan_hardware_rate_downgrade"]

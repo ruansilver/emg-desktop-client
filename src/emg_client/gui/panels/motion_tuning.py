@@ -1,4 +1,4 @@
-"""Editable motion parameters, explicit runtime apply, and explicit default persistence."""
+"""Editable motion parameters, explicit runtime apply, default persistence, and 500 ms help."""
 
 from __future__ import annotations
 
@@ -14,7 +14,7 @@ from PySide6.QtWidgets import (
 )
 
 from emg_client.config.models import DiscreteCollectionConfig
-from emg_client.gui.components import CollapsibleSectionCard, StatusPill
+from emg_client.gui.components import CollapsibleSectionCard, HoverHelpManager, StatusPill
 from emg_client.gui.panels.controls import combo
 
 
@@ -25,6 +25,7 @@ class MotionTuningPanel(CollapsibleSectionCard):
     def __init__(self, config: DiscreteCollectionConfig) -> None:
         super().__init__("动作检测 · 实时调参", expanded=True)
         self._config = config
+        self.hover_help = HoverHelpManager(self)
         self.mode = combo(
             "检测方式",
             (("手指／手腕动作", "finger_wrist"), ("整手平移", "whole_hand")),
@@ -95,7 +96,7 @@ class MotionTuningPanel(CollapsibleSectionCard):
 
         note = QLabel(
             "采集中点击“应用参数”即时生效并重置未完成窗口（已确认动作保留）；"
-            "“保存为默认值”独立写入本地配置。"
+            "若动作开始后到窗口截止仍未停稳，截断记录仅留审计旁表（events_timing.csv），不混入普通训练主表（events.csv）。"
         )
         note.setProperty("role", "caption")
         note.setWordWrap(True)
@@ -116,12 +117,98 @@ class MotionTuningPanel(CollapsibleSectionCard):
         self.status.setWordWrap(True)
         self.body_layout.addWidget(self.status)
 
+        self._register_hover_help()
         self.apply_button.clicked.connect(lambda: self._submit(self.apply_requested))
         self.save_button.clicked.connect(lambda: self._submit(self.save_requested))
         self.mode.currentIndexChanged.connect(self._mode_or_value_edited)
         for control in self.controls.values():
             control.valueChanged.connect(self._edited)
         self._sync_mode_rows()
+
+    def _register_hover_help(self) -> None:
+        truncation_note = (
+            "若动作开始后至窗口截止仍未停稳，将记为截断试次（timeout_truncated），"
+            "仅保留在审计旁表 events_timing.csv，不会进入普通训练主表 events.csv（DEC-028）。"
+        )
+        primary_help = {
+            "finger_motion_on": (
+                "手指/手腕相对运动开始阈值（m/s）。调低更灵敏但易受抖动误触发，"
+                f"调高可防微动但会推迟起点判定。{truncation_note}",
+                lambda: self._dynamic_threshold_help(
+                    "finger_motion_on", "finger_motion_off", "m/s"
+                ),
+            ),
+            "finger_motion_off": (
+                "手指/手腕运动停稳结束阈值（m/s），须严格低于开始阈值以形成滞回、"
+                f"防止动作中误判结束。{truncation_note}",
+                lambda: self._dynamic_threshold_help(
+                    "finger_motion_on", "finger_motion_off", "m/s"
+                ),
+            ),
+            "image_motion_on": (
+                "整手平移开始阈值（图像/s）。调低提升启动灵敏度，"
+                f"调高抑制小幅晃动误触发。{truncation_note}",
+                lambda: self._dynamic_threshold_help(
+                    "image_motion_on", "image_motion_off", "图像/s"
+                ),
+            ),
+            "image_motion_off": (
+                f"整手平移停稳结束阈值（图像/s），须严格低于整手开始阈值。{truncation_note}",
+                lambda: self._dynamic_threshold_help(
+                    "image_motion_on", "image_motion_off", "图像/s"
+                ),
+            ),
+        }
+        for key, (text, dyn) in primary_help.items():
+            self.hover_help.register(
+                self.controls[key], text, dyn, form=self._primary_form,
+            )
+
+        advanced_help = {
+            "min_motion_duration_ms": (
+                "速度持续超过开始阈值的最短确认时长（ms）。调大可滤除瞬时毛刺但会增加动作起点检出滞后。",
+                self._dynamic_mode_help,
+            ),
+            "min_still_duration_ms": (
+                "速度持续低于停稳阈值的最短确认时长（ms）。调大避免短暂减速误判完成，但过大可能导致窗口截止仍未停稳而被截断仅留审计旁表。",
+                self._dynamic_mode_help,
+            ),
+            "motion_ema_tau_s": (
+                "速度指数移动平均平滑时间常数（s）。值越大速度曲线越平滑抗噪，但启停边界滞后也越明显。",
+                self._dynamic_mode_help,
+            ),
+            "max_tracking_gap_ms": (
+                "手部短暂遮挡或丢失跟踪的最大容忍间隔（ms）。超过此间隔即判定跟踪中断并重置当前动作检测。",
+                self._dynamic_mode_help,
+            ),
+            "finger_z_weight": (
+                "手指/手腕模式中沿相机深度（Z 轴）位移变化的速度权重。调低可抑制单目深度估计抖动。",
+                self._dynamic_mode_help,
+            ),
+            "image_z_weight": (
+                "整手平移模式中手部画面尺度变化的速度权重。调低可减少前后微移带来的速度波动。",
+                self._dynamic_mode_help,
+            ),
+        }
+        for key, (text, dyn) in advanced_help.items():
+            self.hover_help.register(
+                self.controls[key], text, dyn, form=self._advanced_form,
+            )
+
+    def _dynamic_mode_help(self) -> str:
+        is_whole = self.mode.currentData() == "whole_hand"
+        mode = "整手平移（图像/s）" if is_whole else "手指／手腕（m/s）"
+        return f"当前检测方式：{mode}；修改后须点击“应用参数”才会在运行期生效。"
+
+    def _dynamic_threshold_help(self, on_key: str, off_key: str, unit: str) -> str:
+        on_val = self.controls[on_key].value()
+        off_val = self.controls[off_key].value()
+        if off_val >= on_val:
+            return (
+                f"无效滞回：停稳阈值（{off_val:.3f} {unit}）"
+                f"必须严格小于开始阈值（{on_val:.3f} {unit}）。"
+            )
+        return f"当前滞回区间：停稳 {off_val:.3f} < 开始 {on_val:.3f} {unit}。"
 
     def _make_spin(
         self,
@@ -203,10 +290,12 @@ class MotionTuningPanel(CollapsibleSectionCard):
             tone = "warning"
         self.state_badge.set_status(state, tone)
         mode = "整手" if data["motion_mode"] == "whole_hand" else "手指／手腕"
+        raw_unit = str(data.get("metric_unit", "m/s"))
+        unit = "图像/s" if raw_unit == "image/s" else raw_unit
         self.feedback.setText(
             f"当前生效 #{data['config_revision']} · {mode} · {state}\n"
             f"原始 {sample['raw_velocity_m_s']:.3f} / 平滑 "
-            f"{sample['smoothed_velocity_m_s']:.3f} {data['metric_unit']}\n"
+            f"{sample['smoothed_velocity_m_s']:.3f} {unit}\n"
             f"开始 {data['threshold_on']:.3f} / 停稳 {data['threshold_off']:.3f} · "
             f"已完成 {data['completed_count']} 次"
         )

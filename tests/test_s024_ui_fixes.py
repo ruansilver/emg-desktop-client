@@ -258,7 +258,10 @@ def test_duplicate_ui_entries_removed_and_all_capabilities_remain_reachable(
     assert not hasattr(workbench, "live_phase_pill")
     assert not hasattr(workbench, "live_hw_label")
 
-    # Switching to discrete hides continuous motion progress bar immediately
+    # MON-09: motion progress bar stays hidden while motion detection is inactive,
+    # appears when continuous motion feedback is active, and hides in discrete mode.
+    assert workbench.live_motion_bar.isHidden()
+    workbench.set_motion_feedback_active(True)
     assert not workbench.live_motion_bar.isHidden()
     workbench.task_panel.mode.setCurrentIndex(workbench.task_panel.mode.findData("discrete"))
     qapp.processEvents()
@@ -267,10 +270,10 @@ def test_duplicate_ui_entries_removed_and_all_capabilities_remain_reachable(
     qapp.processEvents()
     assert not workbench.live_motion_bar.isHidden()
 
-    # Header telemetry badges open the single authoritative drawer sections
+    # Header telemetry badges open authoritative drawer sections (MON-12: emg_badge -> ble diag).
     for badge, panel in (
         (workbench.source_badge, workbench.ble_panel),
-        (workbench.emg_badge, workbench.processing_panel),
+        (workbench.emg_badge, workbench.ble_panel),
         (workbench.vision_badge, workbench.camera_panel),
     ):
         assert isinstance(badge, (StatusPill, MetricBadge))
@@ -278,6 +281,7 @@ def test_duplicate_ui_entries_removed_and_all_capabilities_remain_reachable(
         qapp.processEvents()
         assert workbench.drawer.isVisible()
         assert panel.expanded
+    assert workbench.ble_panel.diagnostics_section.expanded
 
     # Task & motion remain reachable through drawer tabs & readiness CTA
     workbench.open_drawer_section("task")

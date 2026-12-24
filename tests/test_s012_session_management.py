@@ -42,7 +42,10 @@ def _bundle(root: Path, session_id: str = "session-1") -> Path:
             "quality.json",
             json.dumps(
                 {
-                    "source_kind": "mock",
+                    "source_kind": "ble",
+                    "emg_source_kind": "ble",
+                    "vision_source_kind": "opencv",
+                    "tail_integrity": "verified",
                     "emg_quality_metrics": {"quality_state": "TRACKED"},
                 }
             ),

@@ -68,10 +68,7 @@ def test_s011_workbench_mode_matrix_hot_reload_and_clean_shutdown(tmp_path: Path
         _wait(task.start_button.isEnabled)
         _wait(lambda: window.ble_panel.connect_button.text() == "断开")
 
-        # Continuous session, including a live preprocessing update.
-        task.mode.setCurrentIndex(task.mode.findData("continuous"))
-        task.start_button.click()
-        _wait(task.stop_button.isEnabled)
+        # Preview preprocessing hot-update (DEC-013 locks preprocessing during active recording).
         processing = window.processing_panel
         processing.rectify.setCurrentIndex(processing.rectify.findData("rms"))
         _wait(
@@ -85,6 +82,12 @@ def test_s011_workbench_mode_matrix_hot_reload_and_clean_shutdown(tmp_path: Path
                 for status in observed
             )
         )
+
+        # Continuous session with preprocessing locked during recording.
+        task.mode.setCurrentIndex(task.mode.findData("continuous"))
+        task.start_button.click()
+        _wait(task.stop_button.isEnabled)
+        assert not processing.rectify.isEnabled()
         QTest.qWait(250)
         task.stop_button.click()
         _wait(lambda: len(_bundle_paths(tmp_path / "sessions")) == 1)

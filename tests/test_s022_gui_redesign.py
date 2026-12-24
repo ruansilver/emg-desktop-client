@@ -123,7 +123,10 @@ def _bundle(root: Path, sid: str, mode: str = "continuous") -> Path:
             "quality.json",
             json.dumps(
                 {
-                    "source_kind": "mock",
+                    "source_kind": "ble",
+                    "emg_source_kind": "ble",
+                    "vision_source_kind": "opencv",
+                    "tail_integrity": "verified",
                     "emg_quality_metrics": {"quality_state": "TRACKED"},
                 }
             ),

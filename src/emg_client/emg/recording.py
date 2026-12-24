@@ -335,7 +335,9 @@ class EmgRecordingStream:
         self.device_rates = DeviceWindowRates(
             self.rate.target_sample_rate_hz, emg.rate_window_seconds,
         )
-        self.quality = ResamplingQualityAccumulator()
+        self.quality = ResamplingQualityAccumulator(
+            target_sample_rate_hz=self.resampler.target_sample_rate_hz,
+        )
         self._rate_epoch: int | None = None
         self._gap_last_s: float | None = None
         self._conflict_intervals: list[RawQualityInterval] = []
@@ -434,6 +436,38 @@ class EmgRecordingStream:
             )
             start = stop
 
+    def _stable_live_fields(self) -> dict[str, Any]:
+        target_fs = float(self.resampler.target_sample_rate_hz)
+        std_rows = self.quality.standardized_samples_written
+        elapsed_std_s = std_rows / target_fs if target_fs > 0.0 else 0.0
+        expected_warmup_s = (
+            float(self.pipeline.config.warmup_sample_count(segmented=True)) / target_fs
+            if target_fs > 0.0
+            else 0.0
+        )
+        stable_s = self.quality.stable_usable_seconds
+        has_proc = self.pipeline.has_active_preprocessing
+        repeated_warmup = bool(
+            has_proc
+            and expected_warmup_s > 0.0
+            and elapsed_std_s >= expected_warmup_s + 0.25
+            and stable_s <= 0.0
+            and (
+                self.quality.warmup_episode_count >= 2
+                or self.quality.last_row_warming_up
+            )
+        )
+        return {
+            "preprocessing_enabled": has_proc,
+            "stable_usable_seconds": stable_s,
+            "expected_warmup_seconds": expected_warmup_s,
+            "warmup_episode_count": self.quality.warmup_episode_count,
+            "is_currently_warming_up": self.quality.last_row_warming_up,
+            "repeated_warmup_no_stable": repeated_warmup,
+            "max_single_gap_ms": self.resampler._quality.max_single_gap_ms,
+            "dropout_total_duration_s": self.resampler._quality.dropout_total_duration_s,
+        }
+
     def quality_snapshot(self) -> dict[str, Any]:
         snapshot = self.resampler.quality_snapshot()
         final = self.quality.snapshot()
@@ -448,6 +482,7 @@ class EmgRecordingStream:
             **snapshot,
             **self.rate.snapshot(),
             **self.anomalies.snapshot(),
+            **self._stable_live_fields(),
             "slot_value_conflict_intervals": self._slot_value_conflict_intervals,
             "output_unit": self.pipeline.output_unit,
             "voltage_scale_to_v": self.pipeline.voltage_scale_to_v,
@@ -462,10 +497,12 @@ class EmgRecordingStream:
             "target_sample_rate_hz": self.resampler.target_sample_rate_hz,
             "rate_window_seconds": self.rate.window_seconds,
             "instant_rate_hz": arrival_rate,
+            "raw_samples_received": self.resampler._quality.raw_samples_received,
             "standardized_samples_written": self.quality.standardized_samples_written,
             "sample_status_ratios": self.quality.snapshot()["sample_status_ratios"],
             "output_unit": self.pipeline.output_unit,
             "signal_stage": self.pipeline.signal_stage,
             "adc_rail_hit_samples": self.anomalies.adc_rail_hit_samples,
             "all_channel_rail_runs": self.anomalies.all_channel_rail_runs,
+            **self._stable_live_fields(),
         }

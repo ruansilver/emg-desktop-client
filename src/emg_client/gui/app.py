@@ -416,7 +416,11 @@ class EmgMainWindow(QMainWindow):
         self.ble_panel = BleDevicePanel(self.config.emg)
         self.processing_panel = EmgProcessingPanel(self.config.emg)
         self.camera_panel = CameraVisionPanel(self.config.vision)
-        self.task_panel = CollectionTaskPanel(self.config.discrete)
+        self.task_panel = CollectionTaskPanel(
+            self.config.discrete,
+            collection_mode=self.config.collection_mode,
+            emg_only_auto_resume=self.config.emg_only_auto_resume_on_disconnect,
+        )
         self.cloud_client = AuthClient(
             self.config.cloud.base_url,
             device_label=self.config.cloud.device_label,
@@ -447,6 +451,12 @@ class EmgMainWindow(QMainWindow):
         self.notice = self.notice_banner.label
         layout.addWidget(self.notice_banner)
 
+        # Persistent disconnect warning banner for emg_only auto-resume (DEC-024/026).
+        self.disconnect_banner = ActionBanner(self)
+        self.disconnect_banner.setObjectName("disconnectWarningBanner")
+        self.disconnect_banner.dismiss_button.hide()
+        layout.addWidget(self.disconnect_banner)
+
         self.workbench_page = self._make_workbench()
         self.pages.addWidget(self.workbench_page)
 
@@ -475,6 +485,9 @@ class EmgMainWindow(QMainWindow):
 
         self.apply_theme(self.config.gui.theme)
         self._toggle_drawer(False)
+        self.task_panel.mode_changed.connect(self._on_collection_mode_changed)
+        self.task_panel.emg_only_auto_resume.toggled.connect(self._on_emg_only_auto_resume_toggled)
+        self._apply_collection_mode_layout(self.config.collection_mode)
         _LOG.info("Workbench shell constructed in %.1f ms", (
             time.perf_counter() - startup_started
         ) * 1000)
@@ -605,11 +618,51 @@ class EmgMainWindow(QMainWindow):
 
     @property
     def camera_display_visible(self) -> bool:
-        return self.pages.currentIndex() == 0 and self._focus_target != "emg"
+        return (
+            self.pages.currentIndex() == 0
+            and self._focus_target != "emg"
+            and self.config.collection_mode != "emg_only"
+        )
+
+    def _on_emg_only_auto_resume_toggled(self, checked: bool) -> None:
+        self.config.emg_only_auto_resume_on_disconnect = bool(
+            checked and self.config.collection_mode == "emg_only"
+        )
+
+    def _on_collection_mode_changed(self, mode: str) -> None:
+        self.config.collection_mode = mode
+        if mode != "emg_only":
+            self.config.emg_only_auto_resume_on_disconnect = False
+        else:
+            self.config.emg_only_auto_resume_on_disconnect = bool(
+                self.task_panel.emg_only_auto_resume.isChecked()
+            )
+        self._apply_collection_mode_layout(mode)
+
+    def _apply_collection_mode_layout(self, mode: str) -> None:
+        is_emg_only = mode == "emg_only"
+        if is_emg_only:
+            self.camera_pane.hide()
+            self.waveform_pane.show()
+            self.emg_focus_button.hide()
+        else:
+            self.emg_focus_button.show()
+            self._set_focus_mode(self._focus_target)
+        self.vision_badge.setVisible(not is_emg_only)
+        for key in ("camera", "motion"):
+            if key in self._drawer_tabs:
+                self._drawer_tabs[key].setVisible(not is_emg_only)
+            if key in self._drawer_sections:
+                self._drawer_sections[key].setVisible(not is_emg_only)
+        self.camera_display_visibility_changed.emit(self.camera_display_visible)
+
+    def set_disconnect_warning(self, text: str) -> None:
+        """Show or clear the persistent disconnect warning banner (DEC-024/026)."""
+        self.disconnect_banner.set_message(text, tone="danger")
 
     def _has_active_emg_preprocessing(self) -> bool:
         emg = self.config.emg
-        notch_on = bool(emg.enable_notch and emg.notch_mode != "none")
+        notch_on = (emg.notch_strategy or ("comb" if emg.enable_notch else "none")) != "none"
         rectify_on = bool(
             emg.enable_rectify or (emg.rectify_mode and emg.rectify_mode != "none")
         )
@@ -658,11 +711,8 @@ class EmgMainWindow(QMainWindow):
         self.changed.emit()
 
     def _refresh_filter_warning(self) -> None:
-        emg = self.config.emg
-        self.filter_warning.setVisible(
-            not emg.resampler.enabled
-            and (emg.enable_bandpass or self.processing_panel.notch.currentData() != "none")
-        )
+        # Formal 1.2.1 removes passthrough; keep attribute hidden for compatibility.
+        self.filter_warning.setVisible(False)
 
     def _make_header(self) -> QFrame:
         header = QFrame()
@@ -692,13 +742,13 @@ class EmgMainWindow(QMainWindow):
         self.source_badge.set_clickable(True, "点击打开 EMG 设备设置")
         self.source_badge.clicked.connect(lambda: self.open_drawer_section("ble"))
         self.set_source_badge()
-        self.emg_badge = MetricBadge("EMG")
-        self.emg_badge.set_clickable(True, "点击打开 EMG 预处理设置")
-        self.emg_badge.clicked.connect(lambda: self.open_drawer_section("processing"))
+        self.emg_badge = MetricBadge("EMG 到达率")
+        self.emg_badge.set_clickable(True, "点击定位至设备与链路诊断区域")
+        self.emg_badge.clicked.connect(self.open_emg_diagnostics)
         self.vision_badge = MetricBadge("相机")
         self.vision_badge.set_clickable(True, "点击打开摄像头与视觉设置")
         self.vision_badge.clicked.connect(lambda: self.open_drawer_section("camera"))
-        self.drop_badge = MetricBadge("丢包")
+        self.drop_badge = MetricBadge("写队列丢样")
         self.drop_badge.hide()
 
         self.drawer_button = QPushButton("展开参数")
@@ -811,7 +861,8 @@ class EmgMainWindow(QMainWindow):
         cam_hdr_layout.setSpacing(8)
         cam_hdr_layout.addWidget(_label("摄像头监视", "monitorTitle"))
         self.camera_res_label = _label(
-            f"{self.config.vision.width}×{self.config.vision.height} · 预览", "muted"
+            f"采集 {self.config.vision.width}×{self.config.vision.height} · 预览 待首帧 · 预览",
+            "muted",
         )
         cam_hdr_layout.addWidget(self.camera_res_label)
         cam_hdr_layout.addStretch(1)
@@ -853,13 +904,20 @@ class EmgMainWindow(QMainWindow):
         return page
 
     def _sync_live_motion_bar_visibility(self) -> None:
-        discrete = (
-            self.task_panel.mode.currentData() == "discrete"
-            or self.camera_monitor._mode == "discrete"
-        )
-        self.live_motion_bar.setVisible(not discrete)
+        # MON-09: do not show fake 0.000 m/s speed when motion detection is inactive.
+        mode = self.task_panel.mode.currentData()
+        if mode == "discrete" or self.camera_monitor._mode == "discrete":
+            self.live_motion_bar.setVisible(False)
+        elif not getattr(self, "_motion_feedback_active", False):
+            self.live_motion_bar.setVisible(False)
+        else:
+            self.live_motion_bar.setVisible(True)
         if hasattr(self, "camera_pane"):
             self.camera_pane._update_stage_geometry()
+
+    def set_motion_feedback_active(self, active: bool) -> None:
+        self._motion_feedback_active = bool(active)
+        self._sync_live_motion_bar_visibility()
 
     def _build_live_feedback_card(self) -> QFrame:
         card = QFrame()
@@ -946,6 +1004,12 @@ class EmgMainWindow(QMainWindow):
         self._drawer_scroll.setWidget(stack)
         outer.addWidget(self._drawer_scroll, 1)
         return drawer
+
+    def open_emg_diagnostics(self) -> None:
+        """MON-12: Clicking EMG arrival badge navigates to device & link diagnostics."""
+        self.open_drawer_section("ble")
+        self.ble_panel.diagnostics_section.set_expanded(True)
+        self._drawer_scroll.ensureWidgetVisible(self.ble_panel.diagnostics_section)
 
     def open_drawer_section(self, key: str) -> None:
         if self.pages.currentIndex() != 0:
@@ -1049,9 +1113,23 @@ class EmgMainWindow(QMainWindow):
         self.apply_theme("light" if self.config.gui.theme == "dark" else "dark")
         self.changed.emit()
 
-    def _update_camera_res_label(self, width: int, height: int) -> None:
-        state_lbl = "采集中" if self.camera_monitor.camera_state == "streaming" else "预览"
-        self.camera_res_label.setText(f"{width}×{height} · {state_lbl}")
+    def _update_camera_res_label(self, width: int | None = None, height: int | None = None) -> None:
+        cap_w, cap_h = self.config.vision.width, self.config.vision.height
+        prev_dims = (
+            (int(width), int(height))
+            if width and height
+            else self.camera_monitor.preview_resolution
+        )
+        prev_text = f"{prev_dims[0]}×{prev_dims[1]}" if prev_dims else "待首帧"
+        state_lbl = {
+            "streaming": "采集中",
+            "ready": "预览中",
+            "preloading": "预加载中",
+            "waiting_frame": "等待首帧",
+            "unavailable": "不可用",
+            "error": "预览失败",
+        }.get(self.camera_monitor.camera_state, "预览")
+        self.camera_res_label.setText(f"采集 {cap_w}×{cap_h} · 预览 {prev_text} · {state_lbl}")
 
     def open_emg_zoom_dialog(self, channel: int | None = None) -> EmgZoomDialog:
         """Open or focus the standalone maximizable EMG monitor window."""

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from pathlib import Path
 
 import numpy as np
@@ -27,6 +27,8 @@ from emg_client.vision.gesture_state_machine import DiscretePhase, DiscreteUiSna
 from emg_client.vision.quality import CaptureQualityState
 
 _LANDMARK_MAX_AGE_NS = 150_000_000
+_FPS_WINDOW_NS = 1_000_000_000
+_FPS_STALL_TIMEOUT_NS = 2_000_000_000
 _SKELETON = (
     (0, 1, 2, 3, 4),
     (0, 5, 6, 7, 8),
@@ -61,6 +63,8 @@ class CameraMonitor(QWidget):
 
     aspect_changed = Signal(float)
     frame_dimensions_changed = Signal(int, int)
+    frame_painted = Signal(int, float)
+    fps_updated = Signal(float)
     mode_changed = Signal(str)
     retry_requested = Signal()
 
@@ -111,7 +115,17 @@ class CameraMonitor(QWidget):
 
         self.last_painted_seq = 0
         self.last_paint_latency_ms: float | None = None
+        self.last_painted_frame_id: int | None = None
         self.painted_frames = 0
+        self._capture_resolution: tuple[int, int] = (1920, 1080)
+        self._preview_resolution: tuple[int, int] | None = None
+        self._frame_times_ns: deque[int] = deque()
+        self._last_frame_arrival_ns: int = 0
+        self._last_emitted_fps: float = -1.0
+        self._fps_stall_timer = QTimer(self)
+        self._fps_stall_timer.setInterval(250)
+        self._fps_stall_timer.timeout.connect(self._check_fps_stall)
+        self._fps_stall_timer.start()
 
     @property
     def frame_aspect_ratio(self) -> float:
@@ -151,11 +165,42 @@ class CameraMonitor(QWidget):
 
     def set_expected_resolution(self, width: int, height: int) -> None:
         if width > 0 and height > 0:
+            self._capture_resolution = (int(width), int(height))
             aspect = width / height
             if abs(aspect - self._expected_aspect) > 1e-3:
                 self._expected_aspect = aspect
                 if self._image.isNull():
                     self.aspect_changed.emit(self._expected_aspect)
+
+    @property
+    def capture_resolution(self) -> tuple[int, int]:
+        return self._capture_resolution
+
+    @property
+    def preview_resolution(self) -> tuple[int, int] | None:
+        return self._preview_resolution
+
+    def current_fps(self, now_ns: int | None = None) -> float:
+        """MON-07: Host-monotonic rolling FPS; drops to 0.0 FPS after >2.0 s without frames."""
+        now = host_monotonic_ns() if now_ns is None else int(now_ns)
+        stalled = (now - self._last_frame_arrival_ns) > _FPS_STALL_TIMEOUT_NS
+        if self._last_frame_arrival_ns <= 0 or stalled:
+            self._frame_times_ns.clear()
+            return 0.0
+        cutoff = now - _FPS_WINDOW_NS
+        while self._frame_times_ns and self._frame_times_ns[0] < cutoff:
+            self._frame_times_ns.popleft()
+        count = len(self._frame_times_ns)
+        if count <= 1:
+            return 0.0 if stalled else float(count)
+        span_s = max(0.05, (self._frame_times_ns[-1] - self._frame_times_ns[0]) / 1e9)
+        return (count - 1) / span_s
+
+    def _check_fps_stall(self) -> None:
+        fps = self.current_fps()
+        if abs(fps - self._last_emitted_fps) >= 0.05:
+            self._last_emitted_fps = fps
+            self.fps_updated.emit(fps)
 
     def set_camera_state(self, state: str, message: str = "") -> None:
         self._camera_state = state
@@ -175,16 +220,18 @@ class CameraMonitor(QWidget):
         self._request_update()
 
     def diagnostic_summary(self) -> str:
-        if self._header is None:
+        if self._header is None or self.last_painted_frame_id is None:
             return "尚未接收帧"
         latency = (
-            f"{self.last_paint_latency_ms:.0f} ms"
+            f"{self.last_paint_latency_ms:.1f} ms"
             if self.last_paint_latency_ms is not None
             else "—"
         )
+        cap_w, cap_h = self._capture_resolution
+        prev_w, prev_h = self._preview_resolution or (self._header.width, self._header.height)
         return (
-            f"帧 #{self._header.seq_num} · {self._header.width}×{self._header.height} · "
-            f"绘制延迟 {latency}"
+            f"帧 #{self.last_painted_frame_id} · 采集 {cap_w}×{cap_h} / 预览 {prev_w}×{prev_h} · "
+            f"{self.current_fps():.1f} FPS · 采帧打戳→绘制完成预览延迟 {latency}"
         )
 
     def resizeEvent(self, event) -> None:  # noqa: N802
@@ -238,6 +285,13 @@ class CameraMonitor(QWidget):
         )
         self._pixels = pixels
         self._header = header
+        self._preview_resolution = (int(header.width), int(header.height))
+        now_ns = host_monotonic_ns()
+        self._last_frame_arrival_ns = now_ns
+        self._frame_times_ns.append(now_ns)
+        cutoff = now_ns - _FPS_WINDOW_NS
+        while self._frame_times_ns and self._frame_times_ns[0] < cutoff:
+            self._frame_times_ns.popleft()
         self._invalidate_preview_cache()
         if header.height > 0:
             self._expected_aspect = header.width / header.height
@@ -273,7 +327,12 @@ class CameraMonitor(QWidget):
         self.last_image_rect = QRectF()
         self._landmark_expiry.stop()
         self.last_painted_seq = 0
+        self.last_painted_frame_id = None
         self.last_paint_latency_ms = None
+        self._preview_resolution = None
+        self._frame_times_ns.clear()
+        self._last_frame_arrival_ns = 0
+        self._last_emitted_fps = -1.0
         self._request_update()
 
     def close_monitor(self) -> None:
@@ -384,11 +443,16 @@ class CameraMonitor(QWidget):
                 self._draw_guidance(painter, bounds, self._snapshot, now_ns)
 
         if self._header is not None and self._header.seq_num != self.last_painted_seq:
-            self.last_painted_seq = self._header.seq_num
-            self.last_paint_latency_ms = max(
+            # MON-08: compute capture-to-paint preview latency on the exact painted frame_id.
+            frame_id = int(self._header.seq_num)
+            latency_ms = max(
                 0.0, (host_monotonic_ns() - self._header.timestamp_mono_ns) / 1_000_000
             )
+            self.last_painted_seq = frame_id
+            self.last_painted_frame_id = frame_id
+            self.last_paint_latency_ms = latency_ms
             self.painted_frames += 1
+            self.frame_painted.emit(frame_id, latency_ms)
 
     def _draw_empty_state(
         self, painter: QPainter, bounds: QRectF, tokens: dict[str, str]

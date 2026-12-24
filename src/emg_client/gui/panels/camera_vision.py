@@ -1,10 +1,21 @@
-"""Camera selection, capture format, and MediaPipe settings."""
+"""Camera selection, capture format, MediaPipe settings, and 500 ms hover help."""
+
+from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import QCheckBox, QFormLayout, QPushButton
 
-from emg_client.config.models import VisionConfig
-from emg_client.gui.components import CollapsibleSectionCard, DeviceSelectorRow, LabeledSliderSpin
+from emg_client.config.models import (
+    MAX_VISION_TARGET_FPS,
+    MIN_VISION_TARGET_FPS,
+    VisionConfig,
+)
+from emg_client.gui.components import (
+    CollapsibleSectionCard,
+    DeviceSelectorRow,
+    HoverHelpManager,
+    LabeledSliderSpin,
+)
 from emg_client.gui.panels.controls import combo
 from emg_client.platform_adapters.base import CameraDeviceInfo
 
@@ -22,6 +33,8 @@ class CameraVisionPanel(CollapsibleSectionCard):
     def __init__(self, config: VisionConfig):
         super().__init__("摄像头与 MediaPipe", "待机")
         self.config = config
+        self._locked = False
+        self.hover_help = HoverHelpManager(self)
         self._devices: list[CameraDeviceInfo] = []
         self.device_row = DeviceSelectorRow("摄像头")
         sizes = [
@@ -32,7 +45,14 @@ class CameraVisionPanel(CollapsibleSectionCard):
         if dimensions not in [value for _, value in sizes]:
             sizes.append((f"{config.width} × {config.height}", dimensions))
         self.resolution = combo("分辨率", sizes, dimensions)
-        self.fps = LabeledSliderSpin("目标帧率", 30, 120, config.target_fps, suffix=" Hz")
+        # MON-09/15: unify camera frame-rate unit to FPS (15..120 FPS, default 30 FPS).
+        self.fps = LabeledSliderSpin(
+            "目标帧率",
+            MIN_VISION_TARGET_FPS,
+            MAX_VISION_TARGET_FPS,
+            config.target_fps,
+            suffix=" FPS",
+        )
         self.mjpeg = QCheckBox("优先使用 MJPEG")
         self.mjpeg.setChecked(config.prefer_mjpeg)
         self.accelerator = combo(
@@ -41,11 +61,11 @@ class CameraVisionPanel(CollapsibleSectionCard):
             config.accelerator_preference,
         )
         self.workers = LabeledSliderSpin(
-            "推理 Worker 数", 1, max(16, config.mediapipe_workers), config.mediapipe_workers
+            "离线补算推理 Worker 数", 1, max(16, config.mediapipe_workers), config.mediapipe_workers
         )
-        self.record = QCheckBox("保存本地原始视频")
+        self.record = QCheckBox("保存本地原始视频（开启才分配 192 MiB 缓冲）")
         self.record.setChecked(config.record_raw_video)
-        self.backfill = QCheckBox("采集后全帧补算")
+        self.backfill = QCheckBox("采集后全帧离线补算（默认关闭）")
         self.backfill.setChecked(config.offline_full_frame_backfill)
         self._select_devices()
         self.backfill.setEnabled(self.record.isChecked())
@@ -66,14 +86,16 @@ class CameraVisionPanel(CollapsibleSectionCard):
         self.advanced_section = CollapsibleSectionCard(
             "高级视觉与补算设置", expanded=False, subtle=True
         )
-        adv_form = QFormLayout()
-        adv_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
-        adv_form.setSpacing(8)
-        adv_form.addRow("加速策略", self.accelerator)
-        self.advanced_section.body_layout.addLayout(adv_form)
+        self._adv_form = QFormLayout()
+        self._adv_form.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        self._adv_form.setSpacing(8)
+        self._adv_form.addRow("加速策略", self.accelerator)
+        self.advanced_section.body_layout.addLayout(self._adv_form)
         for control in (self.mjpeg, self.workers, self.backfill):
             self.advanced_section.body_layout.addWidget(control)
         self.body_layout.addWidget(self.advanced_section)
+
+        self._register_hover_help()
 
         self.device_row.refresh.clicked.connect(self.scan_requested)
         self.device_row.device.currentIndexChanged.connect(self._device_changed)
@@ -83,6 +105,66 @@ class CameraVisionPanel(CollapsibleSectionCard):
             control.value_changed.connect(self._update)
         for control in (self.mjpeg, self.record, self.backfill):
             control.toggled.connect(self._update)
+
+    def _register_hover_help(self) -> None:
+        self.hover_help.register(
+            self.mjpeg,
+            "在高分辨率摄像头采集时优先请求 MJPEG 压缩流，"
+            "可显著降低 USB 带宽占用并稳住 30 FPS 实时采集。",
+            self._dynamic_lock_help,
+        )
+        self.hover_help.register(
+            self.accelerator,
+            "MediaPipe 手部关键点推理加速策略（自动 / 仅 CPU / 优先 GPU）。"
+            "日常 30 FPS 实时推理在主流桌面 CPU 上即可稳定跟上。",
+            self._dynamic_lock_help,
+            form=self._adv_form,
+        )
+        self.hover_help.register(
+            self.workers,
+            "仅用于采集结束后的离线全帧补算进程池，不影响日常 30 FPS 实时推理路径。"
+            "未启用离线补算时不会常驻额外推理进程。",
+            self._dynamic_workers_help,
+        )
+        self.hover_help.register(
+            self.record,
+            "将原始摄像头视频保存至本地 videos/ 目录（不会打入实验 ZIP）。"
+            "日常实时 MediaPipe 解算已足够，默认关闭；"
+            "仅开启本选项时才懒分配 192 MiB 视频帧缓冲（DEC-022）。",
+            self._dynamic_record_help,
+        )
+        self.hover_help.register(
+            self.backfill,
+            "仅在实时推理算力不足掉帧且已保存本地原始视频时，停采后离线补算漏检帧。"
+            "日常 30 FPS 实时推理已足够，默认关闭（DEC-022）。",
+            self._dynamic_backfill_help,
+        )
+
+    def _dynamic_lock_help(self) -> str:
+        if self._locked:
+            return "采集进行中或正在预加载摄像头，视觉参数已锁定。"
+        return ""
+
+    def _dynamic_record_help(self) -> str:
+        if self._locked:
+            return "采集进行中已锁定原始视频录制开关。"
+        if self.record.isChecked():
+            return "已开启保存本地原始视频，采集时将按需分配 192 MiB 视频缓冲并写盘。"
+        return "当前关闭，零视频缓冲占用（不分配 192 MiB）。"
+
+    def _dynamic_workers_help(self) -> str:
+        if self._locked:
+            return "采集进行中已锁定离线补算 Worker 数。"
+        if not (self.record.isChecked() and self.backfill.isChecked()):
+            return "离线全帧补算当前关闭，本参数仅在启用离线补算池时生效。"
+        return f"停采后将使用 {int(self.workers.value())} 个离线补算 Worker 补全漏检帧。"
+
+    def _dynamic_backfill_help(self) -> str:
+        if self._locked:
+            return "采集进行中已锁定离线补算开关。"
+        if not self.record.isChecked():
+            return "未勾选“保存本地原始视频”，离线全帧补算当前不可用。"
+        return ""
 
     def set_devices(self, devices: list[CameraDeviceInfo]) -> None:
         self._devices = devices
@@ -162,20 +244,29 @@ class CameraVisionPanel(CollapsibleSectionCard):
         cfg.accelerator_preference = self.accelerator.currentData()
         cfg.mediapipe_workers = int(self.workers.value())
         cfg.record_raw_video = self.record.isChecked()
-        cfg.offline_full_frame_backfill = self.backfill.isChecked()
+        if not cfg.record_raw_video and self.backfill.isChecked():
+            self.backfill.blockSignals(True)
+            self.backfill.setChecked(False)
+            self.backfill.blockSignals(False)
+        cfg.offline_full_frame_backfill = cfg.record_raw_video and self.backfill.isChecked()
         self.backfill.setEnabled(cfg.record_raw_video)
         self.changed.emit()
 
     def set_locked(self, locked: bool) -> None:
-        self.body.setEnabled(not locked)
+        self._locked = bool(locked)
+        self.body.setEnabled(not self._locked)
 
-    def update_status(self, payload: dict) -> None:
+    def update_status(self, payload: dict, *, fps_override: float | None = None) -> None:
         active = bool(payload.get("is_streaming"))
-        fps = payload.get("diagnostics", {}).get("capture_fps", 0.0)
+        fps = (
+            float(fps_override)
+            if fps_override is not None
+            else float(payload.get("diagnostics", {}).get("capture_fps", 0.0) or 0.0)
+        )
         preview = bool(payload.get("preview_enabled"))
         text = (
             f"{fps:.1f} FPS"
             if payload.get("session_active")
-            else ("预览就绪" if preview and active else "待机")
+            else (f"预览 {fps:.1f} FPS" if preview and active else "待机")
         )
         self.summary.set_status(text, "positive" if active else "neutral")

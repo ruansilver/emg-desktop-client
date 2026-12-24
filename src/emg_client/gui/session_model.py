@@ -18,9 +18,11 @@ from PySide6.QtWidgets import (
 
 from emg_client.storage.naming import format_local_datetime_minute, format_local_datetime_tooltip
 from emg_client.storage.sqlite_repo import LocalSessionRecord
+from emg_client.storage.upload_eligibility import UploadEligibility, evaluate_ledger_record_fast
 
 _UPLOAD_LABELS = {"queued": "排队中", "ingesting": "入库中", "completed": "已上传",
-                  "failed": "失败", "unuploaded": "未上传"}
+                  "failed": "失败", "unuploaded": "未上传", "local_only": "仅本地"}
+_MODE_LABELS = {"continuous": "连续", "discrete": "离散", "emg_only": "仅肌电"}
 
 
 def _paint_checkbox(painter, area, widget, state, *, enabled=True, selected=False) -> None:
@@ -112,10 +114,19 @@ class SessionTableModel(QAbstractTableModel):
     def check_visible(self, *, only_unuploaded: bool = False) -> None:
         visible = set(self._rows)
         checked = (
-            {record.session_id for record in self._records if not record.uploaded}
-            if only_unuploaded else visible
+            {
+                record.session_id
+                for record in self._records
+                if not record.uploaded and self.upload_eligibility_for(record).eligible
+            }
+            if only_unuploaded
+            else visible
         )
         self._set_checked((self._checked - visible) | checked)
+
+    @staticmethod
+    def upload_eligibility_for(record: LocalSessionRecord) -> UploadEligibility:
+        return evaluate_ledger_record_fast(record)
 
     def toggle_visible_checks(self) -> None:
         visible = set(self._rows)
@@ -242,7 +253,12 @@ class SessionTableModel(QAbstractTableModel):
 
     def _upload_data(self, record: LocalSessionRecord, role: int) -> str | int | None:
         state = self._upload_state_for(record)
-        fallback = "completed" if record.uploaded else "unuploaded"
+        eligibility = self.upload_eligibility_for(record)
+        fallback = (
+            "completed"
+            if record.uploaded
+            else ("unuploaded" if eligibility.eligible else "local_only")
+        )
         status = state.status if state else fallback
         percent = state.percent if state else None
         if role == self.UPLOAD_STATUS_ROLE:
@@ -254,8 +270,11 @@ class SessionTableModel(QAbstractTableModel):
             label = f"{prefix} {percent or 0}%"
         else:
             label = _UPLOAD_LABELS.get(status, _UPLOAD_LABELS[fallback])
-        if role == Qt.ItemDataRole.ToolTipRole and state and state.error:
-            return f"{label}\n{state.error}"
+        if role == Qt.ItemDataRole.ToolTipRole:
+            if state and state.error:
+                return f"{label}\n{state.error}"
+            if not eligibility.eligible and not record.uploaded:
+                return f"{label}\n{eligibility.reason}"
         return label
 
     def row_for_session(self, session_id: str | None) -> int:
@@ -332,7 +351,7 @@ class SessionTableModel(QAbstractTableModel):
                     return f"{record.display_name}\n会话 ID：{record.session_id}"
                 return record.display_name
             if column == self.MODE_COLUMN:
-                return "离散" if record.mode == "discrete" else "连续"
+                return _MODE_LABELS.get(record.mode, record.mode)
             if column == self.SUBJECT_COLUMN:
                 return record.subject_id or "—"
             if column == self.QUALITY_COLUMN:

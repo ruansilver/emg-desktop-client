@@ -51,30 +51,16 @@ def test_workbench_discrete_start_hot_update_and_finalize(tmp_path: Path) -> Non
         task = window.task_panel
         device = window.ble_panel
         _wait(task.start_button.isEnabled)
-        assert window.waveform_monitor.sample_rate_hz == 500
+        assert window.waveform_monitor.sample_rate_hz == 1000
+        _wait(lambda: device.connect_button.text() == "断开")
         device.sample_rate.spinbox.setValue(1500)
         device.target_sample_rate.spinbox.setValue(750)
         device.max_interp_gap.spinbox.setValue(4.5)
         assert window.waveform_monitor.sample_rate_hz == 750
-        _wait(lambda: device.connect_button.text() == "断开")
-        task.mode.setCurrentIndex(task.mode.findData("discrete"))
-        task.subject_id.setText("S009-Mock")
-        task.hand_side.setCurrentIndex(task.hand_side.findData("left"))
-        task.trial_count.setValue(3)
-        task.strategy.setCurrentIndex(task.strategy.findData("sequential"))
-        task.generate_button.click()
-        assert task.trial_list.swap_rows(0, 2)
-        task.start_button.click()
-        core = (device.sample_rate, device.target_sample_rate,
-                device.resampling_enabled, device.max_interp_gap)
-        assert all(not control.isEnabled() for control in core)
-        _wait(task.stop_button.isEnabled)
-        started = next(status for status in observed if status.source_role == ProcessRole.P2_EMG
-                       and status.event_type == StatusEventType.SESSION_STARTED)
-        assert started.payload["sample_rate_hz"] == 1500
-        assert started.payload["resampling_quality"]["target_sample_rate_hz"] == 750
-        assert started.payload["filter_epochs"][0]["config_snapshot"]["fs"] == 750
-
+        # Wait for debounced preview refresh after sampling change before sending filter update.
+        _wait(lambda: not controller._emg_sampling_timer.isActive()
+              and controller._emg_preview_request is None)
+        # 1.2.1 DEC-013: configure preprocessing in preview; locked during recording.
         processing = window.processing_panel
         assert processing.rectify.isEnabled()
         processing.rectify.setCurrentIndex(processing.rectify.findData("rms"))
@@ -86,6 +72,23 @@ def test_workbench_discrete_start_hot_update_and_finalize(tmp_path: Path) -> Non
             ) == "rms"
             for status in observed
         ))
+        task.mode.setCurrentIndex(task.mode.findData("discrete"))
+        task.subject_id.setText("S009-Mock")
+        task.hand_side.setCurrentIndex(task.hand_side.findData("left"))
+        task.trial_count.setValue(3)
+        task.strategy.setCurrentIndex(task.strategy.findData("sequential"))
+        task.generate_button.click()
+        assert task.trial_list.swap_rows(0, 2)
+        task.start_button.click()
+        core = (device.sample_rate, device.target_sample_rate,
+                device.max_interp_gap, device.reorder_window, processing.rectify)
+        assert all(not control.isEnabled() for control in core)
+        _wait(task.stop_button.isEnabled)
+        started = next(status for status in observed if status.source_role == ProcessRole.P2_EMG
+                       and status.event_type == StatusEventType.SESSION_STARTED)
+        assert started.payload["sample_rate_hz"] == 1500
+        assert started.payload["resampling_quality"]["target_sample_rate_hz"] == 750
+        assert started.payload["filter_epochs"][0]["config_snapshot"]["fs"] == 750
         _wait(lambda: bool(list((tmp_path / "sessions").glob("*.zip"))))
         _wait(task.start_button.isEnabled)
         with ZipFile(next((tmp_path / "sessions").glob("*.zip"))) as bundle:
@@ -116,16 +119,17 @@ def test_workbench_discrete_start_hot_update_and_finalize(tmp_path: Path) -> Non
         assert first_trial["gesture_name"] == "前"
 
         assert all(control.isEnabled() for control in core)
-        device.resampling_enabled.setChecked(False)
+        # Switch to 1:1 slot-direct grid (1500 Hz -> 1500 Hz) for continuous run.
+        device.target_sample_rate.spinbox.setValue(1500)
         assert window.waveform_monitor.sample_rate_hz == 1500
-        assert not window.filter_warning.isHidden()
         task.mode.setCurrentIndex(task.mode.findData("continuous"))
         window.camera_panel.record.setChecked(True)
+        window.camera_panel.backfill.setChecked(True)
         _wait(task.start_button.isEnabled)
         task.start_button.click()
         _wait(task.stop_button.isEnabled)
-        _wait(lambda: window.emg_quality.arrival_text.endswith(" Hz")
-              and "有效输出 1500 Hz" in window.emg_quality.text())
+        _wait(lambda: window.emg_quality.arrival_hz is not None
+              and "网格 1500 Hz" in window.emg_quality.text())
         assert window.emg_badge.text().endswith(window.emg_quality.arrival_text)
         _wait(lambda: any(
             status.source_role == ProcessRole.P3_VISION
@@ -134,7 +138,7 @@ def test_workbench_discrete_start_hot_update_and_finalize(tmp_path: Path) -> Non
             for status in observed if status.payload.get("video_recording")
         ))
         task.stop_button.click()
-        assert not device.resampling_enabled.isEnabled()
+        assert not device.target_sample_rate.isEnabled()
         _wait(lambda: len(list((tmp_path / "sessions").glob("*.zip"))) == 2)
         _wait(task.start_button.isEnabled)
         for artifact in (tmp_path / "sessions").glob("*.zip"):
@@ -143,7 +147,7 @@ def test_workbench_discrete_start_hot_update_and_finalize(tmp_path: Path) -> Non
                 if manifest["mode"] != "continuous":
                     continue
                 assert manifest["sample_rate_hz"] == manifest["hardware_sample_rate_hz"] == 1500
-                assert manifest["resampling"]["enabled"] is False
+                assert manifest["resampling"]["enabled"] is True
                 quality = json.loads(bundle.read("quality.json"))
                 assert quality["filter_epochs"][0]["config_snapshot"]["fs"] == 1500
                 assert quality["offline_backfill_applied"]
@@ -154,12 +158,12 @@ def test_workbench_discrete_start_hot_update_and_finalize(tmp_path: Path) -> Non
             raise AssertionError("Continuous session bundle was not written")
         _wait(lambda: AppConfig.load_json(tmp_path / "settings.json").vision.record_raw_video)
         saved = AppConfig.load_json(tmp_path / "settings.json").emg
-        assert saved.rectify_mode == "rms" and not saved.resampler.enabled
-        assert saved.resampler.target_sample_rate_hz == 750
+        assert saved.rectify_mode == "rms" and saved.resampler.enabled
+        assert saved.resampler.target_sample_rate_hz == 1500
         assert saved.resampler.max_interp_gap_ms == 4.5
         _wait(
             lambda: window.emg_quality.is_preview
-            and window.emg_quality.arrival_text.endswith(" Hz")
+            and window.emg_quality.arrival_hz is not None
         )
         device.connect_button.click()
         _wait(lambda: device.connect_button.text() == "连接")

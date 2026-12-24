@@ -15,8 +15,12 @@ from emg_client.cloud.upload_worker import (
 )
 from emg_client.config.models import AppConfig
 from emg_client.gui.task_coordinator import TaskCoordinator, TaskMailbox
-from emg_client.storage.garbage_collector import StorageGarbageCollector
+from emg_client.storage.garbage_collector import StorageGarbageCollector, UnpackedSessionInfo
 from emg_client.storage.sqlite_repo import SessionLedger
+from emg_client.storage.upload_eligibility import (
+    evaluate_ledger_record_fast,
+    evaluate_upload_eligibility,
+)
 
 _LOG = logging.getLogger(__name__)
 
@@ -49,14 +53,39 @@ class SessionBackend:
         return self._gc
 
     def query(
-        self, version: int, filters: dict[str, Any], *, checked: frozenset[str] = frozenset(),
+        self,
+        version: int,
+        filters: dict[str, Any],
+        *,
+        checked: frozenset[str] = frozenset(),
+        active_session_ids: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         records = self.ledger.list_sessions(**filters)
         jobs = self.ledger.get_upload_jobs_for_records(records)
+        unpacked: list[UnpackedSessionInfo] = self.gc.list_unpacked_sessions(
+            active_session_ids=active_session_ids,
+        )
         return {
-            "version": version, "records": records, "jobs": jobs,
+            "version": version,
+            "records": records,
+            "jobs": jobs,
+            "unpacked": unpacked,
             "missing_checked": self.ledger.missing_session_ids(checked),
         }
+
+    def delete_unpacked(
+        self,
+        path_or_session_id: str,
+        *,
+        active_session_ids: tuple[str, ...] = (),
+    ) -> str:
+        deleted = self.gc.delete_unpacked_session(
+            path_or_session_id,
+            active_session_ids=active_session_ids,
+        )
+        if not deleted:
+            raise ValueError("未找到该未封包目录，可能已被删除")
+        return path_or_session_id
 
     def snapshot(self, session_id: str) -> dict[str, Any]:
         record = self.ledger.get_session(session_id)
@@ -105,6 +134,14 @@ class SessionBackend:
                 record = self.ledger.get_session(sid)
                 if record is None:
                     raise ValueError("本地实验文件不可用")
+                elig = evaluate_ledger_record_fast(record)
+                if not elig.eligible:
+                    raise ValueError(elig.reason)
+                zip_elig = evaluate_upload_eligibility(
+                    record.bundle_path, verify_member_hashes=False,
+                )
+                if not zip_elig.eligible:
+                    raise ValueError(zip_elig.reason)
             except (RuntimeError, ValueError) as exc:
                 unavailable[sid] = str(exc)
             else:
