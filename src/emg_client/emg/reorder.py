@@ -84,6 +84,18 @@ class ReorderPushResult:
     conflict_intervals: tuple[RawQualityInterval, ...] = ()
 
 
+@dataclass(frozen=True, slots=True)
+class StopTailReconciliation:
+    """Result of reconciling a normal V5 STOP_STREAM exclusive upper bound [start, end_slot)."""
+
+    status: str  # "complete" | "empty" | "tail_missing" | "unknown"
+    reason: str | None
+    stream_id: int | None
+    end_slot: int | None
+    observed_next_expected_slot: int | None
+    missing_gap: SlotGapInterval | None = None
+
+
 class PacketSeqTracker:
     """Bounded per-stream V5 packet_seq loss/reorder/duplicate tracker."""
 
@@ -355,6 +367,7 @@ class EmgReorderBuffer:
         self._origin_tick: int | None = None
         self._origin_stream = 0.0
         self._epoch_previous_tail = self._last_stream
+        self._stream_unique_accepted: int = 0
 
     @property
     def pending_samples(self) -> int:
@@ -598,6 +611,7 @@ class EmgReorderBuffer:
             result["clock_epochs"] = [dict(epoch) for epoch in self.diagnostics.clock_epochs]
             result["settled_gaps"] = [
                 {
+                    "clock_epoch": g.clock_epoch,
                     "stream_id": g.stream_id,
                     "start_slot": g.start_slot,
                     "end_slot": g.end_slot,
@@ -620,6 +634,7 @@ class EmgReorderBuffer:
         result["dedup_supported"] = True
         result["limited_reason"] = None
         result["unique_valid_slots_accepted"] = self.diagnostics.unique_samples_accepted
+        result["current_stream_unique_accepted"] = self._stream_unique_accepted
         result["duplicate_slots_dropped"] = self.diagnostics.duplicate_skipped_count
         result["late_slots_dropped"] = self.diagnostics.late_dropped_count
         return result
@@ -683,19 +698,201 @@ class EmgReorderBuffer:
         self._pending_conflicts.append(interval)
 
     def _record_gap(
-        self, start_slot: int, end_slot: int, settled_host_ns: int, *, reason: str
+        self,
+        start_slot: int,
+        end_slot: int,
+        settled_host_ns: int,
+        *,
+        reason: str,
+        stream_id: int | None = None,
+        clock_epoch: int | None = None,
+        start_s: float = 0.0,
+        end_s: float = 0.0,
     ) -> SlotGapInterval:
         gap = SlotGapInterval(
-            stream_id=self._stream_id or 0,
-            start_slot=start_slot,
-            end_slot=end_slot,
-            settled_host_ns=settled_host_ns,
+            stream_id=(self._stream_id or 0) if stream_id is None else int(stream_id),
+            start_slot=int(start_slot),
+            end_slot=int(end_slot),
+            settled_host_ns=int(settled_host_ns),
             reason=reason,
+            clock_epoch=(0 if self._epoch is None else self._epoch)
+            if clock_epoch is None
+            else int(clock_epoch),
+            start_s=float(start_s),
+            end_s=float(end_s),
         )
         self._settled_gaps_history.append(gap)
         self.diagnostics.confirmed_missing_slots += gap.missing_count
         self.diagnostics.settled_gap_count += 1
         return gap
+
+    def reconcile_stop_upper_bound(
+        self,
+        *,
+        stream_id: int,
+        end_slot: int,
+        now_host_ns: int,
+        source_epoch_id: int | None = None,
+        start_slot_bound: int | None = None,
+        output_clock_epoch: int | None = None,
+        stream_last_s: float | None = None,
+    ) -> StopTailReconciliation:
+        """Reconcile flushed reorder state against a drained V5 STOP_STREAM exclusive end_slot.
+
+        Must be called after draining all received packets and flushing buffered slots.
+        Records an exact half-open missing-slot interval [cur, end_slot) only when identity
+        and recording bounds conclusively prove tail loss; returns status='unknown' without
+        fabricating gaps whenever the boundary cannot be verified.
+        """
+        if (
+            isinstance(stream_id, bool)
+            or not isinstance(stream_id, int)
+            or stream_id <= 0
+            or isinstance(end_slot, bool)
+            or not isinstance(end_slot, int)
+            or end_slot < 0
+        ):
+            return StopTailReconciliation(
+                status="unknown",
+                reason="stop_stream_invalid_bound",
+                stream_id=None if isinstance(stream_id, bool) else int(stream_id),
+                end_slot=None if isinstance(end_slot, bool) else int(end_slot),
+                observed_next_expected_slot=self._next_expected_slot,
+            )
+
+        if self._buffered:
+            return StopTailReconciliation(
+                status="unknown",
+                reason="stop_stream_unflushed_buffer",
+                stream_id=stream_id,
+                end_slot=end_slot,
+                observed_next_expected_slot=self._next_expected_slot,
+            )
+
+        period_s = 1.0 / float(self.sample_rate_hz)
+        matches_active_stream = (
+            self._stream_id == stream_id
+            and self._next_expected_slot is not None
+            and (source_epoch_id is None or self._source_epoch == source_epoch_id)
+        )
+
+        if matches_active_stream:
+            assert self._next_expected_slot is not None
+            cur = int(self._next_expected_slot)
+            if cur == end_slot:
+                return StopTailReconciliation(
+                    status="complete",
+                    reason=None,
+                    stream_id=stream_id,
+                    end_slot=end_slot,
+                    observed_next_expected_slot=cur,
+                )
+            if cur < end_slot:
+                base_last_s = stream_last_s if stream_last_s is not None else self._last_stream
+                gap_start_s = (
+                    max(0.0, float(base_last_s) + period_s) if base_last_s is not None else 0.0
+                )
+                gap_end_s = gap_start_s + (end_slot - cur) * period_s
+                gap_epoch = (
+                    int(output_clock_epoch)
+                    if output_clock_epoch is not None
+                    else (0 if self._epoch is None else int(self._epoch))
+                )
+                gap = self._record_gap(
+                    cur,
+                    end_slot,
+                    int(now_host_ns),
+                    reason="stop_stream_tail_missing",
+                    stream_id=stream_id,
+                    clock_epoch=gap_epoch,
+                    start_s=gap_start_s,
+                    end_s=gap_end_s,
+                )
+                self._next_expected_slot = end_slot
+                return StopTailReconciliation(
+                    status="tail_missing",
+                    reason="stop_stream_tail_missing",
+                    stream_id=stream_id,
+                    end_slot=end_slot,
+                    observed_next_expected_slot=cur,
+                    missing_gap=gap,
+                )
+            return StopTailReconciliation(
+                status="unknown",
+                reason="stop_stream_end_slot_behind_received",
+                stream_id=stream_id,
+                end_slot=end_slot,
+                observed_next_expected_slot=cur,
+            )
+
+        # No samples were accepted by reorder for this (source_epoch_id, stream_id).
+        if end_slot == 0:
+            return StopTailReconciliation(
+                status="empty",
+                reason=None,
+                stream_id=stream_id,
+                end_slot=0,
+                observed_next_expected_slot=0 if start_slot_bound == 0 else None,
+            )
+
+        if start_slot_bound is None:
+            return StopTailReconciliation(
+                status="unknown",
+                reason="stop_stream_start_boundary_unknown",
+                stream_id=stream_id,
+                end_slot=end_slot,
+                observed_next_expected_slot=None,
+            )
+
+        lower = int(start_slot_bound)
+        if lower == end_slot:
+            return StopTailReconciliation(
+                status="empty",
+                reason=None,
+                stream_id=stream_id,
+                end_slot=end_slot,
+                observed_next_expected_slot=lower,
+            )
+        if lower > end_slot:
+            return StopTailReconciliation(
+                status="unknown",
+                reason="stop_stream_end_slot_behind_start_bound",
+                stream_id=stream_id,
+                end_slot=end_slot,
+                observed_next_expected_slot=lower,
+            )
+
+        if output_clock_epoch is not None:
+            gap_epoch = int(output_clock_epoch)
+        elif self._epoch is not None:
+            gap_epoch = (
+                max(self._epoch + 1, int(source_epoch_id or 0))
+                if source_epoch_id is not None and source_epoch_id != self._source_epoch
+                else int(self._epoch)
+            )
+        else:
+            gap_epoch = int(source_epoch_id or 0)
+        base_last_s = stream_last_s if stream_last_s is not None else self._last_stream
+        gap_start_s = max(0.0, float(base_last_s) + period_s) if base_last_s is not None else 0.0
+        gap_end_s = gap_start_s + (end_slot - lower) * period_s
+        gap = self._record_gap(
+            lower,
+            end_slot,
+            int(now_host_ns),
+            reason="stop_stream_tail_missing",
+            stream_id=stream_id,
+            clock_epoch=gap_epoch,
+            start_s=gap_start_s,
+            end_s=gap_end_s,
+        )
+        return StopTailReconciliation(
+            status="tail_missing",
+            reason="stop_stream_tail_missing",
+            stream_id=stream_id,
+            end_slot=end_slot,
+            observed_next_expected_slot=lower,
+            missing_gap=gap,
+        )
 
     def _emit_entries(self, entries: list[_BufferedSlot]) -> EmgBatch:
         assert self._identity is not None
@@ -1140,6 +1337,7 @@ class EmgReorderBuffer:
                     d.max_backfill_lateness_ms = max(d.max_backfill_lateness_ms, lateness_ms)
 
                 d.unique_samples_accepted += 1
+                self._stream_unique_accepted += 1
                 entry = _BufferedSlot(
                     slot=slot,
                     tick_raw=tick_raw,

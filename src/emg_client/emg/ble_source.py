@@ -247,6 +247,9 @@ class BleLinkDiagnostics:
     stop_ack_timeout_count: int = 0
     stop_rejected_count: int = 0
     stop_response_status: str = "not_requested"
+    last_stop_stream_id: int | None = None
+    last_stop_end_slot: int | None = None
+    last_stop_drained_flag: int | None = None
     watchdog_trigger_count: int = 0
     unexpected_disconnect_count: int = 0
     reconnect_attempt_count: int = 0
@@ -273,6 +276,36 @@ class BleLinkDiagnostics:
                 ]
         payload["phase"] = self.phase.value
         return payload
+
+
+@dataclass(frozen=True, slots=True)
+class V5StreamIdentity:
+    """Immutable identity for one started V5 physical stream."""
+
+    device_id: str
+    device_uid_hex: str | None
+    boot_id: int | None
+    stream_id: int
+    conn_gen: int
+    source_epoch_id: int
+    start_t_us: int
+
+
+@dataclass(frozen=True, slots=True)
+class V5StopStreamContext:
+    """Snapshot of the stopped V5 stream identity, ACK payload, and stop status."""
+
+    device_id: str
+    device_uid_hex: str | None
+    boot_id: int | None
+    conn_gen: int
+    source_epoch_id: int | None
+    requested_stream_id: int
+    response: V5StopStreamResponse | None
+    response_status: str
+    was_connected: bool
+    disconnected_during_stop: bool
+    started_identity: V5StreamIdentity | None = None
 
 
 def calculate_reconnect_backoff_ms(
@@ -1041,6 +1074,11 @@ class SimulatedBleGattTransport(BleGattTransport):
         self.early_fad3_on_start: list[bytes] = []
         self.supported_rates_mask: int = BleConstants.SUPPORTED_RATES_MASK_ALL
         self.override_set_config_rate_code: int | None = None
+        self.stop_stream_drained_flag: int = 1
+        self.stop_stream_end_slot_override: int | None = None
+        self.stop_stream_response_stream_id_override: int | None = None
+        self.stop_stream_tail_packets: list[bytes] = []
+        self.timing_anomaly_slots: int = 0
 
         # Simulated firmware state machine
         self._connected: bool = False
@@ -1264,7 +1302,7 @@ class SimulatedBleGattTransport(BleGattTransport):
                 ring_high_watermark=min(512, max(self.pending_samples, 6)),
                 pending_samples=self.pending_samples,
                 oldest_age_ms=0,
-                timing_anomaly_slots=0,
+                timing_anomaly_slots=int(self.timing_anomaly_slots),
             ),
         )
 
@@ -1444,15 +1482,35 @@ class SimulatedBleGattTransport(BleGattTransport):
                 )
             else:
                 sid = self._active_stream_id
+                if self.stop_stream_tail_packets and self._fad3_cb is not None:
+                    tail_pkts = list(self.stop_stream_tail_packets)
+                    self.stop_stream_tail_packets.clear()
+                    for pkt in tail_pkts:
+                        self.push_fad3_packet(pkt)
+                end_slot = (
+                    int(self.stop_stream_end_slot_override)
+                    if self.stop_stream_end_slot_override is not None
+                    else self._next_slot
+                )
+                drained_flag = int(self.stop_stream_drained_flag)
+                resp_sid = (
+                    int(self.stop_stream_response_stream_id_override)
+                    if self.stop_stream_response_stream_id_override is not None
+                    else sid
+                )
+                prev_next_slot = self._next_slot
+                if self.stop_stream_end_slot_override is not None:
+                    self._next_slot = end_slot
                 self._frozen_stats = self._make_stats_snapshot(sid)
+                self._next_slot = prev_next_slot
                 self._streaming = False
                 self._active_stream_id = 0
                 resp_bytes = encode_stop_stream_resp(
                     V5StopStreamResponse(
                         txn_id=req.txn_id,
-                        stream_id=sid,
-                        end_slot=self._next_slot,
-                        drained_flag=1,
+                        stream_id=resp_sid,
+                        end_slot=end_slot,
+                        drained_flag=drained_flag,
                         rsv=0,
                         stop_t_us=self._now_dev_us(),
                     )
@@ -1692,6 +1750,10 @@ class BleakEmgSource(EmgDeviceSource):
         self._last_stream_id: int = 0
         self._effective_n_max: int = 0
         self._has_received_first_stream_packet: bool = False
+        self._epoch_stream_identities: dict[int, V5StreamIdentity] = {}
+        self._active_stream_identity: V5StreamIdentity | None = None
+        self._last_stop_response: V5StopStreamResponse | None = None
+        self._last_stop_context: V5StopStreamContext | None = None
 
         # Serialized FAD2 response waiting
         self._ack_event = threading.Event()
@@ -1849,6 +1911,23 @@ class BleakEmgSource(EmgDeviceSource):
     @property
     def last_stream_id(self) -> int:
         return self._last_stream_id
+
+    @property
+    def active_stream_identity(self) -> V5StreamIdentity | None:
+        return self._active_stream_identity
+
+    @property
+    def last_stop_response(self) -> V5StopStreamResponse | None:
+        return self._last_stop_response
+
+    @property
+    def last_stop_context(self) -> V5StopStreamContext | None:
+        return self._last_stop_context
+
+    def stream_identity_for_epoch(self, source_epoch_id: int | None) -> V5StreamIdentity | None:
+        if source_epoch_id is None:
+            return None
+        return self._epoch_stream_identities.get(int(source_epoch_id))
 
     @property
     def conn_gen(self) -> int:
@@ -2052,6 +2131,7 @@ class BleakEmgSource(EmgDeviceSource):
             self._awaiting_start_ack = False
             self._early_packets.clear()
             self._active_stream_id = 0
+            self._active_stream_identity = None
             self._link_diagnostics.connected = False
             self._link_diagnostics.phase1_ready = False
             self._link_diagnostics.fad2_subscribed = False
@@ -2479,9 +2559,32 @@ class BleakEmgSource(EmgDeviceSource):
                 raise RuntimeError(f"Unexpected response to START_STREAM: {start_resp!r}")
 
             # 4. Reconcile early FAD3 packets received before START_STREAM FAD2 ACK
+            with self._parser_lock:
+                started_epoch_id = self._parser.clock_epoch_id
+            started_boot_id = (
+                self._fad0_caps.boot_id
+                if self._fad0_caps is not None
+                else self._link_diagnostics.fad0_boot_id
+            )
+            started_uid_hex = (
+                self._device_info.device_uid_hex
+                if self._device_info is not None
+                else self._link_diagnostics.device_uid_hex
+            )
+            started_identity = V5StreamIdentity(
+                device_id=self._device_id,
+                device_uid_hex=started_uid_hex,
+                boot_id=started_boot_id,
+                stream_id=start_resp.stream_id,
+                conn_gen=start_conn_gen,
+                source_epoch_id=started_epoch_id,
+                start_t_us=start_resp.start_t_us,
+            )
             with self._notification_lock:
                 self._active_stream_id = start_resp.stream_id
                 self._last_stream_id = start_resp.stream_id
+                self._active_stream_identity = started_identity
+                self._epoch_stream_identities[started_epoch_id] = started_identity
                 self._effective_n_max = start_resp.eff_n_max
                 self._link_diagnostics.active_stream_id = start_resp.stream_id
                 self._link_diagnostics.effective_n_max = start_resp.eff_n_max
@@ -2569,13 +2672,36 @@ class BleakEmgSource(EmgDeviceSource):
             if drain_timeout_ms is None
             else min(2000, max(0, int(drain_timeout_ms)))
         )
+        with self._notification_lock:
+            expected_sid = self._active_stream_id
+            started_identity = self._active_stream_identity
+            stop_conn_gen = self._conn_gen
+            stop_boot_id = (
+                self._fad0_caps.boot_id
+                if self._fad0_caps is not None
+                else self._link_diagnostics.fad0_boot_id
+            )
+            stop_uid_hex = (
+                self._device_info.device_uid_hex
+                if self._device_info is not None
+                else self._link_diagnostics.device_uid_hex
+            )
+            was_connected = bool(self._connected and self._transport.is_connected())
+        with self._parser_lock:
+            stop_source_epoch = (
+                started_identity.source_epoch_id
+                if started_identity is not None
+                else self._parser.clock_epoch_id
+            )
+        response_status = "not_requested"
         try:
-            if self._connected and self._transport.is_connected() and self._active_stream_id != 0:
+            if was_connected and expected_sid != 0:
                 tid = self._alloc_txn_id()
-                payload = encode_stop_stream_req(tid, self._active_stream_id, drain_ms)
+                payload = encode_stop_stream_req(tid, expected_sid, drain_ms)
                 with self._notification_lock:
                     self._link_diagnostics.stop_stream_sent_count += 1
                     self._link_diagnostics.stop_response_status = "pending"
+                response_status = "pending"
                 try:
                     resp, _ = self._execute_ctrl_txn(
                         V5Opcode.STOP_STREAM,
@@ -2589,29 +2715,61 @@ class BleakEmgSource(EmgDeviceSource):
                     if isinstance(resp, V5StopStreamResponse):
                         stop_resp = resp
                         with self._notification_lock:
-                            self._link_diagnostics.stop_ack_count += 1
-                            self._link_diagnostics.stop_response_status = "acknowledged"
+                            self._link_diagnostics.last_stop_stream_id = resp.stream_id
+                            self._link_diagnostics.last_stop_end_slot = resp.end_slot
+                            self._link_diagnostics.last_stop_drained_flag = resp.drained_flag
+                            if resp.stream_id != expected_sid:
+                                self._link_diagnostics.stop_response_status = "stream_mismatch"
+                                response_status = "stream_mismatch"
+                            else:
+                                self._link_diagnostics.stop_ack_count += 1
+                                self._link_diagnostics.stop_response_status = "acknowledged"
+                                response_status = "acknowledged"
                 except TimeoutError:
                     with self._notification_lock:
                         self._link_diagnostics.stop_ack_timeout_count += 1
                         self._link_diagnostics.stop_response_status = "timeout"
+                    response_status = "timeout"
                 except BleCommandRejected:
                     with self._notification_lock:
                         self._link_diagnostics.stop_rejected_count += 1
                         self._link_diagnostics.stop_response_status = "rejected"
+                    response_status = "rejected"
                 except Exception:
                     with self._notification_lock:
                         self._link_diagnostics.stop_response_status = "write_failed"
+                    response_status = "write_failed"
                     raise
             else:
                 with self._notification_lock:
                     self._link_diagnostics.stop_response_status = "disconnected_before_write"
+                response_status = "disconnected_before_write"
         finally:
             with self._notification_lock:
+                disconnected_during_stop = was_connected and (
+                    not self._connected
+                    or not self._transport.is_connected()
+                    or self._conn_gen != stop_conn_gen
+                )
+                self._last_stop_response = stop_resp
+                self._last_stop_context = V5StopStreamContext(
+                    device_id=self._device_id,
+                    device_uid_hex=stop_uid_hex,
+                    boot_id=stop_boot_id,
+                    conn_gen=stop_conn_gen,
+                    source_epoch_id=stop_source_epoch,
+                    requested_stream_id=expected_sid,
+                    response=stop_resp,
+                    response_status=response_status,
+                    was_connected=was_connected,
+                    disconnected_during_stop=disconnected_during_stop,
+                    started_identity=started_identity,
+                )
                 self._accept_fad3 = False
                 self._awaiting_start_ack = False
                 self._early_packets.clear()
                 self._active_stream_id = 0
+                self._active_stream_identity = None
                 self._link_diagnostics.active_stream_id = 0
                 self._link_diagnostics.phase2_streaming = False
                 self._link_diagnostics.phase = (
@@ -2717,6 +2875,7 @@ class BleakEmgSource(EmgDeviceSource):
             self._awaiting_start_ack = False
             self._early_packets.clear()
             self._active_stream_id = 0
+            self._active_stream_identity = None
             self._link_diagnostics.connected = False
             self._link_diagnostics.phase1_ready = False
             self._link_diagnostics.fad2_subscribed = False

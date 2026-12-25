@@ -319,6 +319,13 @@ class LinkAcceptance:
         self._active_packet_prev_epoch: int | None = None
         self._active_packet_count: int = 0
         self._phase_exp_summaries: dict[str, dict[str, Any]] = {}
+        self._stop_interval_summaries: dict[str, dict[str, Any]] = {}
+        self._last_session_stopped_payload: dict[str, Any] | None = None
+        self._session_p2_output_start: int = 0
+        self._session_p2_drop_start: int = 0
+        self._session_std_output_start: int = 0
+        self._session_notif_overflow_start: int = 0
+        self._session_had_controlled_disconnect: bool = False
 
     @contextmanager
     def _backend_logging(self):
@@ -450,6 +457,7 @@ class LinkAcceptance:
         output_samples: int,
         standardized_output_samples: int,
         pending_micro_batch_samples: int,
+        pending_reorder_samples: int,
         elapsed_s: float,
         arrival_hz: float,
         max_host_gap_ms: float,
@@ -457,16 +465,14 @@ class LinkAcceptance:
         stable_rate_window: bool,
         device_stats: dict[str, Any] | None,
     ) -> dict[str, Any]:
+        """Build live-phase observations without fabricating cross-section ratios or P4 W."""
         page0 = device_stats.get("page0") if isinstance(device_stats, dict) else None
         page1 = device_stats.get("page1") if isinstance(device_stats, dict) else None
         page2 = device_stats.get("page2") if isinstance(device_stats, dict) else None
         has_stats = isinstance(page0, dict) and isinstance(page1, dict) and isinstance(page2, dict)
-        s_total = int(page0["total_sched_slots"]) if has_stats else None
-        u_total = int(unique_accepted)
-        w_total = int(output_samples)
-        u_over_s = round(u_total / s_total, 6) if s_total is not None and s_total > 0 else None
-        w_over_s = round(w_total / s_total, 6) if s_total is not None and s_total > 0 else None
+        s_live = int(page0["total_sched_slots"]) if has_stats else None
         return {
+            "section_scope": "live_in_flight",
             "packet_count": int(packet_count),
             "packet_interval_ms": packet_interval_ms,
             "backfilled_samples_count": int(backfilled_samples_count),
@@ -475,13 +481,20 @@ class LinkAcceptance:
             "confirmed_missing_slots": int(confirmed_missing_slots),
             "settled_gap_count": int(settled_gap_count),
             "max_slot_gap": int(max_slot_gap),
-            "S": s_total,
-            "U": u_total,
-            "W": w_total,
-            "u_over_s": u_over_s,
-            "w_over_s": w_over_s,
+            "phase_u_delta": int(unique_accepted),
+            "p2_output_samples": int(output_samples),
+            "live_device_sched_slots": s_live,
+            "W": None,
+            "w_over_s": None,
+            "w_verification_status": "unverified_no_p4",
+            "u_over_s": None,
+            "live_section_note": (
+                "in-flight phase counters; live GET_STATS S and host phase_u_delta are not "
+                "from the same closed section; see stop_intervals for post-stop reconciliation"
+            ),
             "standardized_output_samples": int(standardized_output_samples),
             "pending_micro_batch_samples": int(pending_micro_batch_samples),
+            "pending_reorder_samples": int(pending_reorder_samples),
             "ring_high_watermark": int(page2["ring_high_watermark"]) if has_stats else None,
             "ring_drop_slots": int(page1["ring_drop_slots"]) if has_stats else None,
             "spi_error_slots": int(page0["spi_error_slots"]) if has_stats else None,
@@ -499,13 +512,421 @@ class LinkAcceptance:
             "stable_rate_window": bool(stable_rate_window),
         }
 
-    def _build_report_exp_summary(self) -> dict[str, Any]:
+    def _record_stop_interval_summary(
+        self,
+        stop_phase_name: str,
+        phase: dict[str, Any],
+        device_stats: dict[str, Any] | None,
+    ) -> dict[str, Any]:
+        """Record post-stop same-interval terminal values, pending counts, and losses."""
+        assert self.runtime is not None and self.source is not None
+        stop_payload = self._last_session_stopped_payload or self.runtime.build_telemetry_payload(
+            live_rate=False
+        )
+        qm = stop_payload.get("quality_metrics") if isinstance(stop_payload, dict) else {}
+        stop_cmd = qm.get("stop_command") if isinstance(qm, dict) else {}
+        if not isinstance(stop_cmd, dict):
+            stop_cmd = {}
+        reorder_q = stop_payload.get("reorder_quality") if isinstance(stop_payload, dict) else {}
+        if not isinstance(reorder_q, dict):
+            reorder_q = {}
+
+        stop_stream_id = stop_cmd.get("stream_id")
+        stop_source_epoch = stop_cmd.get("source_epoch_id")
+        stop_end_slot = stop_cmd.get("end_slot")
+        stop_drained_flag = stop_cmd.get("drained_flag")
+        stop_response_status = stop_cmd.get("response_status")
+        tail_reconciliation = stop_cmd.get("tail_reconciliation")
+        tail_reconciliation_reason = stop_cmd.get("tail_reconciliation_reason")
+        tail_missing_slots = int(stop_cmd.get("tail_missing_slots") or 0)
+        tail_missing_range = stop_cmd.get("tail_missing_range")
+        boot_id = stop_cmd.get("boot_id")
+
+        session_u_total = int(reorder_q.get("unique_valid_slots_accepted", 0))
+        reorder_matches_stopped = (
+            stop_stream_id is not None
+            and self.runtime._reorder.active_stream_id == stop_stream_id
+            and (
+                stop_source_epoch is None
+                or self.runtime._reorder.source_epoch_id == stop_source_epoch
+            )
+        )
+        stream_u = (
+            int(reorder_q.get("current_stream_unique_accepted", session_u_total))
+            if reorder_matches_stopped
+            else 0
+        )
+
+        p2_output_samples = int(
+            self.runtime.sample_accounting.consumed - self._session_p2_output_start
+        )
+        p2_standardized_output_samples = int(
+            self.runtime.standardized_accounting.consumed - self._session_std_output_start
+        )
+        p2_write_queue_dropped_raw = int(
+            self.runtime.sample_accounting.drop_overflow - self._session_p2_drop_start
+        )
+        notif = self.source.notification_accounting()
+        notification_overflow = int(notif["overflow"] - self._session_notif_overflow_start)
+        pending_notifications = int(notif["pending"])
+        pending_reorder_samples = int(reorder_q.get("pending_samples", 0))
+        pending_micro_batch_samples = int(stop_payload.get("pending_micro_batch_samples", 0))
+
+        page0 = device_stats.get("page0") if isinstance(device_stats, dict) else None
+        page1 = device_stats.get("page1") if isinstance(device_stats, dict) else None
+        page2 = device_stats.get("page2") if isinstance(device_stats, dict) else None
+        stats_stream_id = (
+            int(device_stats["stream_id"])
+            if isinstance(device_stats, dict) and "stream_id" in device_stats
+            else None
+        )
+        stats_valid = (
+            isinstance(page0, dict)
+            and isinstance(page1, dict)
+            and isinstance(page2, dict)
+            and (stop_stream_id is None or stats_stream_id == int(stop_stream_id))
+        )
+
+        s_total = int(page0["total_sched_slots"]) if stats_valid else None
+        missed = int(page0["missed_period_slots"]) if stats_valid else None
+        spi_err = int(page0["spi_error_slots"]) if stats_valid else None
+        ring_drop = int(page1["ring_drop_slots"]) if stats_valid else None
+        tx_discard = int(page1["tx_discard_slots"]) if stats_valid else None
+        first_submit = int(page1["first_submit_samples"]) if stats_valid else None
+        tx_packets = int(page2["tx_packets_submitted"]) if stats_valid else None
+        ring_hwm = int(page2["ring_high_watermark"]) if stats_valid else None
+        pending_dev = int(page2["pending_samples"]) if stats_valid else None
+        oldest_age_ms = int(page2["oldest_age_ms"]) if stats_valid else None
+        timing_anom = int(page2["timing_anomaly_slots"]) if stats_valid else None
+
+        fw_unaccounted = (
+            s_total - (missed + spi_err + ring_drop + tx_discard + first_submit + pending_dev)
+            if stats_valid
+            and s_total is not None
+            and missed is not None
+            and spi_err is not None
+            and ring_drop is not None
+            and tx_discard is not None
+            and first_submit is not None
+            and pending_dev is not None
+            else None
+        )
+        stop_end_slot_minus_s = (
+            int(stop_end_slot) - s_total
+            if stop_end_slot is not None and s_total is not None
+            else None
+        )
+        s_minus_u = (s_total - stream_u) if s_total is not None else None
+        same_closed_interval = bool(
+            stats_valid
+            and stop_response_status == "acknowledged"
+            and stop_drained_flag == 1
+            and stop_end_slot is not None
+            and s_total is not None
+            and int(stop_end_slot) == s_total
+            and pending_dev == 0
+        )
+        u_over_s = (
+            round(stream_u / s_total, 6)
+            if same_closed_interval and s_total is not None and s_total > 0
+            else None
+        )
+
+        settled_gaps = reorder_q.get("settled_gaps", [])
+        if not isinstance(settled_gaps, list):
+            settled_gaps = []
+        confirmed_missing_slots = int(reorder_q.get("confirmed_missing_slots", 0))
+        settled_gap_count = int(reorder_q.get("settled_gap_count", 0))
+        max_slot_gap = max((int(g.get("missing_count", 0)) for g in settled_gaps), default=0)
+
+        summary: dict[str, Any] = {
+            "section_scope": "post_stop_same_interval",
+            "stop_phase": stop_phase_name,
+            "stream_id": stop_stream_id,
+            "stats_stream_id": stats_stream_id,
+            "boot_id": boot_id,
+            "source_epoch_id": stop_source_epoch,
+            "session_has_disconnect": bool(stop_payload.get("has_disconnect", False)),
+            "expected_disconnect_session": bool(self._session_had_controlled_disconnect),
+            "tail_integrity": stop_payload.get("tail_integrity"),
+            "tail_integrity_reason": stop_payload.get("tail_integrity_reason"),
+            "stop_response_status": stop_response_status,
+            "stop_end_slot": stop_end_slot,
+            "stop_drained_flag": stop_drained_flag,
+            "tail_reconciliation": tail_reconciliation,
+            "tail_reconciliation_reason": tail_reconciliation_reason,
+            "tail_missing_slots": tail_missing_slots,
+            "tail_missing_range": tail_missing_range,
+            "observed_next_expected_slot": stop_cmd.get("observed_next_expected_slot"),
+            "final_next_expected_slot": stop_cmd.get("final_next_expected_slot"),
+            "same_closed_interval": same_closed_interval,
+            "S": s_total,
+            "U": stream_u,
+            "session_u_total": session_u_total,
+            "p2_output_samples": p2_output_samples,
+            "p2_standardized_output_samples": p2_standardized_output_samples,
+            "W": None,
+            "w_over_s": None,
+            "w_verification_status": "unverified_no_p4",
+            "u_over_s": u_over_s,
+            "pending": {
+                "device_pending_samples": pending_dev,
+                "reorder_pending_samples": pending_reorder_samples,
+                "micro_batch_pending_samples": pending_micro_batch_samples,
+                "notification_pending_packets": pending_notifications,
+            },
+            "losses": {
+                "missed_period_slots": missed,
+                "spi_error_slots": spi_err,
+                "ring_drop_slots": ring_drop,
+                "tx_discard_slots": tx_discard,
+                "firmware_unaccounted_slots": fw_unaccounted,
+                "stop_end_slot_minus_s": stop_end_slot_minus_s,
+                "s_minus_u": s_minus_u,
+                "confirmed_missing_slots": confirmed_missing_slots,
+                "settled_gap_count": settled_gap_count,
+                "max_slot_gap": max_slot_gap,
+                "tail_missing_slots": tail_missing_slots,
+                "late_dropped_count": int(reorder_q.get("late_dropped_count", 0)),
+                "slot_value_conflicts": int(reorder_q.get("slot_value_conflicts", 0)),
+                "notification_overflow": notification_overflow,
+                "p2_write_queue_dropped_raw": p2_write_queue_dropped_raw,
+                "u_minus_p2_output": session_u_total - p2_output_samples,
+                "u_minus_w": None,
+            },
+            "device_terminal": {
+                "first_submit_samples": first_submit,
+                "tx_packets_submitted": tx_packets,
+                "ring_high_watermark": ring_hwm,
+                "oldest_age_ms": oldest_age_ms,
+                "timing_anomaly_slots": timing_anom,
+            },
+            "settled_gaps": settled_gaps,
+        }
+        phase["stop_interval_summary"] = summary
+        self._stop_interval_summaries[stop_phase_name] = summary
+        self.evidence.report["exp_summary"] = self._build_report_exp_summary()
+        return summary
+
+    def _build_quality_assessment(self, *, execution_completed: bool) -> dict[str, Any]:
+        """Separate script completion from quality pass; detect S014-class failures."""
+        failed_checks: list[dict[str, Any]] = []
+        unverified_checks: list[dict[str, Any]] = [
+            {
+                "check": "raw_disk_write_W_and_W_over_S",
+                "reason": (
+                    "link suite runs without P4 storage writer; W and W/S are unverified "
+                    "(use product suite for real raw disk write verification)"
+                ),
+            }
+        ]
+
+        if not self._stop_interval_summaries:
+            unverified_checks.append(
+                {
+                    "check": "post_stop_interval_reconciliation",
+                    "reason": "no post-stop interval has been recorded yet",
+                }
+            )
+
+        for name, iv in self._stop_interval_summaries.items():
+            losses = iv["losses"]
+            pending = iv["pending"]
+            dev = iv["device_terminal"]
+
+            if iv["stop_response_status"] != "acknowledged" or iv["stop_drained_flag"] != 1:
+                failed_checks.append(
+                    {
+                        "interval": name,
+                        "check": "stop_ack_received_and_drained",
+                        "detail": (
+                            f"response_status={iv['stop_response_status']!r}, "
+                            f"drained_flag={iv['stop_drained_flag']!r}"
+                        ),
+                    }
+                )
+            if (
+                iv["tail_reconciliation"] not in ("complete", "empty")
+                or iv["tail_missing_slots"] != 0
+            ):
+                failed_checks.append(
+                    {
+                        "interval": name,
+                        "check": "tail_reconciliation_no_deficit",
+                        "detail": (
+                            f"status={iv['tail_reconciliation']!r}, "
+                            f"reason={iv['tail_reconciliation_reason']!r}, "
+                            f"tail_missing_slots={iv['tail_missing_slots']}, "
+                            f"range={iv['tail_missing_range']!r}"
+                        ),
+                    }
+                )
+            if not iv["expected_disconnect_session"] and iv["tail_integrity"] != "verified":
+                failed_checks.append(
+                    {
+                        "interval": name,
+                        "check": "tail_integrity_verified",
+                        "detail": (
+                            f"tail_integrity={iv['tail_integrity']!r}, "
+                            f"reason={iv['tail_integrity_reason']!r}"
+                        ),
+                    }
+                )
+            if iv["S"] is None:
+                msg = "post-stop GET_STATS unavailable or mismatched stream_id"
+                failed_checks.append(
+                    {"interval": name, "check": "post_stop_device_stats_available", "detail": msg}
+                )
+                unverified_checks.append(
+                    {"interval": name, "check": "post_stop_device_stats_available", "reason": msg}
+                )
+            else:
+                if losses["stop_end_slot_minus_s"] != 0:
+                    failed_checks.append(
+                        {
+                            "interval": name,
+                            "check": "stop_end_slot_matches_stats_s",
+                            "detail": (
+                                f"stop_end_slot={iv['stop_end_slot']}, S={iv['S']}, "
+                                f"diff={losses['stop_end_slot_minus_s']}"
+                            ),
+                        }
+                    )
+                if (
+                    losses["firmware_unaccounted_slots"] != 0
+                    or pending["device_pending_samples"] != 0
+                ):
+                    fw_un = losses["firmware_unaccounted_slots"]
+                    dev_pend = pending["device_pending_samples"]
+                    failed_checks.append(
+                        {
+                            "interval": name,
+                            "check": "firmware_four_layer_conservation",
+                            "detail": (
+                                f"firmware_unaccounted_slots={fw_un}, "
+                                f"device_pending_samples={dev_pend}"
+                            ),
+                        }
+                    )
+                for dev_loss_key in (
+                    "missed_period_slots",
+                    "spi_error_slots",
+                    "ring_drop_slots",
+                    "tx_discard_slots",
+                ):
+                    if losses[dev_loss_key]:
+                        failed_checks.append(
+                            {
+                                "interval": name,
+                                "check": f"device_{dev_loss_key}_zero",
+                                "detail": f"{dev_loss_key}={losses[dev_loss_key]}",
+                            }
+                        )
+                if losses["s_minus_u"] != 0:
+                    failed_checks.append(
+                        {
+                            "interval": name,
+                            "check": "post_stop_s_equals_u",
+                            "detail": f"S={iv['S']}, U={iv['U']}, S-U={losses['s_minus_u']}",
+                        }
+                    )
+                if dev["timing_anomaly_slots"]:
+                    failed_checks.append(
+                        {
+                            "interval": name,
+                            "check": "device_timing_anomaly_slots_zero",
+                            "detail": f"timing_anomaly_slots={dev['timing_anomaly_slots']}",
+                        }
+                    )
+
+            for host_loss_key in (
+                "confirmed_missing_slots",
+                "late_dropped_count",
+                "slot_value_conflicts",
+                "notification_overflow",
+                "p2_write_queue_dropped_raw",
+            ):
+                if losses[host_loss_key]:
+                    failed_checks.append(
+                        {
+                            "interval": name,
+                            "check": f"host_{host_loss_key}_zero",
+                            "detail": f"{host_loss_key}={losses[host_loss_key]}",
+                        }
+                    )
+            if (
+                pending["reorder_pending_samples"] != 0
+                or pending["micro_batch_pending_samples"] != 0
+                or pending["notification_pending_packets"] != 0
+            ):
+                failed_checks.append(
+                    {
+                        "interval": name,
+                        "check": "host_pending_zero_after_stop",
+                        "detail": str(pending),
+                    }
+                )
+            if losses["u_minus_p2_output"] != 0:
+                failed_checks.append(
+                    {
+                        "interval": name,
+                        "check": "session_u_equals_p2_output",
+                        "detail": (
+                            f"session_u_total={iv['session_u_total']}, "
+                            f"p2_output_samples={iv['p2_output_samples']}, "
+                            f"diff={losses['u_minus_p2_output']}"
+                        ),
+                    }
+                )
+
+        if self.source is not None and self.source.link_diagnostics.ingress_bad_header_count > 0:
+            failed_checks.append(
+                {
+                    "interval": "link",
+                    "check": "ingress_bad_header_count_zero",
+                    "detail": (
+                        f"ingress_bad_header_count="
+                        f"{self.source.link_diagnostics.ingress_bad_header_count}"
+                    ),
+                }
+            )
+
+        quality_passed = bool(
+            execution_completed and self._stop_interval_summaries and not failed_checks
+        )
+        verdict = (
+            "passed" if quality_passed else ("failed" if execution_completed else "incomplete")
+        )
+        return {
+            "execution_completed": bool(execution_completed),
+            "quality_passed": quality_passed,
+            "verdict": verdict,
+            "w_verification_status": "unverified_no_p4",
+            "failed_checks": failed_checks,
+            "unverified_checks": unverified_checks,
+        }
+
+    def _build_report_exp_summary(self, *, execution_completed: bool = False) -> dict[str, Any]:
         primary_name: str | None = None
         if "stable_stream" in self._phase_exp_summaries:
             primary_name = "stable_stream"
         elif self._phase_exp_summaries:
             primary_name = next(iter(self._phase_exp_summaries))
         primary = self._phase_exp_summaries.get(primary_name) if primary_name else None
+
+        primary_stop_name: str | None = None
+        if "stop_hold" in self._stop_interval_summaries:
+            primary_stop_name = "stop_hold"
+        elif self._stop_interval_summaries:
+            primary_stop_name = next(iter(self._stop_interval_summaries))
+        primary_stop = (
+            self._stop_interval_summaries.get(primary_stop_name) if primary_stop_name else None
+        )
+        stop_losses = primary_stop["losses"] if primary_stop else {}
+        stop_pending = primary_stop["pending"] if primary_stop else {}
+        stop_dev = primary_stop["device_terminal"] if primary_stop else {}
+        assessment = self._build_quality_assessment(execution_completed=execution_completed)
+
         return {
             "sample_rate_hz": int(self.options.sample_rate),
             "requested_max_pkt_n": int(self.options.max_pkt_n),
@@ -520,30 +941,111 @@ class LinkAcceptance:
             "notch_mode": self.options.notch_mode,
             "notch_freq_hz": float(self.options.notch_freq),
             "primary_phase": primary_name,
+            "primary_stop_interval": primary_stop_name,
             "packet_interval_ms": (
                 primary["packet_interval_ms"] if primary else _empty_interval_summary()
             ),
             "backfilled_samples_count": primary["backfilled_samples_count"] if primary else 0,
             "max_backfill_lateness_ms": primary["max_backfill_lateness_ms"] if primary else 0.0,
-            "late_dropped_count": primary["late_dropped_count"] if primary else 0,
-            "confirmed_missing_slots": primary["confirmed_missing_slots"] if primary else 0,
-            "settled_gap_count": primary["settled_gap_count"] if primary else 0,
-            "max_slot_gap": primary["max_slot_gap"] if primary else 0,
-            "S": primary["S"] if primary else None,
-            "U": primary["U"] if primary else 0,
-            "W": primary["W"] if primary else 0,
-            "u_over_s": primary["u_over_s"] if primary else None,
-            "w_over_s": primary["w_over_s"] if primary else None,
-            "ring_high_watermark": primary["ring_high_watermark"] if primary else None,
-            "ring_drop_slots": primary["ring_drop_slots"] if primary else None,
-            "spi_error_slots": primary["spi_error_slots"] if primary else None,
-            "missed_period_slots": primary["missed_period_slots"] if primary else None,
-            "tx_discard_slots": primary["tx_discard_slots"] if primary else None,
-            "oldest_age_ms": primary["oldest_age_ms"] if primary else None,
+            "late_dropped_count": (
+                stop_losses.get("late_dropped_count", 0)
+                if primary_stop
+                else (primary["late_dropped_count"] if primary else 0)
+            ),
+            "confirmed_missing_slots": (
+                stop_losses.get("confirmed_missing_slots", 0)
+                if primary_stop
+                else (primary["confirmed_missing_slots"] if primary else 0)
+            ),
+            "settled_gap_count": (
+                stop_losses.get("settled_gap_count", 0)
+                if primary_stop
+                else (primary["settled_gap_count"] if primary else 0)
+            ),
+            "max_slot_gap": (
+                stop_losses.get("max_slot_gap", 0)
+                if primary_stop
+                else (primary["max_slot_gap"] if primary else 0)
+            ),
+            "S": primary_stop["S"] if primary_stop else None,
+            "U": (
+                primary_stop["U"]
+                if primary_stop
+                else (primary["phase_u_delta"] if primary else 0)
+            ),
+            "p2_output_samples": (
+                primary_stop["p2_output_samples"]
+                if primary_stop
+                else (primary["p2_output_samples"] if primary else 0)
+            ),
+            "W": None,
+            "u_over_s": primary_stop["u_over_s"] if primary_stop else None,
+            "w_over_s": None,
+            "w_verification_status": "unverified_no_p4",
+            "live_phase_u_delta": primary["phase_u_delta"] if primary else 0,
+            "live_phase_p2_output_samples": primary["p2_output_samples"] if primary else 0,
+            "live_phase_device_sched_slots": (
+                primary["live_device_sched_slots"] if primary else None
+            ),
+            "tail_integrity": primary_stop["tail_integrity"] if primary_stop else None,
+            "tail_integrity_reason": (
+                primary_stop["tail_integrity_reason"] if primary_stop else None
+            ),
+            "tail_reconciliation": primary_stop["tail_reconciliation"] if primary_stop else None,
+            "tail_missing_slots": primary_stop["tail_missing_slots"] if primary_stop else 0,
+            "tail_missing_range": primary_stop["tail_missing_range"] if primary_stop else None,
+            "s_minus_u": stop_losses.get("s_minus_u") if primary_stop else None,
+            "u_minus_p2_output": stop_losses.get("u_minus_p2_output") if primary_stop else None,
+            "u_minus_w": None,
+            "firmware_unaccounted_slots": (
+                stop_losses.get("firmware_unaccounted_slots") if primary_stop else None
+            ),
+            "pending_samples_device": (
+                stop_pending.get("device_pending_samples")
+                if primary_stop
+                else (primary["pending_samples_device"] if primary else None)
+            ),
+            "ring_high_watermark": (
+                stop_dev.get("ring_high_watermark")
+                if primary_stop
+                else (primary["ring_high_watermark"] if primary else None)
+            ),
+            "ring_drop_slots": (
+                stop_losses.get("ring_drop_slots")
+                if primary_stop
+                else (primary["ring_drop_slots"] if primary else None)
+            ),
+            "spi_error_slots": (
+                stop_losses.get("spi_error_slots")
+                if primary_stop
+                else (primary["spi_error_slots"] if primary else None)
+            ),
+            "missed_period_slots": (
+                stop_losses.get("missed_period_slots")
+                if primary_stop
+                else (primary["missed_period_slots"] if primary else None)
+            ),
+            "tx_discard_slots": (
+                stop_losses.get("tx_discard_slots")
+                if primary_stop
+                else (primary["tx_discard_slots"] if primary else None)
+            ),
+            "oldest_age_ms": (
+                stop_dev.get("oldest_age_ms")
+                if primary_stop
+                else (primary["oldest_age_ms"] if primary else None)
+            ),
+            "timing_anomaly_slots": (
+                stop_dev.get("timing_anomaly_slots")
+                if primary_stop
+                else (primary["timing_anomaly_slots"] if primary else None)
+            ),
             "final_stop_device_stats": (
                 self.evidence.report.get("device_stats", {}).get("final_stop")
             ),
             "phases": dict(self._phase_exp_summaries),
+            "stop_intervals": dict(self._stop_interval_summaries),
+            "quality_assessment": assessment,
         }
 
     @contextmanager
@@ -580,6 +1082,16 @@ class LinkAcceptance:
         if command == ControlCommandType.START_SESSION:
             payload["collection_mode"] = "emg_only"
             payload["emg_only_auto_resume_on_disconnect"] = True
+            self._session_p2_output_start = self.runtime.sample_accounting.consumed
+            self._session_p2_drop_start = self.runtime.sample_accounting.drop_overflow
+            self._session_std_output_start = self.runtime.standardized_accounting.consumed
+            self._session_notif_overflow_start = (
+                self.source.notification_accounting()["overflow"]
+                if self.source is not None
+                else 0
+            )
+            self._last_session_stopped_payload = None
+            self._session_had_controlled_disconnect = False
         self.runtime.handle_command(
             ControlCommand(
                 command,
@@ -592,6 +1104,8 @@ class LinkAcceptance:
         while not self.status_queue.empty():
             status = self.status_queue.get_nowait()
             self.evidence.event("p2_status", payload=asdict(status))
+            if status.event_type == StatusEventType.SESSION_STOPPED:
+                self._last_session_stopped_payload = dict(status.payload)
             if status.event_type == StatusEventType.ERROR:
                 if status.payload.get("traceback"):
                     with (self.evidence.path / "errors.log").open("a", encoding="utf-8") as log:
@@ -677,6 +1191,8 @@ class LinkAcceptance:
         """Wait for the operator with acquisition stopped, then verify a fresh live baseline."""
         with self.phase("disconnect_readiness") as phase:
             self.command(ControlCommandType.STOP_SESSION)
+            stop_stats = self._capture_device_stats("disconnect_readiness", phase)
+            self._record_stop_interval_summary("disconnect_readiness", phase, stop_stats)
             if self.initial_monitor is not None:
                 self.initial_monitor.stop()
                 self.evidence.event("initial_hci_monitor_stopped", self.now())
@@ -729,6 +1245,7 @@ class LinkAcceptance:
             samples_at_reconnect: int | None = None
             notifications_at_reconnect: int | None = None
             if recovery:
+                self._session_had_controlled_disconnect = True
                 self._recovery_window_active = True
                 self.source.set_reconnect_deadline(deadline)
                 phase["reconnect_policy"] = "retry_until_observation_deadline"
@@ -862,6 +1379,7 @@ class LinkAcceptance:
                         self.runtime.standardized_accounting.consumed - std_out_start
                     ),
                     pending_micro_batch_samples=int(self.runtime._micro_batcher.sample_count),
+                    pending_reorder_samples=int(self.runtime._reorder.pending_samples),
                     elapsed_s=elapsed,
                     arrival_hz=phase["arrival_hz"],
                     max_host_gap_ms=samples.max_host_gap_ms,
@@ -1133,7 +1651,8 @@ class LinkAcceptance:
                 self.command(ControlCommandType.STOP_SESSION)
                 phase["stop_ack_required"] = False
                 phase["local_collection_stopped"] = not self.source.is_streaming
-                self._capture_device_stats("stop_hold", phase)
+                stop_stats = self._capture_device_stats("stop_hold", phase)
+                self._record_stop_interval_summary("stop_hold", phase, stop_stats)
                 start = self.now()
                 while (self.now() - start) / 1e9 < self.options.stop_seconds:
                     if not self.transport.is_connected():
@@ -1155,7 +1674,8 @@ class LinkAcceptance:
                 self.evidence.report["recovery_validation"] = "skipped_by_operator"
             with self.phase("final_stop") as phase:
                 self.command(ControlCommandType.STOP_SESSION)
-                self._capture_device_stats("final_stop", phase)
+                final_stats = self._capture_device_stats("final_stop", phase)
+                self._record_stop_interval_summary("final_stop", phase, final_stats)
             return selected.device_id
         finally:
             active_error = sys.exc_info()[0] is not None
@@ -1203,7 +1723,10 @@ class LinkAcceptance:
                 info = _serialize_device_info(self.source.device_info)
                 if info is not None:
                     self.evidence.report["device_info"] = info
-                self.evidence.report["exp_summary"] = self._build_report_exp_summary()
+                completed_ok = (not active_error) and (not errors)
+                summary = self._build_report_exp_summary(execution_completed=completed_ok)
+                self.evidence.report["exp_summary"] = summary
+                self.evidence.report["quality_assessment"] = summary["quality_assessment"]
             self.evidence.report["link_final"] = self.snapshot()
             self.evidence.report["cleanup"]["ble"] = {
                 "disconnected": not self.transport.is_connected(),

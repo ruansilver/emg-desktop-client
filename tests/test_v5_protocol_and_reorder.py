@@ -866,3 +866,104 @@ def test_mock_v5_fault_injection_short_tail_conflict_and_reorder() -> None:
         assert src.read_batch() is None
         assert src.diagnostics.invalid_delta_count == 1
         assert math.isfinite(src.diagnostics.effective_hz)
+
+
+# =========================================================================
+# 5. S021 Normal STOP_STREAM Upper-Bound Tail Reconciliation
+# =========================================================================
+
+
+def test_s021_reorder_reconcile_stop_upper_bound_cases() -> None:
+    # 1. Exact normal short tail (S014 epoch 1: end_slot=10151, last slot 10150)
+    rb = EmgReorderBuffer(sample_rate_hz=1000, reorder_window_seconds=0.15)
+    rb.push(_make_v5_batch(list(range(10146, 10151)), 1_000_000_000, stream_id=2), 1_000_000_000)
+    rb.flush_all()
+    rec_ok = rb.reconcile_stop_upper_bound(
+        stream_id=2, end_slot=10151, now_host_ns=1_010_000_000, source_epoch_id=0
+    )
+    assert rec_ok.status == "complete"
+    assert rec_ok.missing_gap is None
+    assert rb.diagnostics.confirmed_missing_slots == 0
+    assert rb.next_expected_slot == 10151
+
+    # 2. Tail missing 1 (S014 epoch 0: end_slot=30163, last slot 30161 -> next_expected=30162)
+    rb_miss = EmgReorderBuffer(sample_rate_hz=1000, reorder_window_seconds=0.15)
+    rb_miss.push(
+        _make_v5_batch(list(range(30156, 30162)), 2_000_000_000, stream_id=1),
+        2_000_000_000,
+    )
+    rb_miss.flush_all()
+    assert rb_miss.next_expected_slot == 30162
+    rec_miss = rb_miss.reconcile_stop_upper_bound(
+        stream_id=1, end_slot=30163, now_host_ns=2_010_000_000, source_epoch_id=0
+    )
+    assert rec_miss.status == "tail_missing"
+    assert rec_miss.observed_next_expected_slot == 30162
+    assert rec_miss.missing_gap is not None
+    assert (rec_miss.missing_gap.start_slot, rec_miss.missing_gap.end_slot) == (30162, 30163)
+    assert rec_miss.missing_gap.missing_count == 1
+    assert rb_miss.diagnostics.confirmed_missing_slots == 1
+    assert rb_miss.diagnostics.settled_gap_count == 1
+    assert rb_miss.next_expected_slot == 30163
+
+    # 3. Cross-epoch same stream_id=1 (reboot with new source_epoch_id=1):
+    #    must NOT compare old epoch's next_expected_slot (30163) against new end_slot (5)!
+    rec_cross_empty_miss = rb_miss.reconcile_stop_upper_bound(
+        stream_id=1,
+        end_slot=5,
+        now_host_ns=3_000_000_000,
+        source_epoch_id=1,
+        start_slot_bound=0,
+    )
+    assert rec_cross_empty_miss.status == "tail_missing"
+    assert rec_cross_empty_miss.missing_gap is not None
+    assert (
+        rec_cross_empty_miss.missing_gap.start_slot,
+        rec_cross_empty_miss.missing_gap.end_slot,
+    ) == (0, 5)
+    assert rb_miss.diagnostics.confirmed_missing_slots == 6
+
+    # 4. Empty stream with end_slot=0 vs end_slot>0 without known start boundary
+    rb_empty = EmgReorderBuffer(sample_rate_hz=1000, reorder_window_seconds=0.15)
+    rec_zero = rb_empty.reconcile_stop_upper_bound(
+        stream_id=1, end_slot=0, now_host_ns=1_000_000_000, source_epoch_id=0, start_slot_bound=0
+    )
+    assert rec_zero.status == "empty"
+    assert rb_empty.diagnostics.confirmed_missing_slots == 0
+
+    rec_unk = rb_empty.reconcile_stop_upper_bound(
+        stream_id=1,
+        end_slot=10,
+        now_host_ns=1_000_000_000,
+        source_epoch_id=0,
+        start_slot_bound=None,
+    )
+    assert rec_unk.status == "unknown"
+    assert rec_unk.reason == "stop_stream_start_boundary_unknown"
+    assert rb_empty.diagnostics.confirmed_missing_slots == 0
+
+    # 5. Contradictory end_slot behind received -> unknown, no fabricated gap
+    rb_behind = EmgReorderBuffer(sample_rate_hz=1000, reorder_window_seconds=0.15)
+    rb_behind.push(_make_v5_batch([0, 1, 2, 3, 4, 5], 1_000_000_000, stream_id=1), 1_000_000_000)
+    rb_behind.flush_all()
+    rec_behind = rb_behind.reconcile_stop_upper_bound(
+        stream_id=1, end_slot=4, now_host_ns=1_010_000_000, source_epoch_id=0
+    )
+    assert rec_behind.status == "unknown"
+    assert rec_behind.reason == "stop_stream_end_slot_behind_received"
+    assert rb_behind.diagnostics.confirmed_missing_slots == 0
+
+    # 6. Multi-epoch current_stream_unique_accepted vs cumulative unique_valid_slots_accepted
+    rb_multi = EmgReorderBuffer(sample_rate_hz=1000, reorder_window_seconds=0.15)
+    rb_multi.push(
+        _make_v5_batch([0, 1, 2, 3], 1_000_000_000, stream_id=1, clock_epoch_id=0),
+        1_000_000_000,
+    )
+    rb_multi.push(
+        _make_v5_batch([0, 1], 2_000_000_000, stream_id=1, clock_epoch_id=1),
+        2_000_000_000,
+    )
+    snap = rb_multi.diagnostics_snapshot()
+    assert snap["unique_valid_slots_accepted"] == 6
+    assert snap["current_stream_unique_accepted"] == 2
+

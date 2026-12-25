@@ -40,6 +40,7 @@ from emg_client.emg.ble_source import (
     BleGattTransport,
     NonV5FirmwareError,
     V5HardwareFaultError,
+    V5StopStreamContext,
     calculate_reconnect_backoff_ms,
     filter_and_rank_discovered_devices,
 )
@@ -216,6 +217,11 @@ class P2EmgRuntime:
         self._session_device_id: str | None = None
         self._session_device_uid_hex: str | None = None
         self._session_hardware_rate_hz: int = self._source.sample_rate_hz
+        self._active_stream_boot_id: int | None = None
+        self._active_stream_source_epoch: int | None = None
+        self._active_stream_id_started: int = 0
+        self._active_stream_start_slot_bound: int | None = None
+        self._last_stop_reconciliation: dict[str, Any] | None = None
         self._saved_source_auto_reconnect: bool | None = None
         self._clock_probe_interval_sec: float = max(0.001, float(clock_probe_interval_sec))
         self._last_clock_probe_mono_ns: int = 0
@@ -293,6 +299,195 @@ class P2EmgRuntime:
         ):
             self._source._enable_auto_reconnect = self._saved_source_auto_reconnect
             self._saved_source_auto_reconnect = None
+
+    def _mark_tail_unknown(self, reason: str) -> None:
+        """Mark session tail integrity as unknown without overwriting an earlier unknown reason."""
+        if self._tail_integrity != "unknown":
+            self._tail_integrity = "unknown"
+            self._tail_integrity_reason = reason
+        elif not self._tail_integrity_reason:
+            self._tail_integrity_reason = reason
+
+    def _record_started_ble_stream_boundary(self, *, start_slot_bound: int | None) -> None:
+        """Capture started/resumed BLE stream identity and recording slot lower bound."""
+        if not isinstance(self._source, BleakEmgSource):
+            self._active_stream_boot_id = None
+            self._active_stream_source_epoch = None
+            self._active_stream_id_started = 0
+            self._active_stream_start_slot_bound = None
+            return
+        ident = self._source.active_stream_identity
+        if ident is not None:
+            self._active_stream_boot_id = ident.boot_id
+            self._active_stream_source_epoch = ident.source_epoch_id
+            self._active_stream_id_started = ident.stream_id
+        else:
+            fad0 = self._source.fad0_capabilities
+            self._active_stream_boot_id = (
+                fad0.boot_id if fad0 is not None else self._source.link_diagnostics.fad0_boot_id
+            )
+            self._active_stream_source_epoch = self._source.clock_epoch_id
+            self._active_stream_id_started = self._source.active_stream_id
+        self._active_stream_start_slot_bound = start_slot_bound
+
+    def _reconcile_stop_stream_tail(
+        self,
+        *,
+        stop_resp: Any,
+        stop_ctx: V5StopStreamContext | None,
+        stop_errors: list[dict[str, str]],
+        record_to_storage: bool,
+    ) -> dict[str, Any]:
+        """Reconcile normal V5 STOP_STREAM exclusive upper bound after draining & flushing tail."""
+        assert isinstance(self._source, BleakEmgSource)
+        response_status = (
+            stop_ctx.response_status
+            if stop_ctx is not None
+            else self._source.link_diagnostics.stop_response_status
+        )
+        result: dict[str, Any] = {
+            "status": "unknown",
+            "reason": None,
+            "response_status": response_status,
+            "device_id": stop_ctx.device_id if stop_ctx is not None else self._source.device_id,
+            "device_uid_hex": stop_ctx.device_uid_hex if stop_ctx is not None else None,
+            "boot_id": stop_ctx.boot_id if stop_ctx is not None else None,
+            "expected_boot_id": self._active_stream_boot_id,
+            "stream_id": getattr(stop_resp, "stream_id", None) if stop_resp is not None else None,
+            "requested_stream_id": (
+                stop_ctx.requested_stream_id
+                if stop_ctx is not None
+                else self._active_stream_id_started
+            ),
+            "source_epoch_id": stop_ctx.source_epoch_id if stop_ctx is not None else None,
+            "end_slot": getattr(stop_resp, "end_slot", None) if stop_resp is not None else None,
+            "drained_flag": (
+                getattr(stop_resp, "drained_flag", None) if stop_resp is not None else None
+            ),
+            "observed_next_expected_slot": self._reorder.next_expected_slot,
+            "final_next_expected_slot": self._reorder.next_expected_slot,
+            "tail_missing_slots": 0,
+            "tail_missing_range": None,
+        }
+
+        def _fail_unknown(reason: str) -> dict[str, Any]:
+            result["status"] = "unknown"
+            result["reason"] = reason
+            self._mark_tail_unknown(reason)
+            return result
+
+        if stop_errors:
+            ops = [e.get("operation", "") for e in stop_errors]
+            reason = (
+                "stop_stream_drain_failed"
+                if "drain_buffered_stream" in ops
+                else "stop_stream_failed"
+            )
+            return _fail_unknown(reason)
+
+        if stop_ctx is None or stop_resp is None:
+            reason_map = {
+                "timeout": "stop_stream_timeout",
+                "rejected": "stop_stream_rejected",
+                "disconnected_before_write": "stop_stream_disconnected",
+                "write_failed": "stop_stream_write_failed",
+                "not_requested": "stop_stream_not_requested",
+            }
+            return _fail_unknown(reason_map.get(response_status, "stop_stream_missing_ack"))
+
+        if stop_ctx.disconnected_during_stop:
+            return _fail_unknown("stop_stream_disconnected")
+
+        if (
+            self._session_device_id is not None
+            and stop_ctx.device_id != self._session_device_id
+        ):
+            return _fail_unknown("stop_stream_device_mismatch")
+
+        if (
+            self._session_device_uid_hex is not None
+            and stop_ctx.device_uid_hex is not None
+            and stop_ctx.device_uid_hex != self._session_device_uid_hex
+        ):
+            return _fail_unknown("stop_stream_device_uid_mismatch")
+
+        expected_boot = self._active_stream_boot_id
+        if expected_boot is None and stop_ctx.started_identity is not None:
+            expected_boot = stop_ctx.started_identity.boot_id
+        if (
+            stop_ctx.boot_id is None
+            or expected_boot is None
+            or stop_ctx.boot_id != expected_boot
+        ):
+            return _fail_unknown("stop_stream_boot_id_mismatch")
+
+        if (
+            stop_ctx.response_status == "stream_mismatch"
+            or stop_ctx.requested_stream_id <= 0
+            or stop_resp.stream_id != stop_ctx.requested_stream_id
+            or (
+                self._active_stream_id_started > 0
+                and stop_resp.stream_id != self._active_stream_id_started
+            )
+        ):
+            return _fail_unknown("stop_stream_id_mismatch")
+
+        if (
+            stop_ctx.source_epoch_id is not None
+            and self._reorder.source_epoch_id == stop_ctx.source_epoch_id
+        ):
+            epoch_ident = self._source.stream_identity_for_epoch(stop_ctx.source_epoch_id)
+            if epoch_ident is not None and (
+                epoch_ident.boot_id != stop_ctx.boot_id
+                or epoch_ident.stream_id != stop_resp.stream_id
+                or epoch_ident.device_id != stop_ctx.device_id
+            ):
+                return _fail_unknown("stop_stream_epoch_identity_mismatch")
+
+        if int(getattr(stop_resp, "drained_flag", 0)) != 1:
+            return _fail_unknown("stop_stream_not_drained")
+
+        matches_resampler_epoch = (
+            self._reorder.source_epoch_id == stop_ctx.source_epoch_id
+            and self._reorder.active_stream_id == stop_resp.stream_id
+        )
+        out_epoch = (
+            self._recording.resampler.active_output_epoch
+            if matches_resampler_epoch
+            else None
+        )
+        last_s = self._recording._gap_last_s if matches_resampler_epoch else None
+
+        rec = self._reorder.reconcile_stop_upper_bound(
+            stream_id=int(stop_resp.stream_id),
+            end_slot=int(stop_resp.end_slot),
+            now_host_ns=self._source.clock_mono_ns(),
+            source_epoch_id=stop_ctx.source_epoch_id,
+            start_slot_bound=self._active_stream_start_slot_bound,
+            output_clock_epoch=out_epoch,
+            stream_last_s=last_s,
+        )
+        result["status"] = rec.status
+        result["reason"] = rec.reason
+        result["observed_next_expected_slot"] = rec.observed_next_expected_slot
+        result["final_next_expected_slot"] = self._reorder.next_expected_slot
+
+        if rec.status == "unknown":
+            self._mark_tail_unknown(rec.reason or "stop_stream_tail_unverified")
+            return result
+
+        if rec.status == "tail_missing" and rec.missing_gap is not None:
+            result["tail_missing_slots"] = rec.missing_gap.missing_count
+            result["tail_missing_range"] = [
+                rec.missing_gap.start_slot,
+                rec.missing_gap.end_slot,
+            ]
+            if record_to_storage:
+                self._enqueue_recording(
+                    EmgRecordedPacket(slot_gap_intervals=(rec.missing_gap,)),
+                    record_to_storage=True,
+                )
+        return result
 
     def _compute_recording_duration_sec(self) -> float | None:
         wall_s: float | None = None
@@ -657,6 +852,7 @@ class P2EmgRuntime:
             return
 
         resume_host_ns = self._source.clock_mono_ns()
+        self._record_started_ble_stream_boundary(start_slot_bound=0)
         self._emit_disconnect_gap_to_storage(end_host_ns=resume_host_ns, resumed=True)
         self._reconnecting_for_resume = False
         self._reconnect_attempt_index = 0
@@ -1717,6 +1913,11 @@ class P2EmgRuntime:
             self._recording_complete = True
             self._tail_integrity = "verified"
             self._tail_integrity_reason = None
+            self._active_stream_boot_id = None
+            self._active_stream_source_epoch = None
+            self._active_stream_id_started = 0
+            self._active_stream_start_slot_bound = None
+            self._last_stop_reconciliation = None
             self._disconnect_count = 0
             self._disconnect_ended_session = False
             self._resume_rejected = False
@@ -1773,8 +1974,9 @@ class P2EmgRuntime:
                     boundary = self._source.reset_stream_session_boundary()
                     if boundary.discarded is not None:
                         self._accept_raw(boundary.discarded, record_to_storage=False)
-                    floor = (self._reorder.max_seen_tick if self._reorder.source_epoch_id
-                             == boundary.clock_epoch_id else None)
+                    same_epoch = self._reorder.source_epoch_id == boundary.clock_epoch_id
+                    floor = self._reorder.max_seen_tick if same_epoch else None
+                    slot_floor = self._reorder.max_seen_slot if same_epoch else None
                     self._micro_batcher.clear()
                     capture = replace(requested_emg, sample_rate_hz=self._source.sample_rate_hz)
                     capture.validate()
@@ -1795,6 +1997,9 @@ class P2EmgRuntime:
                     )
                     self._reset_reorder(capture, floor)
                     self._locked_capture_spec = capture
+                    self._record_started_ble_stream_boundary(
+                        start_slot_bound=(slot_floor + 1) if slot_floor is not None else None,
+                    )
                 else:
                     if "config" in cmd.payload:
                         self._configure_source(requested_emg)
@@ -1816,9 +2021,14 @@ class P2EmgRuntime:
                     self._locked_capture_spec = capture
                     if self._preview_enabled and self._source.is_streaming:
                         self._source.reset_stream_session_boundary()
+                    started_fresh = False
                     if not self._source.is_streaming:
                         operation = "start_stream"
                         self._source.start_stream()
+                        started_fresh = True
+                    self._record_started_ble_stream_boundary(
+                        start_slot_bound=0 if started_fresh else None,
+                    )
                 self._session_active = True
                 self._session_device_id = self._source.device_id
                 self._session_hardware_rate_hz = self._source.sample_rate_hz
@@ -1916,11 +2126,9 @@ class P2EmgRuntime:
                             )
                             self._consume_ordered(tail_batches, record_to_storage=True)
                         if not self._reorder.mark_drain_state.completed:
-                            self._tail_integrity = "unknown"
-                            self._tail_integrity_reason = "mark_record_end_incomplete"
+                            self._mark_tail_unknown("mark_record_end_incomplete")
                     except (RuntimeError, ConnectionError, TimeoutError, BleCommandRejected):
-                        self._tail_integrity = "unknown"
-                        self._tail_integrity_reason = "mark_record_end_failed"
+                        self._mark_tail_unknown("mark_record_end_failed")
                 self._drain_received_tail(record_to_storage=True)
                 self._finish_recording(record_to_storage=True)
                 self._session_wall_end_mono_ns = self._source.clock_mono_ns()
@@ -1942,16 +2150,22 @@ class P2EmgRuntime:
                 return True
 
             # Standard stop path (low-level callers without preview, or SHUTDOWN):
-            # send V5 STOP_STREAM while keeping the Phase 1 link alive.
+            # send V5 STOP_STREAM while keeping the Phase 1 link alive, drain & flush received
+            # tail packets first, then reconcile exclusive upper bound [start, end_slot).
             stop_errors: list[dict[str, str]] = []
             stop_resp: Any = None
+            stop_ctx: V5StopStreamContext | None = None
             was_session_active = self._session_active
             if was_session_active:
                 self._maybe_send_clock_probe(force=True)
             try:
                 if self._source.is_streaming:
                     stop_resp = self._source.stop_stream()
+                    if isinstance(self._source, BleakEmgSource):
+                        stop_ctx = self._source.last_stop_context
             except Exception as exc:
+                if isinstance(self._source, BleakEmgSource):
+                    stop_ctx = self._source.last_stop_context
                 error = {"error": f"Error stopping EMG stream ({type(exc).__name__}): {exc}",
                          "operation": "stop_stream", "error_type": type(exc).__name__}
                 stop_errors.append(error)
@@ -1959,13 +2173,6 @@ class P2EmgRuntime:
                     StatusEventType.ERROR, correlation_id=cmd.command_id,
                     payload={**error, "traceback": traceback.format_exc()},
                 )
-            if (
-                was_session_active
-                and isinstance(self._source, BleakEmgSource)
-                and (stop_resp is None or getattr(stop_resp, "drained_flag", 0) != 1)
-            ):
-                self._tail_integrity = "unknown"
-                self._tail_integrity_reason = "stop_stream_not_drained"
             record_stop_tail = self._session_active or not self._preview_enabled
             try:
                 self._drain_received_tail(record_to_storage=record_stop_tail)
@@ -1982,17 +2189,48 @@ class P2EmgRuntime:
                 self._finish_recording(record_to_storage=True)
             else:
                 self._micro_batcher.clear()
+            stop_reconciliation: dict[str, Any] | None = None
+            if was_session_active and isinstance(self._source, BleakEmgSource):
+                stop_reconciliation = self._reconcile_stop_stream_tail(
+                    stop_resp=stop_resp,
+                    stop_ctx=stop_ctx,
+                    stop_errors=stop_errors,
+                    record_to_storage=record_stop_tail,
+                )
+                self._last_stop_reconciliation = stop_reconciliation
             if was_session_active:
                 self._session_wall_end_mono_ns = self._source.clock_mono_ns()
             self._session_active = False
             self._restore_source_auto_reconnect()
             payload = self.build_telemetry_payload(live_rate=False)
             if isinstance(self._source, BleakEmgSource):
-                payload["quality_metrics"]["stop_command"] = {
+                stop_cmd_meta: dict[str, Any] = {
                     "ack_required": False,
-                    "response_status": self._source.link_diagnostics.stop_response_status,
+                    "response_status": (
+                        stop_ctx.response_status
+                        if stop_ctx is not None
+                        else self._source.link_diagnostics.stop_response_status
+                    ),
                     "connected_after_local_stop": self._source.is_connected,
                 }
+                if stop_reconciliation is not None:
+                    stop_cmd_meta.update(
+                        stream_id=stop_reconciliation["stream_id"],
+                        requested_stream_id=stop_reconciliation["requested_stream_id"],
+                        boot_id=stop_reconciliation["boot_id"],
+                        source_epoch_id=stop_reconciliation["source_epoch_id"],
+                        end_slot=stop_reconciliation["end_slot"],
+                        drained_flag=stop_reconciliation["drained_flag"],
+                        observed_next_expected_slot=stop_reconciliation[
+                            "observed_next_expected_slot"
+                        ],
+                        final_next_expected_slot=stop_reconciliation["final_next_expected_slot"],
+                        tail_reconciliation=stop_reconciliation["status"],
+                        tail_reconciliation_reason=stop_reconciliation["reason"],
+                        tail_missing_slots=stop_reconciliation["tail_missing_slots"],
+                        tail_missing_range=stop_reconciliation["tail_missing_range"],
+                    )
+                payload["quality_metrics"]["stop_command"] = stop_cmd_meta
             if stop_errors:
                 # The final snapshot is persisted in quality.json by the normal P4 path.
                 # SESSION_STOPPED marks producer completion, not a successful device ACK.

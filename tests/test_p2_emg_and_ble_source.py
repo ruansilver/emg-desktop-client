@@ -528,3 +528,575 @@ def test_spawn_p2_emg_process_2000hz_live_streaming_hot_reload_and_clean_exit() 
     exit_codes = supervisor.shutdown_all(timeout_sec=5.0)
     assert exit_codes == {ProcessRole.P2_EMG: 0}
     assert mp.active_children() == []
+
+
+# =========================================================================
+# S021 · Real P2 Normal STOP_STREAM Tail Reconciliation Regression Suite
+# =========================================================================
+
+
+def _drain_status_until(status_q: queue.Queue, target: StatusEventType) -> dict:
+    found = None
+    while not status_q.empty():
+        ev = status_q.get_nowait()
+        if ev.event_type == target:
+            found = ev.payload
+    assert found is not None, f"Expected status event {target}"
+    return found
+
+
+def _make_p2_ble_runtime(
+    tmp_path: Path,
+    transport: SimulatedBleGattTransport,
+    clock: VirtualClock,
+    *,
+    sample_rate_hz: int = 1000,
+) -> tuple[P2EmgRuntime, BleakEmgSource, queue.Queue, queue.Queue]:
+    cfg = AppConfig()
+    cfg.data_root_dir = str(tmp_path)
+    cfg.collection_mode = "emg_only"
+    cfg.emg.source_kind = "ble"
+    cfg.emg.target_device_id = "FA:05:9D:5C:23:C4"
+    cfg.emg.sample_rate_hz = sample_rate_hz
+    cfg.emg.resampler = cfg.emg.resampler.__class__(
+        enabled=True, target_sample_rate_hz=sample_rate_hz
+    )
+    cfg.emg.enable_bandpass = False
+    cfg.emg.enable_notch = False
+    cfg.emg.validate()
+    source = BleakEmgSource(
+        device_id="FA:05:9D:5C:23:C4",
+        sample_rate_hz=sample_rate_hz,
+        ble_config=BleDeviceConfig(sampling_rate=sample_rate_hz),
+        transport=transport,
+        clock_fn=clock.now_mono_ns,
+        sleep_fn=clock.sleep,
+    )
+    data_q: queue.Queue = queue.Queue(maxsize=1024)
+    status_q: queue.Queue = queue.Queue()
+    runtime = P2EmgRuntime(
+        cfg,
+        queue.Queue(),
+        status_q,
+        emg_data_queue=data_q,
+        source=source,
+        ble_transport=transport,
+    )
+    return runtime, source, data_q, status_q
+
+
+def test_s021_p2_stop_reproduces_s014_tail_missing_1_and_writes_slot_gap(tmp_path: Path) -> None:
+    """Reproduce S014 epoch 0 (boot_id=1667771626, drained=1, end_slot=30163, next=30162)."""
+    from emg_client.emg.contracts import V5Fad3Flags
+    from emg_client.emg.parser import decode_stop_stream_resp, encode_fad3_v5_packet
+
+    # Real S014 epoch 0 STOP_STREAM ACK bytes from 证据/S014/20261225-实测摘要.json
+    s014_stop = decode_stop_stream_resp(bytes.fromhex("058500090001000075d301000000000001cc4bde"))
+    assert (s014_stop.stream_id, s014_stop.end_slot, s014_stop.drained_flag) == (1, 30163, 1)
+
+    clock = VirtualClock()
+    dev = BleDiscoveredDevice(
+        "FA:05:9D:5C:23:C4", "CQUT BCI", -45, (BleConstants.SERVICE_UUID_PRIMARY,)
+    )
+    transport = SimulatedBleGattTransport(
+        discovered_devices=[dev],
+        boot_id=1667771626,
+        device_uid=0xD69B45CDE37F5EDA,
+        negotiated_mtu=247,
+    )
+    runtime, source, data_q, status_q = _make_p2_ble_runtime(tmp_path, transport, clock)
+    runtime.handle_command(
+        ControlCommand(
+            ControlCommandType.START_SESSION,
+            ProcessRole.P2_EMG,
+            "start-s014-e0",
+            {"session_id": "s014-e0", "collection_mode": "emg_only"},
+        )
+    )
+    _drain_status_until(status_q, StatusEventType.SESSION_STARTED)
+
+    # Deliver tail packet ending at slot 30161 (so next_expected_slot == 30162),
+    # while STOP_STREAM reports drained_flag=1 and end_slot=30163.
+    adc = np.full((6, 16), 33768, dtype=np.uint16)
+    pkt = encode_fad3_v5_packet(
+        stream_id=1,
+        packet_seq=5026,
+        first_slot=30156,
+        timestamps_us=[30_159_000 + i * 1000 for i in range(6)],
+        raw_adc=adc,
+        flags=int(V5Fad3Flags.TIMING_ANOMALY),
+    )
+    transport.push_fad3_packet(pkt)
+    clock.advance_ms(6.0)
+    runtime.acquire_and_process_once(read_timeout_s=0.0)
+    assert runtime._reorder.next_expected_slot == 30162
+
+    transport.stop_stream_end_slot_override = 30163
+    transport.stop_stream_drained_flag = 1
+    runtime.handle_command(
+        ControlCommand(ControlCommandType.STOP_SESSION, ProcessRole.P2_EMG, "stop-s014-e0")
+    )
+    stopped = _drain_status_until(status_q, StatusEventType.SESSION_STOPPED)
+
+    # Known missing tail slot [30162, 30163) recorded; zero fake raw points synthesized!
+    assert stopped["confirmed_missing_slots"] == 1
+    assert stopped["reorder_quality"]["confirmed_missing_slots"] == 1
+    assert stopped["reorder_quality"]["settled_gap_count"] == 1
+    assert stopped["reorder_quality"]["next_expected_slot"] == 30163
+    assert stopped["sample_accounting"]["enqueued"] == 6
+    assert stopped["tail_integrity"] == "verified"
+    stop_cmd = stopped["quality_metrics"]["stop_command"]
+    assert stop_cmd["tail_reconciliation"] == "tail_missing"
+    assert stop_cmd["tail_missing_slots"] == 1
+    assert stop_cmd["tail_missing_range"] == [30162, 30163]
+    assert stop_cmd["observed_next_expected_slot"] == 30162
+    assert stop_cmd["final_next_expected_slot"] == 30163
+    assert stop_cmd["end_slot"] == 30163
+    assert stop_cmd["boot_id"] == 1667771626
+
+    # Verify exact half-open SlotGapInterval [30162, 30163) is emitted to P4 and persisted to CSV!
+    packets = []
+    while not data_q.empty():
+        packets.append(data_q.get_nowait())
+    emitted_gaps = [g for p in packets for g in p.slot_gap_intervals]
+    assert len(emitted_gaps) == 1
+    assert (emitted_gaps[0].stream_id, emitted_gaps[0].start_slot, emitted_gaps[0].end_slot) == (
+        1,
+        30162,
+        30163,
+    )
+
+    p4_q: queue.Queue = queue.Queue()
+    for p in packets:
+        p4_q.put(p)
+    p4_status: queue.Queue = queue.Queue()
+    p4 = P4StorageRuntime(runtime.config, queue.Queue(), p4_status, emg_data_queue=p4_q)
+    p4.handle_command(
+        ControlCommand(
+            ControlCommandType.START_SESSION,
+            ProcessRole.P4_STORAGE,
+            "p4-start",
+            {"session_id": "s014-e0", "mode": "emg_only"},
+        )
+    )
+    p4.drain_all_queues()
+    p4.handle_command(
+        ControlCommand(
+            ControlCommandType.STOP_SESSION,
+            ProcessRole.P4_STORAGE,
+            "p4-stop",
+            {
+                "emg_quality_metrics": stopped["quality_metrics"],
+                "resampling_quality": stopped["resampling_quality"],
+                "reorder_quality": stopped["reorder_quality"],
+                "filter_epochs": stopped["filter_epochs"],
+                "tail_integrity": stopped["tail_integrity"],
+            },
+        )
+    )
+    _drain_status_until(p4_status, StatusEventType.SESSION_STOPPED)
+    assert p4._last_finalize_summary is not None
+    with ZipFile(p4._last_finalize_summary.zip_path, "r") as zf:
+        gap_rows = list(csv.DictReader(io.StringIO(zf.read("emg_slot_gaps.csv").decode("utf-8"))))
+    assert len(gap_rows) == 1
+    assert (int(gap_rows[0]["start_slot"]), int(gap_rows[0]["end_slot"])) == (30162, 30163)
+    assert int(gap_rows[0]["gap_slots"]) == 1
+    source.disconnect()
+
+
+def test_s021_p2_stop_normal_short_tail_10151_and_late_final_packets(tmp_path: Path) -> None:
+    """Cover S014 epoch 1 short tail 10151 and both late-final-packet drain paths."""
+    from emg_client.emg.contracts import V5Fad3Flags
+    from emg_client.emg.parser import decode_stop_stream_resp, encode_fad3_v5_packet
+
+    s014_e1_stop = decode_stop_stream_resp(
+        bytes.fromhex("058500120002000027a701000000000002673eff")
+    )
+    assert (s014_e1_stop.stream_id, s014_e1_stop.end_slot, s014_e1_stop.drained_flag) == (
+        2,
+        10151,
+        1,
+    )
+
+    clock = VirtualClock()
+    dev = BleDiscoveredDevice(
+        "FA:05:9D:5C:23:C4", "CQUT BCI", -45, (BleConstants.SERVICE_UUID_PRIMARY,)
+    )
+    transport = SimulatedBleGattTransport(
+        discovered_devices=[dev],
+        boot_id=1667771626,
+        device_uid=0xD69B45CDE37F5EDA,
+    )
+    runtime, source, _, status_q = _make_p2_ble_runtime(tmp_path, transport, clock)
+
+    # Case A: Normal short tail 10151 arriving during STOP_STREAM drain before FAD2 ACK
+    runtime.handle_command(
+        ControlCommand(
+            ControlCommandType.START_SESSION,
+            ProcessRole.P2_EMG,
+            "s1",
+            {"session_id": "short-tail-10151", "collection_mode": "emg_only"},
+        )
+    )
+    _drain_status_until(status_q, StatusEventType.SESSION_STARTED)
+    adc6 = np.full((6, 16), 33768, dtype=np.uint16)
+    adc5 = np.full((5, 16), 33768, dtype=np.uint16)
+    pkt_prev = encode_fad3_v5_packet(
+        stream_id=1,
+        packet_seq=1690,
+        first_slot=10140,
+        timestamps_us=[10_140_000 + i * 1000 for i in range(6)],
+        raw_adc=adc6,
+    )
+    pkt_short_tail = encode_fad3_v5_packet(
+        stream_id=1,
+        packet_seq=1691,
+        first_slot=10146,
+        timestamps_us=[10_146_000 + i * 1000 for i in range(5)],
+        raw_adc=adc5,
+        flags=int(V5Fad3Flags.SHORT_TAIL),
+    )
+    transport.push_fad3_packet(pkt_prev)
+    clock.advance_ms(6.0)
+    runtime.acquire_and_process_once(read_timeout_s=0.0)
+    # Deliver short tail during STOP_STREAM before ACK (simulating firmware ring drain)
+    transport.stop_stream_tail_packets = [pkt_short_tail]
+    transport.stop_stream_end_slot_override = 10151
+    runtime.handle_command(
+        ControlCommand(ControlCommandType.STOP_SESSION, ProcessRole.P2_EMG, "stop-s1")
+    )
+    stopped1 = _drain_status_until(status_q, StatusEventType.SESSION_STOPPED)
+    assert stopped1["tail_integrity"] == "verified"
+    assert stopped1["confirmed_missing_slots"] == 0
+    assert stopped1["reorder_quality"]["next_expected_slot"] == 10151
+    assert stopped1["quality_metrics"]["stop_command"]["tail_reconciliation"] == "complete"
+
+    # Case B: Out-of-order late packet fills exposed gap before reorder flush on STOP_STREAM
+    transport.stop_stream_end_slot_override = None
+    runtime.handle_command(
+        ControlCommand(
+            ControlCommandType.START_SESSION,
+            ProcessRole.P2_EMG,
+            "s2",
+            {"session_id": "late-ooo", "collection_mode": "emg_only"},
+        )
+    )
+    _drain_status_until(status_q, StatusEventType.SESSION_STARTED)
+    p0 = encode_fad3_v5_packet(
+        stream_id=2, packet_seq=0, first_slot=0,
+        timestamps_us=[1000 + i * 1000 for i in range(6)], raw_adc=adc6,
+    )
+    p1 = encode_fad3_v5_packet(
+        stream_id=2, packet_seq=1, first_slot=6,
+        timestamps_us=[7000 + i * 1000 for i in range(6)], raw_adc=adc6,
+    )
+    p2 = encode_fad3_v5_packet(
+        stream_id=2, packet_seq=2, first_slot=12,
+        timestamps_us=[13000 + i * 1000 for i in range(6)], raw_adc=adc6,
+    )
+    transport.push_fad3_packet(p0)
+    clock.advance_ms(6.0)
+    runtime.acquire_and_process_once(read_timeout_s=0.0)
+    transport.push_fad3_packet(p2)  # Exposes gap [6, 12); p2 buffered in reorder
+    clock.advance_ms(6.0)
+    runtime.acquire_and_process_once(read_timeout_s=0.0)
+    assert runtime._reorder.pending_samples == 6
+    # Late p1 arrives during STOP_STREAM -> must backfill BEFORE flush & reconcile!
+    transport.stop_stream_tail_packets = [p1]
+    transport.stop_stream_end_slot_override = 18
+    runtime.handle_command(
+        ControlCommand(ControlCommandType.STOP_SESSION, ProcessRole.P2_EMG, "stop-s2")
+    )
+    stopped2 = _drain_status_until(status_q, StatusEventType.SESSION_STOPPED)
+    assert stopped2["tail_integrity"] == "verified"
+    assert stopped2["confirmed_missing_slots"] == 0
+    assert stopped2["reorder_quality"]["next_expected_slot"] == 18
+    assert stopped2["quality_metrics"]["stop_command"]["tail_reconciliation"] == "complete"
+    source.disconnect()
+
+
+def test_s021_p2_stop_empty_stream_not_drained_timeout_and_mismatches(tmp_path: Path) -> None:
+    """Cover empty stream, drained_flag=0, STOP timeout, and stream_id/boot_id mismatch."""
+    clock = VirtualClock()
+    dev = BleDiscoveredDevice(
+        "FA:05:9D:5C:23:C4", "CQUT BCI", -45, (BleConstants.SERVICE_UUID_PRIMARY,)
+    )
+    transport = SimulatedBleGattTransport(discovered_devices=[dev], boot_id=0x11112222)
+    runtime, source, _, status_q = _make_p2_ble_runtime(tmp_path, transport, clock)
+
+    # 1. Empty stream with end_slot=0, drained=1 -> verified, 0 missing
+    runtime.handle_command(
+        ControlCommand(
+            ControlCommandType.START_SESSION,
+            ProcessRole.P2_EMG,
+            "empty0",
+            {"session_id": "empty0", "collection_mode": "emg_only"},
+        )
+    )
+    _drain_status_until(status_q, StatusEventType.SESSION_STARTED)
+    runtime.handle_command(
+        ControlCommand(ControlCommandType.STOP_SESSION, ProcessRole.P2_EMG, "stop-empty0")
+    )
+    s_empty0 = _drain_status_until(status_q, StatusEventType.SESSION_STOPPED)
+    assert s_empty0["tail_integrity"] == "verified"
+    assert s_empty0["confirmed_missing_slots"] == 0
+    assert s_empty0["quality_metrics"]["stop_command"]["tail_reconciliation"] == "empty"
+
+    # 2. Empty stream with end_slot=4, drained=1 -> exact missing [0, 4)
+    runtime.handle_command(
+        ControlCommand(
+            ControlCommandType.START_SESSION,
+            ProcessRole.P2_EMG,
+            "empty4",
+            {"session_id": "empty4", "collection_mode": "emg_only"},
+        )
+    )
+    _drain_status_until(status_q, StatusEventType.SESSION_STARTED)
+    transport.stop_stream_end_slot_override = 4
+    runtime.handle_command(
+        ControlCommand(ControlCommandType.STOP_SESSION, ProcessRole.P2_EMG, "stop-empty4")
+    )
+    s_empty4 = _drain_status_until(status_q, StatusEventType.SESSION_STOPPED)
+    assert s_empty4["confirmed_missing_slots"] == 4
+    assert s_empty4["quality_metrics"]["stop_command"]["tail_missing_range"] == [0, 4]
+
+    # 3. Timeout / not drained (drained_flag=0) -> unknown, NO fabricated gap
+    transport.stop_stream_end_slot_override = 10
+    transport.stop_stream_drained_flag = 0
+    runtime.handle_command(
+        ControlCommand(
+            ControlCommandType.START_SESSION,
+            ProcessRole.P2_EMG,
+            "undrained",
+            {"session_id": "undrained", "collection_mode": "emg_only"},
+        )
+    )
+    _drain_status_until(status_q, StatusEventType.SESSION_STARTED)
+    transport.push_fad3_v5_samples(np.full((6, 16), 33768, dtype=np.uint16), sample_rate_hz=1000)
+    clock.advance_ms(6.0)
+    runtime.acquire_and_process_once(read_timeout_s=0.0)
+    runtime.handle_command(
+        ControlCommand(ControlCommandType.STOP_SESSION, ProcessRole.P2_EMG, "stop-undrained")
+    )
+    s_undrained = _drain_status_until(status_q, StatusEventType.SESSION_STOPPED)
+    assert s_undrained["tail_integrity"] == "unknown"
+    assert s_undrained["tail_integrity_reason"] == "stop_stream_not_drained"
+    assert s_undrained["confirmed_missing_slots"] == 0
+
+    # 4. STOP_STREAM ACK timeout -> unknown, NO fabricated gap
+    transport.stop_stream_drained_flag = 1
+    transport.stop_stream_end_slot_override = None
+    runtime.handle_command(
+        ControlCommand(
+            ControlCommandType.START_SESSION,
+            ProcessRole.P2_EMG,
+            "timeout",
+            {"session_id": "timeout", "collection_mode": "emg_only"},
+        )
+    )
+    _drain_status_until(status_q, StatusEventType.SESSION_STARTED)
+    transport.push_fad3_v5_samples(np.full((6, 16), 33768, dtype=np.uint16), sample_rate_hz=1000)
+    clock.advance_ms(6.0)
+    runtime.acquire_and_process_once(read_timeout_s=0.0)
+    transport.drop_next_fad2_acks = 10  # Drop STOP_STREAM and QUERY_TXN ACKs
+    runtime.handle_command(
+        ControlCommand(ControlCommandType.STOP_SESSION, ProcessRole.P2_EMG, "stop-timeout")
+    )
+    s_timeout = _drain_status_until(status_q, StatusEventType.SESSION_STOPPED)
+    assert s_timeout["tail_integrity"] == "unknown"
+    assert s_timeout["tail_integrity_reason"] == "stop_stream_timeout"
+    assert s_timeout["confirmed_missing_slots"] == 0
+
+    # 5. Mismatched stream_id in STOP_STREAM ACK -> unknown, NO fabricated gap
+    transport.drop_next_fad2_acks = 0
+    runtime.handle_command(
+        ControlCommand(
+            ControlCommandType.START_SESSION,
+            ProcessRole.P2_EMG,
+            "mismatch",
+            {"session_id": "mismatch", "collection_mode": "emg_only"},
+        )
+    )
+    _drain_status_until(status_q, StatusEventType.SESSION_STARTED)
+    transport.push_fad3_v5_samples(np.full((6, 16), 33768, dtype=np.uint16), sample_rate_hz=1000)
+    clock.advance_ms(6.0)
+    runtime.acquire_and_process_once(read_timeout_s=0.0)
+    transport.stop_stream_response_stream_id_override = 99
+    transport.stop_stream_end_slot_override = 20
+    runtime.handle_command(
+        ControlCommand(ControlCommandType.STOP_SESSION, ProcessRole.P2_EMG, "stop-mismatch")
+    )
+    s_mis = _drain_status_until(status_q, StatusEventType.SESSION_STOPPED)
+    assert s_mis["tail_integrity"] == "unknown"
+    assert s_mis["tail_integrity_reason"] == "stop_stream_id_mismatch"
+    assert s_mis["confirmed_missing_slots"] == 0
+
+    # 6. Mismatched boot_id between started stream and stop context -> unknown, NO fabricated gap
+    transport.stop_stream_response_stream_id_override = None
+    transport.stop_stream_end_slot_override = 20
+    runtime.handle_command(
+        ControlCommand(
+            ControlCommandType.START_SESSION,
+            ProcessRole.P2_EMG,
+            "boot-mismatch",
+            {"session_id": "boot-mismatch", "collection_mode": "emg_only"},
+        )
+    )
+    _drain_status_until(status_q, StatusEventType.SESSION_STARTED)
+    transport.push_fad3_v5_samples(np.full((6, 16), 33768, dtype=np.uint16), sample_rate_hz=1000)
+    clock.advance_ms(6.0)
+    runtime.acquire_and_process_once(read_timeout_s=0.0)
+    runtime._active_stream_boot_id = 0xDEADBEEF  # Simulate cross-boot identity divergence
+    runtime.handle_command(
+        ControlCommand(ControlCommandType.STOP_SESSION, ProcessRole.P2_EMG, "stop-boot-mismatch")
+    )
+    s_boot_mis = _drain_status_until(status_q, StatusEventType.SESSION_STOPPED)
+    assert s_boot_mis["tail_integrity"] == "unknown"
+    assert s_boot_mis["tail_integrity_reason"] == "stop_stream_boot_id_mismatch"
+    assert s_boot_mis["confirmed_missing_slots"] == 0
+    source.disconnect()
+
+
+def test_s021_p2_disconnect_reboot_same_stream_id_different_boot_id_and_mark_preview(
+    tmp_path: Path,
+) -> None:
+    """Cover S014 epoch 2->3 reboot (same stream_id=1, different boot_id) & preserved MARK."""
+    clock = VirtualClock()
+    dev = BleDiscoveredDevice(
+        "FA:05:9D:5C:23:C4", "CQUT BCI", -45, (BleConstants.SERVICE_UUID_PRIMARY,)
+    )
+    transport = SimulatedBleGattTransport(
+        discovered_devices=[dev],
+        boot_id=1667771626,
+        device_uid=0xD69B45CDE37F5EDA,
+    )
+    runtime, source, _, status_q = _make_p2_ble_runtime(tmp_path, transport, clock)
+
+    # Start emg_only with auto-resume enabled
+    runtime.handle_command(
+        ControlCommand(
+            ControlCommandType.START_SESSION,
+            ProcessRole.P2_EMG,
+            "start-reboot",
+            {
+                "session_id": "s014-reboot",
+                "collection_mode": "emg_only",
+                "emg_only_auto_resume_on_disconnect": True,
+            },
+        )
+    )
+    _drain_status_until(status_q, StatusEventType.SESSION_STARTED)
+    adc6 = np.full((6, 16), 33768, dtype=np.uint16)
+    transport.push_fad3_v5_samples(adc6, sample_rate_hz=1000)
+    clock.advance_ms(6.0)
+    runtime.acquire_and_process_once(read_timeout_s=0.0)
+    assert runtime._reorder.active_stream_id == 1
+
+    # Unexpected disconnect + device reboot (new boot_id=1083165654, stream_id resets to 1!)
+    transport.simulate_unexpected_disconnect()
+    runtime.acquire_and_process_once(read_timeout_s=0.0)  # Detects disconnect -> unknown
+    transport.boot_id = 1083165654
+    transport._last_stream_id = 0  # Reboot resets firmware stream_id counter -> next stream_id == 1
+    clock.advance_ms(100.0)
+    runtime.acquire_and_process_once(read_timeout_s=0.0)  # Reconnects & resumes stream_id=1
+    assert source.active_stream_id == 1
+    assert source.fad0_capabilities is not None and source.fad0_capabilities.boot_id == 1083165654
+
+    # Deliver 12 samples on rebooted stream_id=1, then STOP with end_slot=13 (tail missing 1)
+    transport.push_fad3_v5_samples(adc6, sample_rate_hz=1000)
+    clock.advance_ms(6.0)
+    runtime.acquire_and_process_once(read_timeout_s=0.0)
+    transport.push_fad3_v5_samples(adc6, sample_rate_hz=1000)
+    clock.advance_ms(6.0)
+    runtime.acquire_and_process_once(read_timeout_s=0.0)
+    transport.stop_stream_end_slot_override = 13
+    runtime.handle_command(
+        ControlCommand(ControlCommandType.STOP_SESSION, ProcessRole.P2_EMG, "stop-reboot")
+    )
+    stopped = _drain_status_until(status_q, StatusEventType.SESSION_STOPPED)
+    # Must preserve prior disconnect unknown status AND record rebooted stream's tail gap [12, 13)!
+    assert stopped["tail_integrity"] == "unknown"
+    assert stopped["tail_integrity_reason"] == "ble_unexpected_disconnect"
+    assert stopped["disconnect_count"] == 1
+    assert stopped["confirmed_missing_slots"] == 1
+    assert stopped["reorder_quality"]["unique_valid_slots_accepted"] == 18
+    assert stopped["reorder_quality"]["current_stream_unique_accepted"] == 12
+    stop_cmd = stopped["quality_metrics"]["stop_command"]
+    assert stop_cmd["boot_id"] == 1083165654
+    assert stop_cmd["stream_id"] == 1
+    assert stop_cmd["tail_reconciliation"] == "tail_missing"
+    assert stop_cmd["tail_missing_range"] == [12, 13]
+
+    # Same stream_id=1 on a third boot with 0 received packets before STOP_STREAM(end_slot=5):
+    # must NOT compare old boot's next_expected_slot against new boot's end_slot!
+    transport.stop_stream_end_slot_override = None
+    runtime.handle_command(
+        ControlCommand(
+            ControlCommandType.START_SESSION,
+            ProcessRole.P2_EMG,
+            "start-reboot-zero",
+            {
+                "session_id": "s014-reboot-zero",
+                "collection_mode": "emg_only",
+                "emg_only_auto_resume_on_disconnect": True,
+            },
+        )
+    )
+    _drain_status_until(status_q, StatusEventType.SESSION_STARTED)
+    transport.push_fad3_v5_samples(adc6, sample_rate_hz=1000)
+    clock.advance_ms(6.0)
+    runtime.acquire_and_process_once(read_timeout_s=0.0)
+    transport.simulate_unexpected_disconnect()
+    runtime.acquire_and_process_once(read_timeout_s=0.0)
+    transport.boot_id = 2020202020
+    transport._last_stream_id = 0
+    clock.advance_ms(100.0)
+    runtime.acquire_and_process_once(read_timeout_s=0.0)
+    assert source.active_stream_id == 1
+    transport.stop_stream_end_slot_override = 5
+    runtime.handle_command(
+        ControlCommand(ControlCommandType.STOP_SESSION, ProcessRole.P2_EMG, "stop-reboot-zero")
+    )
+    stopped_zero = _drain_status_until(status_q, StatusEventType.SESSION_STOPPED)
+    assert stopped_zero["tail_integrity"] == "unknown"
+    assert stopped_zero["tail_integrity_reason"] == "ble_unexpected_disconnect"
+    assert stopped_zero["confirmed_missing_slots"] == 5
+    assert stopped_zero["quality_metrics"]["stop_command"]["tail_missing_range"] == [0, 5]
+
+    # Preserved preview MARK path remains untouched (no STOP_STREAM sent when keep_preview=True)
+    transport.stop_stream_end_slot_override = None
+    runtime.handle_command(
+        ControlCommand(
+            ControlCommandType.CONFIGURE_DEVICE,
+            ProcessRole.P2_EMG,
+            "preview-on",
+            {"connect": True, "preview": True},
+        )
+    )
+    _drain_status_until(status_q, StatusEventType.DEVICE_CONFIGURED)
+    stop_count_before = source.link_diagnostics.stop_stream_sent_count
+    runtime.handle_command(
+        ControlCommand(
+            ControlCommandType.START_SESSION,
+            ProcessRole.P2_EMG,
+            "mark-start",
+            {"session_id": "mark-keep-preview", "collection_mode": "emg_only"},
+        )
+    )
+    _drain_status_until(status_q, StatusEventType.SESSION_STARTED)
+    transport.push_fad3_v5_samples(adc6, sample_rate_hz=1000)
+    clock.advance_ms(6.0)
+    runtime.acquire_and_process_once(read_timeout_s=0.0)
+    runtime.handle_command(
+        ControlCommand(ControlCommandType.STOP_SESSION, ProcessRole.P2_EMG, "mark-stop")
+    )
+    mark_stopped = _drain_status_until(status_q, StatusEventType.SESSION_STOPPED)
+    assert source.link_diagnostics.stop_stream_sent_count == stop_count_before
+    assert source.is_streaming is True
+    assert mark_stopped["tail_integrity"] == "verified"
+    assert (
+        mark_stopped["quality_metrics"]["stop_command"]["response_status"]
+        == "kept_streaming_for_preview"
+    )
+    source.disconnect()
+

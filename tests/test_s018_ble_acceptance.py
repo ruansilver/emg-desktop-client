@@ -442,10 +442,20 @@ def test_max_pkt_n_default_and_large_packet_mock_with_device_info_and_stats(
     assert summary["requested_max_pkt_n"] == max_pkt_n
     assert summary["effective_n_max"] == max_pkt_n
     assert summary["primary_phase"] == "stable_stream"
-    assert summary["S"] == summary["U"] == summary["W"]
+    assert summary["primary_stop_interval"] == "stop_hold"
+    assert summary["S"] == summary["U"] == summary["p2_output_samples"]
     assert summary["S"] >= 1000
+    assert summary["W"] is None
+    assert summary["w_over_s"] is None
+    assert summary["u_minus_w"] is None
+    assert summary["w_verification_status"] == "unverified_no_p4"
     assert summary["u_over_s"] == pytest.approx(1.0)
-    assert summary["w_over_s"] == pytest.approx(1.0)
+    assert summary["s_minus_u"] == 0
+    assert summary["u_minus_p2_output"] == 0
+    assert summary["firmware_unaccounted_slots"] == 0
+    assert summary["tail_integrity"] == "verified"
+    assert summary["tail_reconciliation"] == "complete"
+    assert summary["tail_missing_slots"] == 0
     assert summary["ring_high_watermark"] >= 6
     assert summary["ring_drop_slots"] == 0
     assert summary["spi_error_slots"] == 0
@@ -458,6 +468,28 @@ def test_max_pkt_n_default_and_large_packet_mock_with_device_info_and_stats(
     assert summary["confirmed_missing_slots"] == 0
     assert summary["settled_gap_count"] == 0
     assert summary["max_slot_gap"] == 0
+
+    # Live phases preserve in-flight observations and never fabricate cross-section ratios or W
+    live_stable = phases["stable_stream"]["exp_summary"]
+    assert live_stable["section_scope"] == "live_in_flight"
+    assert live_stable["W"] is None
+    assert live_stable["w_over_s"] is None
+    assert live_stable["u_over_s"] is None
+    assert live_stable["phase_u_delta"] >= 1000
+    assert live_stable["p2_output_samples"] == live_stable["phase_u_delta"]
+
+    # Post-stop intervals record same-interval S, U, pending, losses, and quality verdict
+    assert set(summary["stop_intervals"]) == {"stop_hold", "final_stop"}
+    assert summary["stop_intervals"]["stop_hold"] == phases["stop_hold"]["stop_interval_summary"]
+    assert summary["stop_intervals"]["final_stop"] == phases["final_stop"]["stop_interval_summary"]
+    qa = report["quality_assessment"]
+    assert qa == summary["quality_assessment"]
+    assert qa["execution_completed"] is True
+    assert qa["quality_passed"] is True
+    assert qa["verdict"] == "passed"
+    assert qa["w_verification_status"] == "unverified_no_p4"
+    assert qa["failed_checks"] == []
+    assert any(u["check"] == "raw_disk_write_W_and_W_over_S" for u in qa["unverified_checks"])
 
     interval = summary["packet_interval_ms"]
     assert interval["count"] >= 70
@@ -599,10 +631,17 @@ def test_device_stats_error_does_not_break_cleanup_and_yields_none_ratios(tmp_pa
     summary = report["exp_summary"]
     assert summary["S"] is None
     assert summary["u_over_s"] is None
+    assert summary["W"] is None
     assert summary["w_over_s"] is None
+    assert summary["w_verification_status"] == "unverified_no_p4"
     assert summary["ring_high_watermark"] is None
-    assert summary["U"] > 0 and summary["W"] > 0
+    assert summary["U"] > 0 and summary["p2_output_samples"] > 0
     assert summary["packet_interval_ms"]["count"] > 0
+    qa = report["quality_assessment"]
+    assert qa["execution_completed"] is True
+    assert qa["quality_passed"] is False
+    assert qa["verdict"] == "failed"
+    assert any(c["check"] == "post_stop_device_stats_available" for c in qa["failed_checks"])
 
 
 def test_exp_summary_captures_packet_stall_backfill_and_confirmed_slot_gap(tmp_path, monkeypatch):
@@ -670,5 +709,119 @@ def test_exp_summary_captures_packet_stall_backfill_and_confirmed_slot_gap(tmp_p
     assert summary["max_backfill_lateness_ms"] > 0.0
     assert summary["S"] > summary["U"]
     assert 0.9 < summary["u_over_s"] < 1.0
+    assert summary["W"] is None
+    assert summary["w_over_s"] is None
+    assert report["quality_assessment"]["execution_completed"] is True
+    assert report["quality_assessment"]["quality_passed"] is False
     assert summary["packet_interval_ms"]["p50"] == pytest.approx(6.0)
     assert summary["packet_interval_ms"]["max"] >= 50.0
+
+
+def test_s021_link_acceptance_detects_s014_counterexample_and_separates_completion_from_quality(
+    tmp_path, monkeypatch
+):
+    """Reproduce S014 epoch 0 (end_slot=U+1, drained=1, timing anomalies) in link acceptance."""
+    transport = SimulatedBleGattTransport(boot_id=1667771626, device_uid=0xD69B45CDE37F5EDA)
+    transport.timing_anomaly_slots = 1002
+
+    def hook(phase: str, runner: LinkAcceptance) -> None:
+        if phase == "stop_hold":
+            # Simulate S014 firmware leaving 1 scheduled slot unaccounted at STOP_STREAM
+            transport.stop_stream_end_slot_override = transport._next_slot + 1
+        elif phase == "restart":
+            transport.stop_stream_end_slot_override = None
+
+    code, report, _ = run_link(
+        tmp_path,
+        monkeypatch,
+        transport=transport,
+        phase_hook=hook,
+        extra=(
+            "--sample-rate",
+            "1000",
+            "--max-pkt-n",
+            "6",
+            "--duration-seconds",
+            "1",
+            "--restart-seconds",
+            "0.2",
+            "--stop-seconds",
+            "0.1",
+            "--skip-disconnect",
+        ),
+    )
+    # Script completes cleanly while quality_assessment clearly fails on S014 counterexample!
+    assert code == 0
+    assert report["outcome"] == "completed"
+    qa = report["quality_assessment"]
+    assert qa["execution_completed"] is True
+    assert qa["quality_passed"] is False
+    assert qa["verdict"] == "failed"
+    assert qa["w_verification_status"] == "unverified_no_p4"
+
+    failed_names = {(c["interval"], c["check"]) for c in qa["failed_checks"]}
+    assert ("stop_hold", "tail_reconciliation_no_deficit") in failed_names
+    assert ("stop_hold", "firmware_four_layer_conservation") in failed_names
+    assert ("stop_hold", "post_stop_s_equals_u") in failed_names
+    assert ("stop_hold", "host_confirmed_missing_slots_zero") in failed_names
+    assert ("stop_hold", "device_timing_anomaly_slots_zero") in failed_names
+
+    stop_hold = report["exp_summary"]["stop_intervals"]["stop_hold"]
+    assert stop_hold["W"] is None
+    assert stop_hold["w_over_s"] is None
+    assert stop_hold["tail_reconciliation"] == "tail_missing"
+    assert stop_hold["tail_missing_slots"] == 1
+    assert stop_hold["losses"]["firmware_unaccounted_slots"] == 1
+    assert stop_hold["losses"]["s_minus_u"] == 1
+    assert stop_hold["losses"]["confirmed_missing_slots"] == 1
+    assert stop_hold["u_over_s"] < 1.0
+
+
+def test_s021_link_acceptance_recovery_tracks_all_three_stop_intervals_cleanly(
+    tmp_path, monkeypatch
+):
+    """Verify stop_hold, disconnect_readiness, and final_stop across disconnect+reboot."""
+    transport = SimulatedBleGattTransport(boot_id=1667771626, device_uid=0xD69B45CDE37F5EDA)
+
+    def hook(phase: str, runner: LinkAcceptance) -> None:
+        if phase == "controlled_disconnect":
+            # Reboot on disconnect: new boot_id, stream_id resets to 1
+            transport.boot_id = 1083165654
+            transport._last_stream_id = 0
+
+    code, report, _ = run_link(
+        tmp_path,
+        monkeypatch,
+        transport=transport,
+        phase_hook=hook,
+        extra=(
+            "--sample-rate",
+            "1000",
+            "--max-pkt-n",
+            "6",
+            "--duration-seconds",
+            "0.5",
+            "--restart-seconds",
+            "0.2",
+            "--stop-seconds",
+            "0.1",
+            "--recovery-seconds",
+            "10",
+        ),
+    )
+    assert code == 0
+    assert report["outcome"] == "completed"
+    intervals = report["exp_summary"]["stop_intervals"]
+    assert set(intervals) == {"stop_hold", "disconnect_readiness", "final_stop"}
+    assert intervals["stop_hold"]["boot_id"] == 1667771626
+    assert intervals["final_stop"]["boot_id"] == 1083165654
+    assert intervals["final_stop"]["stream_id"] == 1
+    assert intervals["final_stop"]["tail_integrity"] == "unknown"
+    assert intervals["final_stop"]["tail_integrity_reason"] == "ble_unexpected_disconnect"
+    assert intervals["final_stop"]["losses"]["s_minus_u"] == 0
+    assert intervals["final_stop"]["losses"]["u_minus_p2_output"] == 0
+    assert intervals["final_stop"]["W"] is None
+    assert intervals["final_stop"]["w_over_s"] is None
+    assert report["quality_assessment"]["execution_completed"] is True
+    assert report["quality_assessment"]["quality_passed"] is True
+
