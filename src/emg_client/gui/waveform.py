@@ -34,6 +34,7 @@ from PySide6.QtWidgets import (
 )
 
 from emg_client.emg.contracts import BleConstants, EmgBatch, EmgStandardizedBatch
+from emg_client.emg.reorder import LatencyDistribution
 from emg_client.gui.theme import get_theme_tokens
 from emg_client.gui.waveform_model import (
     DEFAULT_WAVEFORM_SAMPLE_RATE_HZ,
@@ -298,6 +299,7 @@ class EmgWaveformMonitor(QWidget):
         self.last_paint_duration_ms = 0.0
         self.last_paint_sample_count = 0
         self.last_paint_completed_mono_ns = 0
+        self.reset_display_age()
         self._dirty = True
         self._dirty_region: QRegion | None = None
         self._render_enabled = True
@@ -843,6 +845,8 @@ class EmgWaveformMonitor(QWidget):
     def set_acquisition_active(self, active: bool) -> None:
         active = bool(active)
         if active != self._acquisition_active:
+            if active:
+                self.reset_display_age()
             self._acquisition_active = active
             self.acquisition_active_changed.emit(active)
             self._refresh_meta_labels()
@@ -856,6 +860,28 @@ class EmgWaveformMonitor(QWidget):
             self.preview_active_changed.emit(active)
             self._refresh_meta_labels()
             self._request_repaint()
+
+    def reset_display_age(self) -> None:
+        self._display_age = LatencyDistribution()
+        self._latest_sample_host_ns: int | None = None
+
+    def display_age_snapshot(self) -> dict[str, int | float | None]:
+        return self._display_age.snapshot()
+
+    def _drawn_sample_host_ns(self) -> int | None:
+        # Only the raw ring carries actual callback stamps. A grid-only frame can
+        # use that stamp only when it ends on the same sample (no FIR lag).
+        layers = self._effective_layers()
+        if not self._render_enabled or self._scrub_active or not layers:
+            return None
+        if "raw_arrival" not in layers:
+            if layers == ("filtered",) and self.is_preprocessing_disabled:
+                return None
+            if self.model._has_dedicated_std and (
+                self.model._last_time_s != self.model._raw_last_time_s
+            ):
+                return None
+        return self._latest_sample_host_ns
 
     def start(self) -> None:
         """Resume demand-driven rendering, independently of history production."""
@@ -1266,6 +1292,7 @@ class EmgWaveformMonitor(QWidget):
 
     @Slot(object)
     def _history_raw_appended(self, batch: EmgBatch) -> None:
+        self._latest_sample_host_ns = int(batch.t_host_mono_ns[-1])
         self._has_received_data = True
         self._last_data_arrival_ns = host_monotonic_ns()
         self._stall_ms = 0
@@ -1290,6 +1317,8 @@ class EmgWaveformMonitor(QWidget):
     def _history_appended(
         self, batch: EmgBatch | EmgStandardizedBatch, warmup_samples: int,
     ) -> None:
+        if isinstance(batch, EmgBatch):
+            self._latest_sample_host_ns = int(batch.t_host_mono_ns[-1])
         self._has_received_data = True
         self._last_data_arrival_ns = host_monotonic_ns()
         self._stall_ms = 0
@@ -1311,6 +1340,7 @@ class EmgWaveformMonitor(QWidget):
 
     @Slot()
     def _history_cleared(self) -> None:
+        self._latest_sample_host_ns = None
         self._has_received_data = False
         self._last_data_arrival_ns = None
         self._stall_ms = 0
@@ -2567,12 +2597,16 @@ class _WaveformCanvas(QWidget):
     def paintEvent(self, event) -> None:  # noqa: N802
         del event
         start_ns = time.perf_counter_ns()
+        drawn_ns = self.monitor._drawn_sample_host_ns()
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         self.monitor._draw(painter, self.width(), self.height())
         painter.end()
         self.monitor.last_paint_duration_ms = (time.perf_counter_ns() - start_ns) / 1_000_000
         self.monitor.last_paint_completed_mono_ns = host_monotonic_ns()
+        if drawn_ns is not None and 0 < drawn_ns <= self.monitor.last_paint_completed_mono_ns:
+            age_ns = self.monitor.last_paint_completed_mono_ns - drawn_ns
+            self.monitor._display_age.observe(age_ns / 1_000_000)
         self.monitor.last_paint_sample_count = self.monitor.sample_count
         self.monitor.painted_frames += 1
 

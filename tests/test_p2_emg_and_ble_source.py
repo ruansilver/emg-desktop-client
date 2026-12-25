@@ -770,6 +770,12 @@ def test_s021_p2_stop_normal_short_tail_10151_and_late_final_packets(tmp_path: P
     assert stopped1["confirmed_missing_slots"] == 0
     assert stopped1["reorder_quality"]["next_expected_slot"] == 10151
     assert stopped1["quality_metrics"]["stop_command"]["tail_reconciliation"] == "complete"
+    ledger = stopped1["quality_metrics"]["stop_command"]
+    assert ledger["device_stats_end"]["page0"]["total_sched_slots"] == 10151
+    assert ledger["device_stats_end"]["page1"]["first_submit_samples"] == 11
+    assert ledger["device_stats_end"]["page2"]["pending_samples"] == 0
+    assert ledger["planned_slots_s"] == 10151
+    assert transport.written_opcodes[-4:] == [V5Opcode.STOP_STREAM] + [V5Opcode.GET_STATS] * 3
 
     # Case B: Out-of-order late packet fills exposed gap before reorder flush on STOP_STREAM
     transport.stop_stream_end_slot_override = None
@@ -1100,3 +1106,242 @@ def test_s021_p2_disconnect_reboot_same_stream_id_different_boot_id_and_mark_pre
     )
     source.disconnect()
 
+
+
+def _preview_session(tmp_path, clock):
+    dev = BleDiscoveredDevice(
+        "FA:05:9D:5C:23:C4", "CQUT BCI", -45, (BleConstants.SERVICE_UUID_PRIMARY,)
+    )
+    transport = SimulatedBleGattTransport(discovered_devices=[dev])
+    runtime, source, data, status = _make_p2_ble_runtime(tmp_path, transport, clock)
+
+    def command(kind, target, **payload):
+        runtime.handle_command(ControlCommand(kind, ProcessRole.P2_EMG, kind.value, payload))
+        return _drain_status_until(status, target)
+
+    command(
+        ControlCommandType.CONFIGURE_DEVICE, StatusEventType.DEVICE_CONFIGURED,
+        connect=True, preview=True,
+    )
+    return runtime, source, transport, data, command
+
+
+def _preview_zip(tmp_path, runtime, data, stopped):
+    from emg_client.storage.bundle_writer import SessionBundleWriter
+
+    # Local fixture exercising the BLE/OpenCV metadata gate, never sent to a server.
+    writer = SessionBundleWriter(
+        data_root_dir=tmp_path, session_id="fixture", mode="continuous",
+        sample_rate_hz=1000, emg_config=runtime.config.emg, vision_source_kind="opencv",
+    )
+    while not data.empty():
+        writer.write_emg_batch(data.get_nowait())
+    return writer.finalize(
+        emg_quality_metrics=stopped["quality_metrics"],
+        resampling_quality=stopped["resampling_quality"],
+        reorder_quality=stopped["reorder_quality"],
+        filter_epochs=stopped["filter_epochs"],
+        raw_slot_segments=stopped.get("raw_slot_segments"),
+        tail_integrity=stopped["tail_integrity"],
+    ).zip_path
+
+
+@pytest.mark.parametrize("pending,delay_ms", [(3, 80), (0, 20), (3, 0), (3, 400)])
+def test_preview_mark_inflight_and_crossing_packets(tmp_path, pending, delay_ms):
+    from emg_client.storage.upload_eligibility import evaluate_upload_eligibility
+
+    clock = VirtualClock()
+    runtime, source, transport, data, command = _preview_session(tmp_path, clock)
+
+    def push(first, n=6):
+        adc = np.full((n, 16), 32768 + 100, dtype=np.uint16)
+        slots = np.arange(first, first + n)
+        adc[(slots < 30) | (slots >= 96)] = 40000
+        transport.push_fad3_v5_samples(adc, first_slot=first)
+
+    push(21)
+    # Three sampled but still unsubmitted slots. MARK latches before its ACK is delivered.
+    transport.advance_schedule(3, pending_samples=3)
+    send_ack = transport._send_fad2
+
+    def with_crossing_notifications(response):
+        if transport.written_opcodes[-1] == V5Opcode.MARK:
+            if transport.executed_mark_count == 1:
+                push(27)
+            elif not delay_ms:
+                push(93)
+            elif delay_ms == 400:
+                push(93)  # Expose a real gap, then receive its backfill after 150 ms.
+        send_ack(response)
+
+    transport._send_fad2 = with_crossing_notifications
+    command(ControlCommandType.START_SESSION, StatusEventType.SESSION_STARTED, mode="continuous")
+    for first in range(33, 93 if delay_ms != 400 else 87, 6):
+        push(first)
+    clock.advance_ms(6)
+    runtime.acquire_and_process_once(0.0)
+    transport.advance_schedule(9 if delay_ms == 400 else 3, pending_samples=pending)
+    start_ns = clock.now_mono_ns()
+    delivered = False
+
+    def wait_for_tail(seconds):
+        nonlocal delivered
+        clock.sleep(seconds)
+        if not delivered and clock.now_mono_ns() >= start_ns + delay_ms * 1_000_000:
+            push(87 if delay_ms == 400 else 93)
+            delivered = True
+
+    source._sleep_fn = wait_for_tail
+    stopped = command(ControlCommandType.STOP_SESSION, StatusEventType.SESSION_STOPPED)
+    assert transport.executed_mark_count == 2
+    assert stopped["tail_integrity"] == "verified"
+    assert stopped["confirmed_missing_slots"] == 0
+    assert stopped["reorder_quality"]["emitted_samples"] == 66
+    assert stopped["notification_accounting"]["discarded"] == 0
+    assert stopped["clock_probe_count"] == 2
+    assert transport.written_opcodes[-10:] == (
+        [V5Opcode.CLOCK_PROBE, V5Opcode.MARK] + [V5Opcode.GET_STATS] * 3
+    ) * 2
+    assert stopped["preview_active"] and runtime._reorder.next_expected_slot == 99
+    assert runtime._reorder.diagnostics.emitted_samples == 3
+    assert source.is_streaming
+    path = _preview_zip(tmp_path, runtime, data, stopped)
+    with ZipFile(path) as zf:
+        quality = json.loads(zf.read("quality.json"))
+        manifest = json.loads(zf.read("manifest.json"))
+        segment, = manifest["raw_slot_segments"]
+        assert (segment["start_slot"], segment["end_slot"]) == (30, 96)
+        metrics = quality["emg_quality_metrics"]
+        lag = metrics["ble_link_diagnostics"]["dequeue_lag_ms"]
+        assert lag["count"] > 0 and lag["max"] == 6
+        stop = metrics["stop_command"]
+        assert stop["mark_drain_completed"] is True
+        assert stop["mark_drain_elapsed_ms"] == delay_ms
+        assert (stop["mark_start_slot"], stop["mark_end_slot"]) == (30, 96)
+        assert stop["planned_slots_s"] == 66
+        assert stop["device_stats_start"]["stream_id"] == stop["stream_id"]
+        assert stop["device_stats_end"]["page2"]["pending_samples"] == pending
+        assert stop["device_stats_end"]["page0"]["total_sched_slots"] == 99
+        for key in ("missed", "spi_err", "ring_drop", "tx_drop", "timing_anomaly"):
+            assert stop[f"delta_{key}"] == 0
+        assert manifest["upload_eligibility"] == "eligible"
+        timing = csv.DictReader(io.StringIO(zf.read("emg_timing.csv").decode()))
+        assert [int(row["slot"]) for row in timing] == list(range(30, 96))
+        for filename in ("emg_raw.csv", "emg.csv"):
+            rows = list(csv.DictReader(io.StringIO(zf.read(filename).decode())))
+            assert len(rows) == 66
+            assert all(abs(float(row["emg_ch0"])) < 100 for row in rows)
+    assert evaluate_upload_eligibility(path).eligible
+    source.disconnect()
+
+
+def test_preview_start_timeout_queries_original_mark_once_and_aborts(tmp_path):
+    clock = VirtualClock()
+    runtime, source, transport, data, command = _preview_session(tmp_path, clock)
+    transport.drop_next_fad2_acks = 10
+    failure = command(ControlCommandType.START_SESSION, StatusEventType.ERROR, mode="emg_only")
+    assert failure["operation"] == "mark_record_start"
+    assert transport.executed_mark_count == 1
+    assert V5Opcode.QUERY_TXN in transport.written_opcodes
+    assert not runtime.session_active and data.empty()
+    assert runtime.preview_active
+    transport.drop_next_fad2_acks = 0
+    source.disconnect()
+
+
+@pytest.mark.parametrize("failure", ["disconnect", "timeout", "stats", "no_data", "driver"])
+def test_preview_unverified_tail_blocks_upload(tmp_path, failure):
+    from emg_client.storage.upload_eligibility import evaluate_upload_eligibility
+
+    clock = VirtualClock()
+    runtime, source, transport, data, command = _preview_session(tmp_path, clock)
+    command(ControlCommandType.START_SESSION, StatusEventType.SESSION_STARTED, mode="continuous")
+    if failure != "no_data":
+        transport.push_fad3_v5_samples(np.full((6, 16), 33768, dtype=np.uint16))
+    if failure == "disconnect":
+        send = transport._send_fad2
+
+        def disconnect_at_mark(response):
+            if transport.written_opcodes[-1] == V5Opcode.MARK:
+                transport.simulate_unexpected_disconnect()
+            else:
+                send(response)
+
+        transport._send_fad2 = disconnect_at_mark
+    elif failure == "driver":
+        from bleak.exc import BleakError
+
+        def write_failed(*args, **kwargs):
+            raise BleakError("native GATT write failed")
+
+        transport.write_fad1 = write_failed
+    elif failure == "stats":
+        from emg_client.emg.contracts import V5ErrCode
+
+        transport.reject_opcodes[V5Opcode.GET_STATS] = V5ErrCode.INVALID_PARAM
+    else:
+        transport.advance_schedule(12 if failure == "no_data" else 6)
+    stopped = command(ControlCommandType.STOP_SESSION, StatusEventType.SESSION_STOPPED)
+    assert stopped["tail_integrity"] == "unknown"
+    stop = stopped["quality_metrics"]["stop_command"]
+    if failure in ("timeout", "no_data"):
+        assert not stop["mark_drain_completed"]
+        assert stop["mark_drain_elapsed_ms"] == 2500
+        assert stopped["confirmed_missing_slots"] == (12 if failure == "no_data" else 6)
+    if failure != "no_data":
+        assert stopped["reorder_quality"]["emitted_samples"] == 6
+        path = _preview_zip(tmp_path, runtime, data, stopped)
+        assert evaluate_upload_eligibility(path).code == "local_only_integrity_unknown"
+        if failure == "timeout":
+            with ZipFile(path) as zf:
+                gaps = list(csv.DictReader(io.StringIO(zf.read("emg_slot_gaps.csv").decode())))
+                assert [(g["start_slot"], g["end_slot"]) for g in gaps] == [("6", "12")]
+    source.disconnect()
+
+
+def test_repeated_preview_sessions_use_new_bounds_and_stats(tmp_path):
+    clock = VirtualClock()
+    runtime, source, transport, data, command = _preview_session(tmp_path, clock)
+    adc = np.full((6, 16), 33000, dtype=np.uint16)
+    transport.timing_anomaly_slots = 4
+    for lower in (0, 12):
+        command(ControlCommandType.START_SESSION, StatusEventType.SESSION_STARTED, mode="emg_only")
+        if lower:
+            # A stale preview notification may arrive after the start transaction.
+            transport.push_fad3_v5_samples(adc, first_slot=lower - 6)
+            runtime.acquire_and_process_once(0)
+        transport.push_fad3_v5_samples(adc, first_slot=lower)
+        transport.timing_anomaly_slots += int(lower == 0)
+        stopped = command(ControlCommandType.STOP_SESSION, StatusEventType.SESSION_STOPPED)
+        ledger = stopped["quality_metrics"]["stop_command"]
+        assert ledger["mark_start_slot"] == lower
+        assert ledger["mark_end_slot"] == lower + 6
+        assert ledger["delta_timing_anomaly"] == int(lower == 0)
+        assert stopped["reorder_quality"]["emitted_samples"] == 6
+        assert stopped["clock_probe_count"] == 0
+        assert stopped["tail_integrity"] == "verified"
+        transport.push_fad3_v5_samples(adc)
+    assert runtime.sample_accounting.enqueued == 12
+    assert transport.executed_start_count == 1
+    source.disconnect()
+
+
+def test_tail_received_at_deadline_is_unverified(tmp_path):
+    clock = VirtualClock()
+    runtime, source, transport, data, command = _preview_session(tmp_path, clock)
+    command(ControlCommandType.START_SESSION, StatusEventType.SESSION_STARTED, mode="emg_only")
+    transport.advance_schedule(6)
+    deadline = clock.now_mono_ns() + 2_500_000_000
+
+    def at_deadline(seconds):
+        clock.sleep(seconds)
+        if clock.now_mono_ns() == deadline:
+            transport.push_fad3_v5_samples(np.full((6, 16), 33000), first_slot=0)
+
+    source._sleep_fn = at_deadline
+    stopped = command(ControlCommandType.STOP_SESSION, StatusEventType.SESSION_STOPPED)
+    assert stopped["tail_integrity"] == "unknown"
+    assert not stopped["quality_metrics"]["stop_command"]["mark_drain_completed"]
+    assert stopped["confirmed_missing_slots"] == 6
+    assert stopped["reorder_quality"]["emitted_samples"] == 0
+    source.disconnect()

@@ -96,8 +96,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--product-seconds",
-        type=positive_seconds,
-        help="Continuous product session: default 15 real / 0.5 Mock seconds",
+        type=positive_collection_seconds,
+        help="Each continuous or emg_only session, (0, 3600] s. Default 15 real / 0.5 Mock",
+    )
+    parser.add_argument(
+        "--product-modes",
+        choices=("continuous_and_discrete", "continuous", "discrete", "emg_only", "all"),
+        default="continuous_and_discrete",
+        help="Default continuous and both discrete transitions. all also runs emg_only",
+    )
+    parser.add_argument(
+        "--vision-resolution", choices=("720p", "1080p"),
+        help="Override product camera or synthetic frame size at 30 FPS",
+    )
+    parser.add_argument(
+        "--waveform-profile", choices=("default", "none", "three_layer", "zoom"),
+        default="default", help="Product waveform load for EXP-06",
     )
     parser.add_argument("--motion-modes", choices=("configured", "both"), default="configured",
                         help="both: continuous plus four motion/transition combinations")
@@ -228,9 +242,9 @@ def main(argv: list[str] | None = None) -> int:
                 # Include native connect + MTU query; HciMonitor adds a cleanup margin.
                 capture_seconds += BleDeviceConfig().connect_timeout_ms / 1000.0 + 5
             elif args.suite == "product":
-                # Worker startup/connect, up to five starts/stops and four discrete
-                # waits plus cleanup. Upload/indefinite operator waits are excluded.
-                capture_seconds = (args.product_seconds or 15) + 600
+                # A full run has two timed sessions plus the discrete transitions.
+                timed_sessions = 2 if args.product_modes == "all" else 1
+                capture_seconds = (args.product_seconds or 15) * timed_sessions + 600
             if initial_scope or not args.skip_disconnect:
                 monitor = HciMonitor(evidence.path, args.scan_adapter, capture_seconds)
                 evidence.report["hci_scope"] = {
@@ -289,6 +303,9 @@ def main(argv: list[str] | None = None) -> int:
                 scan_adapter=args.scan_adapter,
                 config_path=args.config,
                 hand_side=args.hand_side,
+                product_modes=args.product_modes,
+                vision_resolution=args.vision_resolution,
+                waveform_profile=args.waveform_profile,
                 continuous_seconds=args.product_seconds or (0.5 if args.mode == "mock" else 15),
                 keep_open=args.mode == "real" and not args.close_after_product,
                 **product_options,

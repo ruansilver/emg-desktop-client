@@ -1138,3 +1138,30 @@ def test_p2_update_config_in_preview_and_gui_rejection_notice(
         _send_p2(runtime, Command.SHUTDOWN)
         reader.close()
         owner.close()
+
+
+def test_waveform_display_age_uses_rendered_callback_and_paint_completion(monkeypatch):
+    from emg_client.gui import waveform
+    from tests.test_v5_protocol_and_reorder import _make_v5_batch
+
+    app = _qapp()
+    monitor = waveform.EmgWaveformMonitor()
+    monitor.show()
+    app.processEvents()
+    try:
+        now = 1_000_000_000
+        monkeypatch.setattr(waveform, "host_monotonic_ns", lambda: now)
+        monitor.reset_display_age()
+        for i, delay_ms in enumerate((10, 20, 30)):
+            now += 100_000_000
+            batch = _make_v5_batch([i * 2, i * 2 + 1], now - delay_ms * 1_000_000, packet_seq=i)
+            monitor.append_raw_batch(batch)
+            monitor.canvas.grab()
+        assert monitor.display_age_snapshot() == pytest.approx(
+            dict(count=3, p50=20, p95=29, p99=29.8, max=30)
+        )
+        monitor.reset_display_age()
+        monitor.canvas.grab()
+        assert monitor.display_age_snapshot()["count"] == 0
+    finally:
+        monitor.close()

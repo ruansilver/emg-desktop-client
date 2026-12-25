@@ -46,6 +46,7 @@ from emg_client.emg.contracts import (
     V5StatsPage2,
     V5StopStreamResponse,
     rate_hz_to_v5_code,
+    v5_code_to_rate_hz,
     validate_sample_rate_hz,
 )
 from emg_client.emg.parser import (
@@ -84,6 +85,7 @@ from emg_client.emg.parser import (
     v5_next_stream_id,
     validate_fad3_header_fast,
 )
+from emg_client.emg.reorder import LatencyDistribution
 from emg_client.emg.source import EmgDeviceSource, StreamSessionBoundary
 from emg_client.platform_adapters.base import (
     BleAdapter,
@@ -1426,6 +1428,7 @@ class SimulatedBleGattTransport(BleGattTransport):
                 self._active_stream_id = self._last_stream_id
                 self._streaming = True
                 self._next_slot = 0
+                self.pending_samples = 0
                 self.tx_packets_submitted = 0
                 self.first_submit_samples = 0
                 self._live_stats_snap = None
@@ -1437,7 +1440,7 @@ class SimulatedBleGattTransport(BleGattTransport):
                     early = list(self.early_fad3_on_start)
                     self.early_fad3_on_start.clear()
                     for pkt in early:
-                        self._fad3_cb(pkt)
+                        self.push_fad3_packet(pkt)
                 resp_bytes = encode_start_stream_resp(
                     V5StartStreamResponse(
                         txn_id=req.txn_id,
@@ -1467,7 +1470,10 @@ class SimulatedBleGattTransport(BleGattTransport):
                         mark_kind=V5MarkKind(req.fields["mark_kind"]),
                         stream_id=self._active_stream_id,
                         mark_slot=self._next_slot,
-                        mark_time_us=self._now_dev_us(),
+                        mark_time_us=(
+                            1_000_000 + self._next_slot * 1_000_000
+                            // v5_code_to_rate_hz(self._rate_code)
+                        ),
                     )
                 )
         elif req.opcode == V5Opcode.STOP_STREAM:
@@ -1600,15 +1606,24 @@ class SimulatedBleGattTransport(BleGattTransport):
             "use_cached": False,
         }
 
+    def advance_schedule(self, count: int, *, pending_samples: int = 0) -> None:
+        """Model sampled slots ahead of delivery. In-flight notifications are not pending."""
+        if not self._streaming or count < 0 or not 0 <= pending_samples <= 512:
+            raise ValueError("Invalid simulated streaming schedule")
+        self._next_slot += count
+        self.pending_samples = pending_samples
+
     def push_fad3_packet(self, packet: bytes) -> None:
         if not self._connected or self._fad3_cb is None:
             raise RuntimeError("FAD3 notification pushed while not connected or not subscribed")
         raw = bytes(packet)
-        ok, count, _ = validate_fad3_header_fast(raw)
-        if ok:
+        ok, count, sid = validate_fad3_header_fast(raw)
+        if ok and sid == self._active_stream_id:
             self.tx_packets_submitted += 1
             self.first_submit_samples += count
-            self._next_slot += count
+            # A delayed or duplicate notification cannot advance the sampling clock.
+            first_slot = int.from_bytes(raw[8:12], "big")
+            self._next_slot = max(self._next_slot, first_slot + count)
         self._fad3_cb(raw)
 
     def push_fad3_v5_samples(
@@ -1729,6 +1744,7 @@ class BleakEmgSource(EmgDeviceSource):
             maxsize=notification_queue_size
         )
         self._queue_timestamps: deque[int] = deque()
+        self._dequeue_lag = LatencyDistribution()
         self._ingress_window: deque[tuple[int, int]] = deque()
 
         # Bounded early-packet buffer (<= 64 packets) while awaiting START_STREAM FAD2 ACK
@@ -2045,6 +2061,7 @@ class BleakEmgSource(EmgDeviceSource):
             required_att_mtu=BleConstants.FAD3_MIN_MTU,
             mtu_sufficient=(mtu >= BleConstants.FAD3_MIN_MTU if mtu is not None else None),
             ingress_metrics=self.ingress_snapshot(),
+            dequeue_lag_ms=self._dequeue_lag.snapshot(),
         )
         return snapshot
 
@@ -2327,7 +2344,10 @@ class BleakEmgSource(EmgDeviceSource):
         with self._notification_lock:
             self._link_diagnostics.mark_sent_count += 1
         resp, _ = self._execute_ctrl_txn(V5Opcode.MARK, payload, tid)
-        if not isinstance(resp, V5MarkResponse):
+        if (
+            not isinstance(resp, V5MarkResponse) or resp.status != 0
+            or resp.stream_id != self._active_stream_id or resp.mark_kind != mark_kind
+        ):
             raise RuntimeError(f"Unexpected response to MARK: {resp!r}")
         return resp
 
@@ -2367,7 +2387,10 @@ class BleakEmgSource(EmgDeviceSource):
             with self._notification_lock:
                 self._link_diagnostics.get_stats_sent_count += 1
             resp, _ = self._execute_ctrl_txn(V5Opcode.GET_STATS, payload, tid)
-            if not isinstance(resp, V5GetStatsPageResponse):
+            if (
+                not isinstance(resp, V5GetStatsPageResponse)
+                or resp.stream_id != sid or resp.page_id != page_id
+            ):
                 raise RuntimeError(f"Unexpected response to GET_STATS(page={page_id}): {resp!r}")
             if page_id == 0:
                 snap_id = resp.snapshot_id
@@ -2812,6 +2835,12 @@ class BleakEmgSource(EmgDeviceSource):
     def clock_mono_ns(self) -> int:
         return self._clock_fn()
 
+    def begin_recording_metrics(self) -> None:
+        """Reset session-local metrics without discarding in-flight MARK notifications."""
+        self._dequeue_lag = LatencyDistribution()
+        with self._parser_lock:
+            self._parser.reset(preserve_protocol=True)
+
     def reset_stream_session_boundary(self) -> StreamSessionBoundary:
         if self._background_control and threading.current_thread() is not self._control_thread:
             self.settle_control()
@@ -3100,6 +3129,9 @@ class BleakEmgSource(EmgDeviceSource):
                 packets.append(self._packet_queue.get_nowait())
             except queue.Empty:
                 break
+        dequeued_ns = self._clock_fn()
+        for recv_ns, _ in packets:
+            self._dequeue_lag.observe(max(0, dequeued_ns - recv_ns) / 1e6)
         with self._notification_lock:
             self._link_diagnostics.notification_dequeued_count += len(packets)
             for _ in range(len(packets)):

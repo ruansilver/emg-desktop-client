@@ -53,14 +53,16 @@ from emg_client.emg.contracts import (
     RawQualityInterval,
     SlotGapInterval,
     V5ClockProbeSample,
+    V5DeviceStatsSnapshot,
     V5MarkKind,
+    V5MarkResponse,
     rate_hz_to_v5_code,
 )
 from emg_client.emg.filter_config import EmgPipelineConfig, FilterEpochEvent
 from emg_client.emg.mock_source import DEFAULT_MOCK_DEVICE_ID, MockEmgSource
 from emg_client.emg.pipeline import EmgPipeline
 from emg_client.emg.recording import EmgRecordingStream
-from emg_client.emg.reorder import EmgReorderBuffer
+from emg_client.emg.reorder import EmgReorderBuffer, slice_batch_by_slot_range
 from emg_client.emg.resampler import SlidingRateMonitor
 from emg_client.emg.ring_ipc import EmgWaveformShmSpec, EmgWaveformShmWriter
 from emg_client.emg.source import EmgDeviceSource
@@ -221,6 +223,8 @@ class P2EmgRuntime:
         self._active_stream_source_epoch: int | None = None
         self._active_stream_id_started: int = 0
         self._active_stream_start_slot_bound: int | None = None
+        self._device_stats_start: V5DeviceStatsSnapshot | None = None
+        self._start_mark: V5MarkResponse | None = None
         self._last_stop_reconciliation: dict[str, Any] | None = None
         self._saved_source_auto_reconnect: bool | None = None
         self._clock_probe_interval_sec: float = max(0.001, float(clock_probe_interval_sec))
@@ -329,6 +333,167 @@ class P2EmgRuntime:
             self._active_stream_source_epoch = self._source.clock_epoch_id
             self._active_stream_id_started = self._source.active_stream_id
         self._active_stream_start_slot_bound = start_slot_bound
+
+    def _device_ledger(self, end_slot: int | None, *, frozen: bool) -> dict[str, Any]:
+        """Snapshot counters are observed around MARKs. Only the slots define duration."""
+        assert isinstance(self._source, BleakEmgSource)
+        sid = self._active_stream_id_started
+        lower = self._active_stream_start_slot_bound
+        start = self._device_stats_start
+        result: dict[str, Any] = {
+            "planned_slots_s": (
+                end_slot - lower if end_slot is not None and lower is not None
+                and end_slot >= lower and not self._disconnect_count else None
+            ),
+            "device_stats_start": asdict(start) if start else None,
+            "device_stats_end": None,
+            "delta_missed": None,
+            "delta_spi_err": None,
+            "delta_ring_drop": None,
+            "delta_tx_drop": None,
+            "delta_timing_anomaly": None,
+        }
+        if not sid or self._is_ble_session_disconnected():
+            self._mark_tail_unknown("device_stats_disconnected")
+            return result
+        try:
+            end = self._source.get_device_stats(sid)
+        except Exception as exc:  # Driver-specific GATT errors also invalidate the snapshot.
+            self._mark_tail_unknown("device_stats_end_failed")
+            result["device_stats_error"] = str(exc)
+            return result
+        result["device_stats_end"] = asdict(end)
+        if end_slot is not None and (
+            end.page0.total_sched_slots < end_slot
+            or (frozen and end.page0.total_sched_slots != end_slot)
+        ):
+            self._mark_tail_unknown("device_stats_slot_mismatch")
+        if self._disconnect_count or (start is not None and start.stream_id != sid):
+            return result
+        # A fresh START_STREAM begins at zero. Its frozen counters cover the entire stream.
+        if start is None and lower != 0:
+            return result
+        for name, page, field in (
+            ("delta_missed", "page0", "missed_period_slots"),
+            ("delta_spi_err", "page0", "spi_error_slots"),
+            ("delta_ring_drop", "page1", "ring_drop_slots"),
+            ("delta_tx_drop", "page1", "tx_discard_slots"),
+            ("delta_timing_anomaly", "page2", "timing_anomaly_slots"),
+        ):
+            baseline = getattr(getattr(start, page), field) if start else 0
+            result[name] = getattr(getattr(end, page), field) - baseline
+        return result
+
+    def _drain_mark_tail(self, preview: list[EmgBatch]) -> dict[str, Any]:
+        """Wait for the exclusive end slot, even if the firmware ring was already empty."""
+        assert isinstance(self._source, BleakEmgSource)
+        source = self._source
+        start = self._active_stream_start_slot_bound
+        sid = self._active_stream_id_started
+        meta: dict[str, Any] = {
+            "ack_required": False,
+            "response_status": "kept_streaming_for_preview",
+            "stream_id": sid,
+            "boot_id": self._active_stream_boot_id,
+            "source_epoch_id": self._active_stream_source_epoch,
+            "mark_start_slot": start,
+            "mark_end_slot": None,
+            "mark_drain_completed": False,
+            "mark_drain_elapsed_ms": None,
+        }
+        try:
+            mark = source.send_mark(V5MarkKind.RECORD_END)
+            if mark.stream_id != sid or start is None or mark.mark_slot < start:
+                raise RuntimeError("MARK outside the active recording interval")
+        except Exception as exc:  # A failed native GATT write must not abort local finalization.
+            self._mark_tail_unknown("mark_record_end_failed")
+            meta["mark_error"] = str(exc)
+            self._drain_received_tail(record_to_storage=True, start_slot=start)
+            return meta
+
+        end = mark.mark_slot
+        meta["mark_end_slot"] = end
+        t0 = source.clock_mono_ns()
+        deadline = self._reorder.begin_mark_record_end(sid, end, t0)
+        md = self._reorder.mark_drain_state
+        if self._reorder.max_seen_slot is not None and self._reorder.max_seen_slot >= end:
+            self._mark_tail_unknown("mark_end_before_received_slots")
+        while md.active:
+            now = source.clock_mono_ns()
+            if now >= deadline:
+                self._consume_ordered(self._reorder.pop_due(now), record_to_storage=True)
+                break
+            try:
+                batch = source.read_batch(timeout_s=min(0.01, (deadline - now) / 1e9))
+            except (RuntimeError, OSError) as exc:
+                meta["mark_error"] = str(exc)
+                self._mark_tail_unknown("mark_drain_read_failed")
+                break
+            if batch is not None:
+                recorded, following = slice_batch_by_slot_range(
+                    batch, start_slot=start, end_slot=end,
+                )
+                if following is not None:
+                    preview.append(following)
+                if recorded is not None:
+                    self._accept_raw(recorded, record_to_storage=True)
+            elif self._is_ble_session_disconnected():
+                break
+        if md.active:
+            self._consume_ordered(
+                self._reorder.interrupt_mark_drain(source.clock_mono_ns()), record_to_storage=True,
+            )
+        if self._is_ble_session_disconnected():
+            self._mark_tail_unknown("mark_drain_disconnected")
+        elif not md.completed:
+            self._mark_tail_unknown("mark_drain_timeout" if md.timed_out else "mark_drain_failed")
+        meta["mark_drain_elapsed_ms"] = (source.clock_mono_ns() - t0) / 1e6
+        meta["mark_drain_completed"] = md.completed and self._tail_integrity == "verified"
+        return meta
+
+    def _mark_segments(self, end: int | None) -> list[dict[str, Any]] | None:
+        """Extend observed spans to MARK bounds. The resampler already emits interior gaps."""
+        start = self._active_stream_start_slot_bound
+        if start is None or end is None or end <= start or self._disconnect_count:
+            return None
+        segments = [asdict(seg) for seg in self._recording.resampler.raw_slot_segments()]
+        rate = self._session_hardware_rate_hz
+        if not segments:
+            if self._start_mark is None:
+                return None
+            origin = self._start_mark.mark_time_us / 1e6
+            segments.append({
+                "clock_epoch": self._active_stream_source_epoch or 0,
+                "stream_id": self._active_stream_id_started,
+                "hardware_sample_rate_hz": rate, "start_slot": start, "end_slot": start,
+                "start_s": origin, "end_s": origin,
+            })
+        first, last = segments[0], segments[-1]
+        if first["start_slot"] < start or last["end_slot"] > end:
+            self._mark_tail_unknown("recorded_outside_mark_range")
+            return None
+        edges = (
+            (first, start, first["start_slot"], "mark_start_missing"),
+            (last, last["end_slot"], end, "mark_drain_incomplete"),
+        )
+        for segment, low, high, reason in edges:
+            if high <= low:
+                continue
+            origin = segment["start_s"]
+            slot = segment["start_slot"]
+            gap = SlotGapInterval(
+                stream_id=segment["stream_id"], clock_epoch=segment["clock_epoch"],
+                start_slot=low, end_slot=high, reason=reason,
+                start_s=origin + (low - slot) / rate, end_s=origin + (high - slot) / rate,
+                settled_host_ns=self._source.clock_mono_ns(),
+            )
+            self._enqueue_recording(EmgRecordedPacket(slot_gap_intervals=(gap,)))
+        first["start_s"] -= (first["start_slot"] - start) / rate
+        first["start_slot"] = start
+        last["end_s"] += (end - last["end_slot"]) / rate
+        last["end_slot"] = end
+        last["tail_verified"] = self._tail_integrity == "verified"
+        return segments
 
     def _reconcile_stop_stream_tail(
         self,
@@ -520,17 +685,25 @@ class P2EmgRuntime:
             now_ns - self._last_clock_probe_mono_ns
         ) < interval_ns:
             return None
+        probe = self._read_clock_probe()
+        if probe is not None:
+            self._record_clock_probe(probe)
+        return probe
+
+    def _read_clock_probe(self) -> V5ClockProbeSample | None:
+        assert isinstance(self._source, BleakEmgSource)
         try:
-            probe = self._source.send_clock_probe()
-        except (RuntimeError, ConnectionError, TimeoutError, BleCommandRejected):
+            return self._source.send_clock_probe()
+        except Exception:  # Probes are optional, including on native transport failure.
             return None
+
+    def _record_clock_probe(self, probe: V5ClockProbeSample) -> None:
         self._clock_probe_count += 1
         self._last_clock_probe_mono_ns = probe.t4_host_ns
         self._enqueue_recording(
             EmgRecordedPacket(clock_probes=(probe,)),
             record_to_storage=True,
         )
-        return probe
 
     def _emit_disconnect_gap_to_storage(
         self,
@@ -894,11 +1067,17 @@ class P2EmgRuntime:
         start_mono = self._session_start_mono if self._session_active else self._preview_start_mono
         return self._ingress_rate.live_rate_hz(now, start_mono)
 
-    def _reset_reorder(self, config: EmgConfig, floor: int | None = None) -> None:
+    def _reset_reorder(
+        self, config: EmgConfig, floor: int | None = None, *, start_slot: int | None = None,
+    ) -> None:
         self._reorder = EmgReorderBuffer(
             replace(config, sample_rate_hz=self._source.sample_rate_hz,
-                    tick_unit=self._source.diagnostics.tick_unit), session_start_tick_floor=floor,
-            session_start_clock_epoch_id=self._source.clock_epoch_id if floor is not None else None)
+                    tick_unit=self._source.diagnostics.tick_unit),
+            session_start_tick_floor=floor,
+            session_start_slot_floor=start_slot - 1 if start_slot else None,
+            initial_expected_slot=start_slot,
+            session_start_clock_epoch_id=self._source.clock_epoch_id,
+        )
         self._reorder_source = self._source
         self._ingress_rate = SlidingRateMonitor(
             config.effective_sample_rate_hz, window_seconds=config.rate_window_seconds)
@@ -1125,12 +1304,17 @@ class P2EmgRuntime:
             )
         return batch
 
-    def _finish_recording(self, *, record_to_storage: bool = True) -> None:
+    def _finish_recording(
+        self, *, record_to_storage: bool = True, mark_end: int | None = None,
+    ) -> list[dict[str, Any]] | None:
         self._consume_ordered(self._reorder.flush_all(), record_to_storage=record_to_storage)
         self.flush_pending_samples(record_to_storage=record_to_storage)
+        # Snapshot before flush_session seals the still-current segment into history.
+        segments = self._mark_segments(mark_end) if mark_end is not None else None
         self._publish_output(
             None, self._recording.flush_session(), record_to_storage=record_to_storage,
         )
+        return segments
 
     def _consume_ordered(
         self, batches: list[EmgBatch], *, record_to_storage: bool | None = None,
@@ -1192,7 +1376,9 @@ class P2EmgRuntime:
             start = stop
         return self._consume_ordered(ordered, record_to_storage=record_to_storage)
 
-    def _drain_received_tail(self, *, record_to_storage: bool) -> None:
+    def _drain_received_tail(
+        self, *, record_to_storage: bool, start_slot: int | None = None,
+    ) -> None:
         if not isinstance(self._source, BleakEmgSource):
             return
         # Capture a finite boundary while the radio continues previewing. New
@@ -1202,6 +1388,8 @@ class P2EmgRuntime:
             before = self._source.notification_accounting()["dequeued"]
             batch = self._source.drain_buffered_batch(max_packets=remaining)
             consumed = self._source.notification_accounting()["dequeued"] - before
+            if batch is not None and start_slot is not None:
+                batch, _ = slice_batch_by_slot_range(batch, start_slot=start_slot)
             if batch is not None:
                 self._accept_raw(batch, record_to_storage=record_to_storage)
             if not consumed:
@@ -1306,7 +1494,8 @@ class P2EmgRuntime:
             self._micro_batcher.clear()
         self._recording_complete = False
         self._session_active = False
-        self._preview_enabled = False
+        if operation != "mark_record_start" or not self._source.is_connected:
+            self._preview_enabled = False
         self._reconnecting_for_resume = False
         self._restore_source_auto_reconnect()
         detail: dict[str, Any] = {
@@ -1917,6 +2106,8 @@ class P2EmgRuntime:
             self._active_stream_source_epoch = None
             self._active_stream_id_started = 0
             self._active_stream_start_slot_bound = None
+            self._device_stats_start = None
+            self._start_mark = None
             self._last_stop_reconciliation = None
             self._disconnect_count = 0
             self._disconnect_ended_session = False
@@ -1968,16 +2159,24 @@ class P2EmgRuntime:
                     and self._hardware_matches(requested_emg)
                 )
                 self._micro_batcher.clear()
+                start_probe = None
                 if seamless:
-                    # Seamless cutover from active preview: preserve the live stream without
-                    # repeating cmd=5/cmd=8/cmd=3, while atomically dropping pre-session samples.
-                    boundary = self._source.reset_stream_session_boundary()
-                    if boundary.discarded is not None:
-                        self._accept_raw(boundary.discarded, record_to_storage=False)
-                    same_epoch = self._reorder.source_epoch_id == boundary.clock_epoch_id
-                    floor = self._reorder.max_seen_tick if same_epoch else None
-                    slot_floor = self._reorder.max_seen_slot if same_epoch else None
-                    self._micro_batcher.clear()
+                    floor = start_slot = None
+                    if isinstance(self._source, BleakEmgSource):
+                        operation = "mark_record_start"
+                        if self._collection_mode != "emg_only":
+                            start_probe = self._read_clock_probe()
+                        mark = self._source.send_mark(V5MarkKind.RECORD_START)
+                        self._device_stats_start = self._source.get_device_stats(mark.stream_id)
+                        self._start_mark = mark
+                        start_slot = mark.mark_slot
+                    else:
+                        boundary = self._source.reset_stream_session_boundary()
+                        if boundary.discarded is not None:
+                            self._accept_raw(boundary.discarded, record_to_storage=False)
+                        if self._reorder.source_epoch_id == boundary.clock_epoch_id:
+                            floor = self._reorder.max_seen_tick
+                        self._micro_batcher.clear()
                     capture = replace(requested_emg, sample_rate_hz=self._source.sample_rate_hz)
                     capture.validate()
                     self._config.emg = replace(capture)
@@ -1995,11 +2194,14 @@ class P2EmgRuntime:
                     self._recording = EmgRecordingStream(
                         capture, self._source.sample_rate_hz, self._pipeline,
                     )
-                    self._reset_reorder(capture, floor)
+                    self._reset_reorder(capture, floor, start_slot=start_slot)
                     self._locked_capture_spec = capture
-                    self._record_started_ble_stream_boundary(
-                        start_slot_bound=(slot_floor + 1) if slot_floor is not None else None,
-                    )
+                    self._record_started_ble_stream_boundary(start_slot_bound=start_slot)
+                    if self._start_mark is not None:
+                        self._reorder.begin_mark_record_start(
+                            self._start_mark.stream_id, self._start_mark.mark_slot,
+                            source_epoch_id=self._source.clock_epoch_id,
+                        )
                 else:
                     if "config" in cmd.payload:
                         self._configure_source(requested_emg)
@@ -2033,6 +2235,7 @@ class P2EmgRuntime:
                 self._session_device_id = self._source.device_id
                 self._session_hardware_rate_hz = self._source.sample_rate_hz
                 if isinstance(self._source, BleakEmgSource):
+                    self._source.begin_recording_metrics()
                     info = self._source.device_info
                     self._session_device_uid_hex = (
                         info.device_uid_hex
@@ -2047,7 +2250,14 @@ class P2EmgRuntime:
                 self._last_live_quality_mono = time.monotonic()
                 if self._waveform is not None:
                     self._waveform.reset()
-                self._maybe_send_clock_probe(force=True)
+                if self._start_mark is not None:
+                    if start_probe is not None:
+                        self._record_clock_probe(start_probe)
+                    self._drain_received_tail(
+                        record_to_storage=True, start_slot=self._start_mark.mark_slot,
+                    )
+                else:
+                    self._maybe_send_clock_probe(force=True)
                 self.emit_status(
                     StatusEventType.SESSION_STARTED,
                     correlation_id=cmd.command_id,
@@ -2101,52 +2311,33 @@ class P2EmgRuntime:
             )
             if keep_preview:
                 self._maybe_send_clock_probe(force=True)
-                if isinstance(self._source, BleakEmgSource) and self._source.active_stream_id != 0:
-                    try:
-                        mark_resp = self._source.send_mark(V5MarkKind.RECORD_END)
-                        pending_dev = 0
-                        try:
-                            stats = self._source.get_device_stats(mark_resp.stream_id)
-                            pending_dev = int(stats.page2.pending_samples)
-                        except (RuntimeError, ConnectionError, TimeoutError, BleCommandRejected):
-                            pending_dev = 0
-                        self._reorder.begin_mark_record_end(
-                            mark_resp.stream_id,
-                            mark_resp.mark_slot,
-                            self._source.clock_mono_ns(),
-                            pending_device_samples=pending_dev,
-                        )
-                        self._drain_received_tail(record_to_storage=True)
-                        if (
-                            not self._reorder.mark_drain_state.completed
-                            and pending_dev == 0
-                        ):
-                            tail_batches, _ = self._reorder.complete_mark_drain_from_device_empty(
-                                self._source.clock_mono_ns()
-                            )
-                            self._consume_ordered(tail_batches, record_to_storage=True)
-                        if not self._reorder.mark_drain_state.completed:
-                            self._mark_tail_unknown("mark_record_end_incomplete")
-                    except (RuntimeError, ConnectionError, TimeoutError, BleCommandRejected):
-                        self._mark_tail_unknown("mark_record_end_failed")
-                self._drain_received_tail(record_to_storage=True)
-                self._finish_recording(record_to_storage=True)
+                preview_batches: list[EmgBatch] = []
+                stop_meta = None
+                if isinstance(self._source, BleakEmgSource):
+                    stop_meta = self._drain_mark_tail(preview_batches)
+                    end_slot = stop_meta["mark_end_slot"]
+                    stop_meta.update(self._device_ledger(end_slot, frozen=False))
+                    stop_meta["connected_after_local_stop"] = self._source.is_connected
+                segments = self._finish_recording(
+                    mark_end=stop_meta["mark_end_slot"] if stop_meta else None,
+                )
                 self._session_wall_end_mono_ns = self._source.clock_mono_ns()
                 self._session_active = False
                 self._restore_source_auto_reconnect()
                 payload = self.build_telemetry_payload(live_rate=False)
-                if isinstance(self._source, BleakEmgSource):
-                    payload["quality_metrics"]["stop_command"] = {
-                        "ack_required": False,
-                        "response_status": "kept_streaming_for_preview",
-                        "connected_after_local_stop": self._source.is_connected,
-                    }
+                if stop_meta is not None:
+                    payload["quality_metrics"]["stop_command"] = stop_meta
+                if segments is not None:
+                    payload["raw_slot_segments"] = segments
+                    payload["quality_metrics"]["raw_slot_segments"] = segments
                 self.emit_status(
                     StatusEventType.SESSION_STOPPED,
                     correlation_id=cmd.command_id,
                     payload=payload,
                 )
                 self._rebuild_preview_stream(reset_waveform=False)
+                for batch in preview_batches:
+                    self._accept_raw(batch, record_to_storage=False)
                 return True
 
             # Standard stop path (low-level callers without preview, or SHUTDOWN):
@@ -2197,6 +2388,9 @@ class P2EmgRuntime:
                     stop_errors=stop_errors,
                     record_to_storage=record_stop_tail,
                 )
+                stop_ledger = self._device_ledger(stop_reconciliation["end_slot"], frozen=True)
+                if self._start_mark is not None and not self._disconnect_count:
+                    stop_ledger["mark_start_slot"] = self._start_mark.mark_slot
                 self._last_stop_reconciliation = stop_reconciliation
             if was_session_active:
                 self._session_wall_end_mono_ns = self._source.clock_mono_ns()
@@ -2214,6 +2408,7 @@ class P2EmgRuntime:
                     "connected_after_local_stop": self._source.is_connected,
                 }
                 if stop_reconciliation is not None:
+                    stop_cmd_meta.update(stop_ledger)
                     stop_cmd_meta.update(
                         stream_id=stop_reconciliation["stream_id"],
                         requested_stream_id=stop_reconciliation["requested_stream_id"],

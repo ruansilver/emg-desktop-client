@@ -705,6 +705,9 @@ def test_dec017_gap_deadline_not_extended_and_anti_lag_backfill() -> None:
     assert emitted_slots == list(range(6, 24))
     assert rb.pending_samples == 0
     assert rb.diagnostics.backfilled_samples_count == 6
+    assert rb.diagnostics_snapshot()["backfill_lateness_ms"] == {
+        "count": 6, "p50": 138, "p95": 138, "p99": 138, "max": 138,
+    }
     assert rb.diagnostics.late_dropped_count == 0
     assert rb.diagnostics.confirmed_missing_slots == 0
 
@@ -967,3 +970,36 @@ def test_s021_reorder_reconcile_stop_upper_bound_cases() -> None:
     assert snap["unique_valid_slots_accepted"] == 6
     assert snap["current_stream_unique_accepted"] == 2
 
+
+
+def test_dequeue_lag_percentiles_reset_without_discarding_queued_data():
+    clock = VirtualClock()
+    transport = SimulatedBleGattTransport()
+    src = BleakEmgSource(
+        device_id="AA:BB:CC:DD:EE:01", sample_rate_hz=1000, transport=transport,
+        clock_fn=clock.now_ns, sleep_fn=clock.sleep,
+    )
+    with src:
+        src.start_stream()
+        for _ in range(3):
+            transport.push_fad3_v5_samples(np.full((6, 16), 33000))
+            clock.advance_ms(5)
+        src.read_batch(0)
+        lag = src.link_snapshot(full_audit=False)["dequeue_lag_ms"]
+        assert lag == pytest.approx(dict(count=3, p50=10, p95=14.5, p99=14.9, max=15))
+        transport.push_fad3_v5_samples(np.full((6, 16), 33000))
+        src.begin_recording_metrics()
+        assert src.link_snapshot()["dequeue_lag_ms"]["p50"] is None
+        assert src.read_batch(0).sample_count == 6
+        assert src.link_snapshot()["dequeue_lag_ms"]["count"] == 1
+
+
+def test_latency_summary_memory_bounded_and_maximum_retained():
+    from emg_client.emg.reorder import LatencyDistribution
+
+    latency = LatencyDistribution()
+    latency.observe(500)
+    for _ in range(20_000):
+        latency.observe(2)
+    assert len(latency._values) == 4096
+    assert latency.snapshot() == dict(count=20_001, p50=2, p95=2, p99=2, max=500)

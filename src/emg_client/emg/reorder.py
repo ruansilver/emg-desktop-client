@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import heapq
 import math
+import random
 from collections import deque
 from dataclasses import dataclass, field
 
@@ -25,6 +26,32 @@ from emg_client.emg.contracts import (
 )
 
 _MOD32 = 1 << 32
+
+
+class LatencyDistribution:
+    """Single-consumer reservoir. Count and maximum cover the entire run."""
+
+    def __init__(self) -> None:
+        self._values: list[float] = []
+        self._count = 0
+        self._maximum = 0.0
+        self._rng = random.Random(0)
+
+    def observe(self, milliseconds: float) -> None:
+        self._count += 1
+        self._maximum = max(self._maximum, milliseconds)
+        if len(self._values) < 4096:
+            self._values.append(milliseconds)
+        else:
+            index = self._rng.randrange(self._count)
+            if index < len(self._values):
+                self._values[index] = milliseconds
+
+    def snapshot(self) -> dict[str, int | float | None]:
+        if not self._values:
+            return {"count": 0, "p50": None, "p95": None, "p99": None, "max": None}
+        p50, p95, p99 = np.percentile(self._values, (50, 95, 99)).tolist()
+        return {"count": self._count, "p50": p50, "p95": p95, "p99": p99, "max": self._maximum}
 
 
 @dataclass(slots=True)
@@ -321,6 +348,7 @@ class EmgReorderBuffer:
         self._recent_order: deque[int] = deque()
         self._pending_conflicts: list[RawQualityInterval] = []
         self.diagnostics = EmgReorderDiagnostics(self.window_seconds, self.mode, self.capacity)
+        self._backfill_lateness = LatencyDistribution()
 
         self._slot_floor = session_start_slot_floor
         self._tick_floor = session_start_tick_floor
@@ -427,8 +455,14 @@ class EmgReorderBuffer:
     # Independent MARK(RECORD_START / RECORD_END) Tail Drain Control
     # ------------------------------------------------------------------
 
-    def begin_mark_record_start(self, stream_id: int, start_slot: int) -> None:
+    def begin_mark_record_start(
+        self, stream_id: int, start_slot: int, *, source_epoch_id: int | None = None,
+    ) -> None:
         """Record MARK(RECORD_START) boundary [start_slot, ...) for active stream."""
+        if self._stream_id is None and source_epoch_id is not None:
+            # Even a recording with no received packet has a known lower bound.
+            self._begin_stream_epoch(source_epoch_id, stream_id, "initial")
+            self._next_expected_slot = start_slot
         self._mark_drain = MarkDrainState(
             active=False,
             stream_id=int(stream_id),
@@ -475,19 +509,16 @@ class EmgReorderBuffer:
         )
         return deadline_ns
 
-    def complete_mark_drain_from_device_empty(
-        self, now_host_ns: int
-    ) -> tuple[list[EmgBatch], tuple[SlotGapInterval, ...]]:
-        """Settle remaining tail < S_end once device GET_STATS confirms 0 pending samples."""
-        if not self._mark_drain.active:
-            return [], ()
-        return self._finish_mark_drain(int(now_host_ns), timed_out=False)
+    def interrupt_mark_drain(self, now_host_ns: int) -> list[EmgBatch]:
+        """Release known slots on disconnect without claiming the tail was verified."""
+        batches, _ = self._finish_mark_drain(int(now_host_ns), timed_out=False)
+        return batches
 
     def is_mark_drain_complete(self, now_host_ns: int | None = None) -> bool:
         """Return True when MARK(RECORD_END) has drained to S_end or reached mark_drain_deadline."""
         md = self._mark_drain
         if not md.active:
-            return md.completed
+            return md.completed or md.timed_out
         if (
             md.end_slot is not None
             and self._stream_id == md.stream_id
@@ -548,7 +579,7 @@ class EmgReorderBuffer:
                     self._next_expected_slot,
                     first_buf,
                     now_host_ns,
-                    reason="mark_drain_timeout" if timed_out else "mark_drain_device_empty",
+                    reason="mark_drain_timeout" if timed_out else "mark_drain_disconnect",
                 )
                 gaps.append(gap)
                 self._next_expected_slot = first_buf
@@ -561,12 +592,12 @@ class EmgReorderBuffer:
                 self._next_expected_slot,
                 target_end,
                 now_host_ns,
-                reason="mark_drain_timeout" if timed_out else "mark_drain_device_empty",
+                reason="mark_drain_timeout" if timed_out else "mark_drain_disconnect",
             )
             gaps.append(gap)
             self._next_expected_slot = target_end
         md.active = False
-        md.completed = True
+        md.completed = False
         md.timed_out = timed_out
         # Release any contiguous preview samples starting at/after target_end immediately.
         emitted = self._emit_contiguous_prefix()
@@ -622,6 +653,7 @@ class EmgReorderBuffer:
                 for g in self._settled_gaps_history
             ]
         result["pending_samples"] = self.pending_samples
+        result["backfill_lateness_ms"] = self._backfill_lateness.snapshot()
         result["next_expected_slot"] = self._next_expected_slot
         result["active_stream_id"] = self._stream_id
         result["wire_protocol"] = BleConstants.WIRE_PROTOCOL_V5
@@ -1243,7 +1275,10 @@ class EmgReorderBuffer:
 
             # 1. Settle any already-expired gap BEFORE ingesting a packet whose callback
             # arrived at or after the deadline (but never expire ahead of an earlier packet!).
-            exp_b, exp_g = self._settle_expired_gaps(pkt_host)
+            if self._mark_drain.active:
+                exp_b, exp_g = self.pop_due_with_gaps(pkt_host)
+            else:
+                exp_b, exp_g = self._settle_expired_gaps(pkt_host)
             ready.extend(exp_b)
             gaps.extend(exp_g)
 
@@ -1335,6 +1370,11 @@ class EmgReorderBuffer:
                     assert self._max_seen_slot is not None
                     lateness_ms = (self._max_seen_slot - slot) * 1000.0 / self.sample_rate_hz
                     d.max_backfill_lateness_ms = max(d.max_backfill_lateness_ms, lateness_ms)
+                    # Keep the legacy slot-distance metric above. EXP-03 measures actual
+                    # callback elapsed time against the same gap exposure as DEC-017.
+                    exposed = self._gap_exposed_host_ns
+                    if exposed is not None:
+                        self._backfill_lateness.observe(max(0, pkt_host - exposed) / 1e6)
 
                 d.unique_samples_accepted += 1
                 self._stream_unique_accepted += 1
