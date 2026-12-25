@@ -56,6 +56,9 @@ class _Epoch:
     first_s: float
     last_s: float
     coarse_ticks: bool = False
+    first_slot: int | None = None
+    last_slot: int | None = None
+    is_v5: bool = False
 
 
 @contextmanager
@@ -136,16 +139,25 @@ def _raw_timing(bundle: ZipFile, descriptor: dict, quality: dict,
                    and all(math.isfinite(float(value)) for value in raw[1:]),
                    f"Raw waveform/timing mismatch at row {index}")
             epoch_protocol = epoch_audit.get(epoch, {}).get("wire_protocol", protocol)
+            is_v5 = epoch_protocol in compact
             if previous is not None:
                 last_seq, last_host, last_epoch, last_s, last_tick = previous
                 sequence_valid = seq > last_seq if legacy_status else seq == last_seq + 1
                 _check(sequence_valid and epoch >= last_epoch
                        and seconds >= last_s, f"Invalid raw timing sequence at row {index}")
-                if epoch == last_epoch and epoch_protocol in compact:
+                if epoch == last_epoch and is_v5:
                     _check(device_us > last_tick, f"Nonmonotonic unwrapped tick at row {index}")
             if epoch not in epochs:
-                epochs[epoch] = _Epoch(index, seconds, seconds, False)
-            epochs[epoch].last_s = seconds
+                epochs[epoch] = _Epoch(
+                    index, seconds, seconds, False,
+                    first_slot=slot, last_slot=slot, is_v5=is_v5,
+                )
+            else:
+                if is_v5:
+                    assert epochs[epoch].last_slot is not None
+                    _check(slot > epochs[epoch].last_slot, f"Nonmonotonic slot at row {index}")
+                epochs[epoch].last_s = seconds
+                epochs[epoch].last_slot = slot
             previous = seq, host, epoch, seconds, device_us
     _check(descriptor["rows"] == counts["emg_raw.csv"] == counts["emg_timing.csv"],
            "Raw timing row count disagrees with waveform or manifest")
@@ -258,18 +270,44 @@ def _grid_interval_rows(
 def _intervals(bundle: ZipFile, descriptor: dict, audit: dict, counts: dict, rates: tuple,
                raw: dict[int, _Epoch], standard: dict[int, _Epoch],
                flag_spans: _FlagSpans) -> None:
-    _, output, enabled = rates
+    raw_rate, output, enabled = rates
     period = 1 / output
+    raw_period = 1 / raw_rate
+    divisor = math.gcd(output, raw_rate)
+    up = output // divisor
+    down = raw_rate // divisor
+
     # For legacy millisecond ticks the grid engine can expand coincident end ticks.
     def raw_tolerance(epoch: int) -> float:
         return _WAVE_TOLERANCE_S + (0.001 if enabled and raw[epoch].coarse_ticks else 0)
+
+    def nominal_raw_last_s(epoch: int) -> float:
+        original = raw[epoch]
+        assert original.first_slot is not None and original.last_slot is not None
+        return original.first_s + (original.last_slot - original.first_slot) / raw_rate
+
     _check(raw.keys() == standard.keys(), "Raw and standardized clock epochs disagree")
     for epoch, span in standard.items():
         original = raw[epoch]
-        _check(abs(span.first_s - original.first_s) <= _WAVE_TOLERANCE_S
-               and span.last_s <= original.last_s + raw_tolerance(epoch)
-               and original.last_s - span.last_s <= period + _WAVE_TOLERANCE_S,
-               f"Standardized span disagrees with raw clock epoch {epoch}")
+        if enabled and original.is_v5:
+            assert original.first_slot is not None and original.last_slot is not None
+            slot_span = original.last_slot - original.first_slot
+            expected_last_k = (slot_span * up) // down
+            expected_std_last_s = original.first_s + expected_last_k / output
+            _check(
+                abs(span.first_s - original.first_s) <= _WAVE_TOLERANCE_S
+                and abs(span.last_s - expected_std_last_s) <= _WAVE_TOLERANCE_S,
+                f"Standardized span disagrees with raw clock epoch {epoch}",
+            )
+            _check(
+                abs(original.last_s - nominal_raw_last_s(epoch)) <= raw_period + _WAVE_TOLERANCE_S,
+                f"Raw CH0 endpoint jitter exceeds one hardware period for clock epoch {epoch}",
+            )
+        else:
+            _check(abs(span.first_s - original.first_s) <= _WAVE_TOLERANCE_S
+                   and span.last_s <= original.last_s + raw_tolerance(epoch)
+                   and original.last_s - span.last_s <= period + _WAVE_TOLERANCE_S,
+                   f"Standardized span disagrees with raw clock epoch {epoch}")
     legacy_status = audit["sample_status_source"] == "legacy_default_zero"
     transitions = iter(()) if legacy_status else pairwise(raw)
     next_epoch_start = {
@@ -295,8 +333,13 @@ def _intervals(bundle: ZipFile, descriptor: dict, audit: dict, counts: dict, rat
             elif kind == "dropout_gap":
                 dropout_duration_s += end - start
                 span = raw[epoch]
+                raw_end_limit = (
+                    max(span.last_s, nominal_raw_last_s(epoch))
+                    if enabled and span.is_v5
+                    else span.last_s
+                ) + raw_tolerance(epoch)
                 _check(start < end and fill == ("zero_fill" if enabled else "none")
-                       and span.first_s <= start and end <= span.last_s + raw_tolerance(epoch),
+                       and span.first_s <= start and end <= raw_end_limit,
                        f"Dropout interval is outside its raw epoch at row {i}")
             elif kind in {
                 "rail_saturation",
