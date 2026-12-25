@@ -231,12 +231,24 @@ def run_product(
         window.task_panel.hand_side.findData(hand_side)
     )
     class ProbeSupervisor(ProcessSupervisor):
-        def shutdown_all(self, timeout_sec=None):
-            # A cancelled native scan/connect can take longer than the normal 5s shutdown.
+        def shutdown_all(
+            self,
+            timeout_sec: float | None = None,
+            *,
+            storage_timeout_sec: float | None = None,
+            retain: bool = True,
+        ):
+            # A cancelled native scan/connect can take longer than the normal 15s shutdown.
             # Continuing phase1 also includes bounded subscribe/battery/cmd7 operations.
             if timeout_sec is None:
                 timeout_sec = 60.0 if probe_before_product else 35.0
-            return super().shutdown_all(timeout_sec=timeout_sec)
+            if storage_timeout_sec is None:
+                storage_timeout_sec = 15.0
+            return super().shutdown_all(
+                timeout_sec=timeout_sec,
+                storage_timeout_sec=storage_timeout_sec,
+                retain=retain,
+            )
 
     supervisor_class = ProbeSupervisor if gatt_probe is not None else ProcessSupervisor
     supervisor = supervisor_class(AppConfig.from_dict(config.to_dict()))
@@ -546,9 +558,18 @@ def run_product(
             if gatt_probe is not None:
                 # P2 polls this during scan/hold and at the connect/read boundaries.
                 (evidence.path / "cancel-probe").touch()
+            close_started = time.monotonic()
             window.close()
-            wait(lambda: not window.isVisible(), timeout=70 if probe_before_product else 45,
-                 closing=True)
+            try:
+                wait(
+                    lambda: not window.isVisible(),
+                    timeout=85 if probe_before_product else 50,
+                    closing=True,
+                )
+            finally:
+                evidence.report["cleanup"]["shutdown_elapsed_s"] = round(
+                    time.monotonic() - close_started, 3,
+                )
             evidence.report["cleanup"].setdefault("workers", {}).update({
                 role.value: worker.process.exitcode for role, worker in supervisor.workers.items()
             })

@@ -110,6 +110,9 @@ def test_mock_all_modes_product_telemetry_and_bundle_checks(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     (path,) = tmp_path.glob("*/report.json")
     report = json.loads(path.read_text(encoding="utf-8"))
+    assert report["cleanup"]["workers"] == {"P2-EMG": 0, "P3-VISION": 0, "P4-STORAGE": 0}
+    assert isinstance(report["cleanup"]["shutdown_elapsed_s"], float)
+    assert report["cleanup"]["shutdown_elapsed_s"] >= 0.0
     assert report["waveform"]["layers"] == ["raw_arrival", "unfiltered_grid", "filtered"]
     vision = report["product_config"]["vision"]
     assert (vision["width"], vision["height"], vision["target_fps"]) == (1280, 720, 30)

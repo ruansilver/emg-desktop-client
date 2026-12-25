@@ -278,12 +278,12 @@ class ProcessSupervisor:
         """Return worker roles required for the mode (P3-VISION omitted for emg_only)."""
         return self.session_participants(mode).worker_roles
 
-    def stop_worker(self, role: ProcessRole, timeout_sec: float = 5.0) -> int | None:
+    def stop_worker(self, role: ProcessRole, timeout_sec: float = 15.0) -> int | None:
         """Cleanly shut down a single worker process (e.g. P3-VISION when entering emg_only)."""
         worker = self._workers.pop(role, None)
         if worker is None:
             return None
-        deadline = time.monotonic() + timeout_sec
+        deadline = time.monotonic() + max(0.0, float(timeout_sec))
         if worker.process.is_alive():
             try:
                 cmd = ControlCommand(
@@ -442,16 +442,27 @@ class ProcessSupervisor:
         return pongs
 
     def shutdown_all(
-        self, timeout_sec: float = 5.0, *, retain: bool = True,
+        self,
+        timeout_sec: float = 15.0,
+        *,
+        storage_timeout_sec: float | None = None,
+        retain: bool = True,
     ) -> dict[ProcessRole, int]:
         """Stop producers, let their feeders flush into P4, then finalize storage.
 
+        Phase 1 (producers) and Phase 2 (P4-STORAGE) each receive an independent
+        timeout budget so a slow or timed-out producer never starves storage cleanup.
         P4 exclusively owns recording queues until it exits. GUI payloads are
         discarded as bytes; retained status events preserve the shutdown audit.
         """
         if self._closed:
             return {role: worker.process.exitcode for role, worker in self._workers.items()}
-        deadline = time.monotonic() + timeout_sec
+        producer_timeout = max(0.0, float(timeout_sec))
+        storage_timeout = (
+            producer_timeout
+            if storage_timeout_sec is None
+            else max(0.0, float(storage_timeout_sec))
+        )
         storage = self._workers.get(ProcessRole.P4_STORAGE)
         producers = [w for role, w in self._workers.items() if role != ProcessRole.P4_STORAGE]
         final_payloads: dict[ProcessRole, dict[str, Any]] = {}
@@ -479,7 +490,8 @@ class ProcessSupervisor:
                 self._discard_queue_bytes(self._emg_data_queue)
                 self._discard_queue_bytes(self._vision_data_queue)
 
-        def finish_phase(workers: list[ManagedWorker]) -> None:
+        def finish_phase(workers: list[ManagedWorker], phase_timeout_sec: float) -> None:
+            phase_deadline = time.monotonic() + phase_timeout_sec
             while True:
                 active = [w for w in workers if w.process.is_alive()]
                 if not active:
@@ -489,10 +501,10 @@ class ProcessSupervisor:
                 # a freshly filtered list, leaving only empty queues until timeout).
                 sentinels = [w.process.sentinel for w in active]
                 drain()
-                if time.monotonic() >= deadline:
+                if time.monotonic() >= phase_deadline:
                     break
                 self._wait_for_activity(
-                    deadline, discard_data=storage is None or not storage.process.is_alive(),
+                    phase_deadline, discard_data=storage is None or not storage.process.is_alive(),
                     discard_gui=True, sentinels=sentinels,
                 )
             for worker in workers:
@@ -506,7 +518,7 @@ class ProcessSupervisor:
 
         for worker in producers:
             send_shutdown(worker)
-        finish_phase(producers)
+        finish_phase(producers, producer_timeout)
         if storage is not None:
             emg = final_payloads.get(ProcessRole.P2_EMG, {})
             has_vision_worker = ProcessRole.P3_VISION in self._workers
@@ -572,7 +584,7 @@ class ProcessSupervisor:
                     vision.get("backfill_frames_path") if has_vision_worker else None
                 ),
             })
-            finish_phase([storage])
+            finish_phase([storage], storage_timeout)
         drain()
         exit_codes = {role: worker.process.exitcode if worker.process.exitcode is not None else -1
                       for role, worker in self._workers.items()}

@@ -1452,6 +1452,18 @@ class P3VisionRuntime:
         self.release_video_frame_pool()
         if self._source.is_streaming:
             self._source.stop_session()
+        # Drain async inference first, then release fast OS handles (camera + preview SHM)
+        # before slow native MediaPipe/LiteRT teardown so an interrupted shutdown never leaks them.
+        try:
+            self._runner.stop()
+        finally:
+            try:
+                self._source.close()
+            finally:
+                if self._shm_writer is not None:
+                    shm_writer = self._shm_writer
+                    self._shm_writer = None
+                    shm_writer.close(unlink=True)
         if self._backfill_pool is not None:
             self._backfill_pool.close()
             self._backfill_pool = None
@@ -1460,10 +1472,6 @@ class P3VisionRuntime:
                 and self._offline_backfill_backend is not self._runner.backend):
             self._offline_backfill_backend.close()
             self._offline_backfill_backend = None
-        self._source.close()
-        if self._shm_writer is not None:
-            self._shm_writer.close(unlink=True)
-            self._shm_writer = None
         self._closed = True
 
     def run_forever(self) -> None:

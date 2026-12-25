@@ -741,3 +741,153 @@ def test_spawn_p3_vision_worker_process_cross_session_and_shm_preview() -> None:
     # Shared memory segment must be unlinked by P3 on SHUTDOWN
     with pytest.raises(FileNotFoundError):
         SharedMemoryPreviewReader(name=shm_name)
+
+
+@pytest.mark.parametrize("backend_fails", [False, True])
+def test_p3_close_resources_releases_camera_and_shm_before_backend_close(
+    backend_fails: bool,
+) -> None:
+    """Camera handle and preview SHM must release after runner.stop() and before backend.close()."""
+    shm_name = f"emg_test_p3_close_order_{'err' if backend_fails else 'ok'}"
+    events: list[str] = []
+
+    class TrackingSource(SyntheticCameraSource):
+        def stop_session(self) -> None:
+            events.append("source.stop_session")
+            super().stop_session()
+
+        def close(self) -> None:
+            events.append("source.close")
+            super().close()
+
+    class TrackingBackend(SimulatedDetectorBackend):
+        def close(self) -> None:
+            events.append("backend.close.enter")
+            if backend_fails:
+                raise RuntimeError("native backend close failed")
+            super().close()
+            events.append("backend.close.exit")
+
+    cfg = AppConfig(
+        vision=VisionConfig(
+            source_kind="synthetic",
+            camera_id="cam0",
+            width=64,
+            height=48,
+            target_fps=30,
+            shm_preview_name=shm_name,
+        )
+    )
+    source = TrackingSource(width=64, height=48, target_fps=30.0, realtime_pacing=False)
+    backend = TrackingBackend(tracked_delay_ms=0.0)
+    runtime = P3VisionRuntime(
+        config=cfg,
+        cmd_queue=queue.Queue(),
+        status_queue=queue.Queue(),
+        source=source,
+        detector_backend=backend,
+        shm_preview_name=shm_name,
+        enable_shm_preview=True,
+        async_inference=True,
+    )
+    runtime.handle_command(
+        ControlCommand(
+            command_type=ControlCommandType.START_SESSION,
+            target_role=ProcessRole.P3_VISION,
+            command_id="start-order",
+            payload={"session_id": "close-order"},
+        )
+    )
+    assert runtime.capture_and_dispatch_once() is not None
+    assert runtime.shm_writer is not None
+
+    orig_runner_stop = runtime.runner.stop
+    orig_shm_close = runtime.shm_writer.close
+
+    def tracked_runner_stop(*args: Any, **kwargs: Any) -> None:
+        events.append("runner.stop")
+        orig_runner_stop(*args, **kwargs)
+
+    def tracked_shm_close(*, unlink: bool = True) -> None:
+        events.append(f"shm_writer.close(unlink={unlink})")
+        orig_shm_close(unlink=unlink)
+
+    runtime.runner.stop = tracked_runner_stop  # type: ignore[method-assign]
+    runtime.shm_writer.close = tracked_shm_close  # type: ignore[method-assign]
+
+    if backend_fails:
+        with pytest.raises(RuntimeError, match="native backend close failed"):
+            runtime.close_resources()
+        assert runtime._closed is False
+    else:
+        runtime.close_resources()
+        assert runtime._closed is True
+
+    assert "runner.stop" in events
+    assert "source.close" in events
+    assert "shm_writer.close(unlink=True)" in events
+    assert "backend.close.enter" in events
+    assert events.index("runner.stop") < events.index("source.close")
+    assert events.index("runner.stop") < events.index("shm_writer.close(unlink=True)")
+    assert events.index("source.close") < events.index("backend.close.enter")
+    assert events.index("shm_writer.close(unlink=True)") < events.index("backend.close.enter")
+    assert source.is_open is False
+    assert runtime.shm_writer is None
+    with pytest.raises(FileNotFoundError):
+        SharedMemoryPreviewReader(name=shm_name)
+
+
+def test_p3_close_resources_still_releases_camera_and_shm_on_runner_stop_timeout() -> None:
+    """Release camera and preview SHM on runner.stop() timeout without closing backend."""
+    shm_name = "emg_test_p3_close_stop_timeout"
+    backend_closed = 0
+
+    class GuardedBackend(SimulatedDetectorBackend):
+        def close(self) -> None:
+            nonlocal backend_closed
+            backend_closed += 1
+
+    cfg = AppConfig(
+        vision=VisionConfig(
+            source_kind="synthetic",
+            camera_id="cam0",
+            width=64,
+            height=48,
+            target_fps=30,
+            shm_preview_name=shm_name,
+        )
+    )
+    source = SyntheticCameraSource(width=64, height=48, target_fps=30.0, realtime_pacing=False)
+    runtime = P3VisionRuntime(
+        config=cfg,
+        cmd_queue=queue.Queue(),
+        status_queue=queue.Queue(),
+        source=source,
+        detector_backend=GuardedBackend(),
+        shm_preview_name=shm_name,
+        enable_shm_preview=True,
+        async_inference=False,
+    )
+    runtime.handle_command(
+        ControlCommand(
+            command_type=ControlCommandType.START_SESSION,
+            target_role=ProcessRole.P3_VISION,
+            command_id="start-timeout",
+            payload={"session_id": "close-timeout"},
+        )
+    )
+    assert runtime.capture_and_dispatch_once() is not None
+
+    def fail_stop(*_args: Any, **_kwargs: Any) -> None:
+        raise TimeoutError("inference thread hung")
+
+    runtime.runner.stop = fail_stop  # type: ignore[method-assign]
+    with pytest.raises(TimeoutError, match="inference thread hung"):
+        runtime.close_resources()
+
+    assert runtime._closed is False
+    assert source.is_open is False
+    assert runtime.shm_writer is None
+    assert backend_closed == 0
+    with pytest.raises(FileNotFoundError):
+        SharedMemoryPreviewReader(name=shm_name)
