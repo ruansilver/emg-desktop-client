@@ -2,15 +2,15 @@
   "application": "emg-desktop-client",
   "version": "1.2.1",
   "delivery_kind": "native_windows_x64_and_macos_arm64",
-  "acceptance_as_of": "2026-12-09",
+  "acceptance_as_of": "2026-12-25",
   "acceptance_status": "see_per_artifact_validation",
   "changes": [
-    "Automatically detects legacy 0x02, 249-byte 0x03 and 240-byte 0x04 FAD3 packets; the first valid packet locks the protocol within each source epoch",
-    "0x03 and 0x04 use microseconds automatically without changing the saved legacy tick-unit setting",
-    "0x04 expands its 24-bit timer and starts a new epoch after at least 8.0 s without a frontier packet; timing CSV retains seven columns with expanded uint64 ticks",
-    "0x03 confirms missing whole packets after the reorder window closes; 0x04 reports whole-packet loss as not applicable and estimates missing samples from ordered timing",
-    "GUI displays protocol, effective unit, packet tracking completeness, low-rate offset overflow risk and known or unknown ATT MTU sufficiency",
-    "Retains configurable 0–5 s overlap deduplication and backfill, immediate stop draining, session boundaries and frontier-only alignment anchors"
+    "Pure V5 binary BLE protocol (0xFADE: FAD0 capability check, FAD1/FAD2 idempotent serial control transactions, FAD3 20-byte header data stream); legacy 0x02/0x03/0x04 and JSON paths removed",
+    "Gap-only bounded reorder window (default 150 ms, configurable 0.0-0.5 s) with immediate pass-through for continuous packets and decoupled MARK stop draining",
+    "V5 slot-direct 1:1 grid mapping and slot-aligned Kaiser-FIR downsampling with bounded gap handling, explicit uV/dimensionless output units, and 200 ms raw-slot quality verification",
+    "Single-segment joint time alignment (low-rate CLOCK_PROBE + FAD3 tail-sample lower envelope), default 1000 Hz / 20-450 Hz / 720p @ 30 FPS, and strict discrete complete-trial isolation (events.csv vs events_timing.csv)",
+    "Three recording modes including local-only emg_only without camera/P3, EmgWaveformShm v3 three-layer waveform at 25-30 Hz, MON-01..15 telemetry, single-unpacked-session protection, and unified upload eligibility gate",
+    "Outputs schema_version=1.2 ZIP64 bundles with emg_slot_gaps.csv and alignment_anchors.csv paired with platform 1.2.1"
   ],
   "python": "3.12",
   "entrypoint": "emg_client.__main__:main",
@@ -25,20 +25,20 @@
   "platforms": {
     "ubuntu": {
       "adapter": "v4l2/bluez",
-      "validation": "Full offline regression uses Mock/synthetic sources; earlier physical-camera observations are historical; see release notes and S028 evidence for this candidate"
+      "validation": "Verified on Ubuntu 24.04.5 x86_64 with BlueZ hci0 and 1.2.1 firmware test board (ff00832a): 500 Hz and 1000 Hz 30 s -> 5 min -> 30 min steady-state zero-drop (S == U == W), EXP-06 720p vs 1080p load comparison, and real 3-mode platform 1.2.1 end-to-end verification; full offline check.py green"
     },
     "windows": {
       "adapter": "msmf/winrt",
       "architecture": "x86_64",
       "packaging_qt": "6.8.3",
-      "validation": "Native CI build, camera enumeration and runtime checks are recorded alongside each artifact; physical camera switching and BLE acceptance pending"
+      "validation": "Native CI build, camera enumeration, self-check and headless smoke recorded alongside each artifact; physical BLE 30-minute DEC-010 acceptance and physical camera switching pending on target hardware"
     },
     "macos": {
       "adapter": "avfoundation/corebluetooth",
       "architecture": "arm64",
       "minimum_os": "13",
       "packaging_qt": "6.11.0",
-      "validation": "ARM64 native CI build, signature, camera enumeration and runtime checks are recorded alongside each artifact; target hardware acceptance pending"
+      "validation": "ARM64 native CI build, ad-hoc signature, camera enumeration, self-check and headless smoke recorded alongside each artifact; physical BLE 30-minute DEC-010 acceptance, camera and Keychain pending on target hardware"
     }
   },
   "dependency_constraints": "packaging/constraints-runtime.txt",
@@ -47,14 +47,12 @@
   "software_baseline": "source_commit in build-info.json",
   "artifact_provenance": "Platform-specific build-info.json and validation.json accompany each native ZIP and its .zip.sha256 checksum",
   "known_unverified_hardware": [
-    "Windows desktop credentials, actual BLE and camera",
-    "macOS installation, permissions, BLE, camera and Keychain",
-    "60–120 Hz actual camera recording",
-    "GPU delegate execution on target hardware",
-    "Real BLE overlap/backfill behavior and legacy firmware 32/64-bit microsecond timer width and rollover",
-    "Firmware 0x03/0x04 raw packets, byte order, ADC conversion, counter start/stop behavior and tail-packet rules",
-    "0x02/0x03/0x04 target-device preview, recording and platform replay; 0x04 500 Hz 30-minute physical-device run"
+    "Windows (WinRT) real BLE 500/1000 Hz 30-minute steady-state, credentials, and multi-camera",
+    "macOS (CoreBluetooth) installation, permissions, real BLE 500/1000 Hz 30-minute steady-state, camera, and Keychain",
+    "250 / 1200 / 2000 Hz 30-minute four-process DEC-010 steady-state runs",
+    "External instrument measurements (function generator analog passband/aliasing, current meter, optical absolute sync reference)",
+    "GPU delegate execution on target hardware"
   ],
-  "quality_policy": "Objective sample quality masks; no automatic Pass/Warn/Reject grading",
-  "stop_policy": "Missing cmd5 ACK is observational and does not block local stop/save"
+  "quality_policy": "Objective sample quality masks with 200 ms raw-slot support and explicit physical units; no automatic Pass/Warn/Reject grading",
+  "stop_policy": "Preview-mode MARK boundary draining with decoupled deadline and four-layer device/host/disk accounting; unverified tails remain local-only and are blocked from platform upload"
 }
