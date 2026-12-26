@@ -14,7 +14,6 @@ import pytest
 from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtTest import QSignalSpy
-from PySide6.QtWidgets import QMessageBox
 
 from emg_client.acceptance.evidence import inspect_bundle
 from emg_client.config.models import AppConfig
@@ -35,9 +34,9 @@ from tests.test_v114_multiprotocol_pipeline_integration import _protocol_worker
 @pytest.fixture
 def workbench(tmp_path, monkeypatch):
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
     app = _qapp()
     window = EmgMainWindow(AppConfig(data_root_dir=str(tmp_path / "sessions")))
+    window.ble_panel._downgrade_confirmer = lambda _: True
     window.show()
     app.processEvents()
     yield window
@@ -108,16 +107,20 @@ def test_loss_units_sparse_packets_incomplete_tracking_and_reset(workbench):
 
 
 @pytest.mark.parametrize(
-    "rate,expected_warn", [(50, True), (200, True), (250, False), (1000, False)]
+    "rate", [50, 200, 249, 999, 1949, 4000],
 )
-def test_low_rate_warning_tracks_v5_ble_minimum(workbench, rate, expected_warn):
+def test_ble_rejects_unsupported_numeric_edits_without_restarting(workbench, rate):
     panel = workbench.ble_panel
     panel.source.setCurrentIndex(panel.source.findData("ble"))
-    panel.sample_rate.spinbox.setValue(rate)
-    assert panel.config.sample_rate_hz == rate
-    assert (not panel.protocol_rate_hint.isHidden()) == expected_warn
-    if expected_warn:
-        assert "250 Hz" in panel.protocol_rate_hint.label.text()
+    before = asdict(panel.config)
+    changes = QSignalSpy(panel.sampling_changed)
+    for control in (panel.sample_rate.spinbox, panel.sample_rate.slider):
+        control.setValue(rate)
+        assert asdict(panel.config) == before
+        assert panel.sample_rate.value() == panel.ble_rate.currentData() == 1000
+        assert changes.count() == 0
+        assert f"腕带不支持 {rate} Hz" in panel.protocol_rate_hint.label.text()
+        assert panel.high_rate_hint.isHidden()
 
 
 @pytest.mark.parametrize("mtu_delta", [-1, 0, 1, None])

@@ -15,7 +15,7 @@ import numpy as np
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication
 
 from emg_client.acceptance.evidence import inspect_bundle
 from emg_client.config import (
@@ -365,12 +365,10 @@ def test_shm_waveform_ring_2000hz_wraparound() -> None:
         writer.close()
 
 
-def test_gui_panels_wideband_linkage_and_roundtrip(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
+def test_gui_panels_wideband_linkage_and_roundtrip(tmp_path: Path) -> None:
     app = _qapp()
     window = EmgMainWindow(AppConfig(data_root_dir=str(tmp_path / "sessions")))
+    window.ble_panel._downgrade_confirmer = lambda _: True
     emitted: list[dict] = []
     window.processing_panel.update_requested.connect(emitted.append)
     try:
@@ -459,6 +457,7 @@ def test_gui_loads_low_rate_disabled_bandpass_with_high_stored_cutoffs(tmp_path:
     try:
         proc = window.processing_panel
         assert not proc.bandpass.isChecked()
+        assert (cfg.emg.bandpass_low_hz, cfg.emg.bandpass_high_hz) == (20.0, 200.0)
         assert proc.highcut.spinbox.maximum() == 5.0
         assert (proc.lowcut.value(), proc.highcut.value()) == (0.5, 5.0)
         proc.bandpass.setChecked(True)
@@ -547,7 +546,6 @@ def test_four_process_wideband_recording_bundle_conservation(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
     app = _qapp()
     config = AppConfig(
         data_root_dir=str(tmp_path / "sessions"),
@@ -560,6 +558,7 @@ def test_four_process_wideband_recording_bundle_conservation(
     config.validate()
 
     window = EmgMainWindow(config)
+    window.ble_panel._downgrade_confirmer = lambda _: True
     supervisor = ProcessSupervisor(AppConfig.from_dict(config.to_dict()))
     controller = WorkbenchController(window, supervisor, tmp_path / "settings.json")
     stopped: dict[ProcessRole, dict] = {}

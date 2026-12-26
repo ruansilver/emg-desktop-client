@@ -110,7 +110,7 @@ def test_sampling_controls_follow_mode_and_round_trip(
     assert filters.notch.currentData() == "none" and window.filter_warning.isHidden()
 
     panel.sample_rate.spinbox.setValue(2000)
-    assert not panel.high_rate_hint.isHidden() and "BLE 带宽" in panel.high_rate_hint.label.text()
+    assert panel.high_rate_hint.isHidden()  # Mock has no BLE throughput constraint.
     panel.target_sample_rate.spinbox.setValue(1800)
     panel.max_interp_gap.spinbox.setValue(7.5)
     assert (cfg.effective_sample_rate_hz, filters.highcut.spinbox.maximum()) == (1800, 895)

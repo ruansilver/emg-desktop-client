@@ -20,6 +20,7 @@ from enum import StrEnum
 from typing import Any
 
 from emg_client.emg.contracts import (
+    V5_DEFAULT_FH_BY_RATE,
     BleConstants,
     BleDeviceConfig,
     EmgBatch,
@@ -1094,7 +1095,7 @@ class SimulatedBleGattTransport(BleGattTransport):
         self._active_cfg_ver: int = 0
         self._rate_code: int = 2  # 1000 Hz
         self._eff_fl_code: int = 10
-        self._eff_fh_code: int = 5
+        self._eff_fh_code = V5_DEFAULT_FH_BY_RATE[1000][1]
         self._eff_dsp: int = 0x0B
         self._eff_max_pkt_n: int = BleConstants.FAD3_DEFAULT_MAX_N
         self._streaming: bool = False
@@ -1378,7 +1379,9 @@ class SimulatedBleGattTransport(BleGattTransport):
                     10 if req.fields["fl_code"] == 0xFF else req.fields["fl_code"]
                 )
                 self._eff_fh_code = (
-                    5 if req.fields["fh_code"] == 0xFF else req.fields["fh_code"]
+                    V5_DEFAULT_FH_BY_RATE[v5_code_to_rate_hz(self._rate_code)][1]
+                    if req.fields["fh_code"] == BleConstants.FILTER_CODE_AUTO
+                    else req.fields["fh_code"]
                 )
                 self._eff_dsp = req.fields["dsp_flags"] & 0x1F
                 req_n = req.fields["max_pkt_n"]
@@ -2308,7 +2311,7 @@ class BleakEmgSource(EmgDeviceSource):
         dsp_flags: int | None = None,
         max_pkt_n: int | None = None,
     ) -> V5SetConfigResponse:
-        rate_hz = self._sample_rate_hz if sample_rate_hz is None else int(sample_rate_hz)
+        rate_hz = self._sample_rate_hz if sample_rate_hz is None else sample_rate_hz
         rc = rate_hz_to_v5_code(rate_hz)
         tid = self._alloc_txn_id()
         payload = encode_set_config_req(
@@ -2433,6 +2436,7 @@ class BleakEmgSource(EmgDeviceSource):
         continue_after_probe: bool = False,
     ) -> None:
         """Strict V5 connect: GATT 0xFADE/FAD0 -> Read FAD0 -> Sub FAD2 -> GET_INFO(0..2)."""
+        rate_hz_to_v5_code(self._sample_rate_hz)
         self._check_control_cancelled()
         with self._notification_lock:
             self._conn_gen += 1
@@ -2808,6 +2812,7 @@ class BleakEmgSource(EmgDeviceSource):
         self, *, sample_rate_hz: int, tick_unit: str = "us"
     ) -> None:
         resolved_rate = validate_sample_rate_hz(sample_rate_hz)
+        rate_hz_to_v5_code(resolved_rate)  # Reject before stopping the old stream.
         if tick_unit != "us":
             raise ValueError(f"V5 protocol requires tick_unit='us', got {tick_unit!r}")
         if self._background_control and threading.current_thread() is not self._control_thread:

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import asdict, replace
-from math import ceil, floor
 from typing import Any
 
 from PySide6.QtCore import QSignalBlocker, Signal
@@ -22,7 +21,12 @@ from emg_client.config.models import (
     MIN_TARGET_SAMPLE_RATE_HZ,
     EmgConfig,
 )
-from emg_client.emg.contracts import BleConstants
+from emg_client.emg.contracts import (
+    V5_DEFAULT_FH_BY_RATE,
+    V5_SUPPORTED_RATES_HZ,
+    BleConstants,
+    ble_rate_error,
+)
 from emg_client.emg.mock_source import DEFAULT_MOCK_DEVICE_ID
 from emg_client.gui.components import (
     ActionBanner,
@@ -35,18 +39,14 @@ from emg_client.gui.components import (
 )
 from emg_client.gui.panels.ble_scan_dialog import BleScanDialog
 from emg_client.gui.panels.controls import combo
+from emg_client.gui.panels.emg_processing import constrain_sampling_filters
+
+_BLE_RATES_HINT = "可选 " + "、".join(map(str, V5_SUPPORTED_RATES_HZ)) + " Hz。"
 
 
 def analog_fh_for_rate(hardware_rate_hz: int) -> int:
     """RHS2116 on-chip analog upper cutoff fH matched to V5 hardware rate (02 §3.2)."""
-    rate = int(hardware_rate_hz)
-    if rate <= 250:
-        return 100
-    if rate <= 500:
-        return 200
-    if rate <= 1200:
-        return 500
-    return 1000
+    return V5_DEFAULT_FH_BY_RATE[hardware_rate_hz][0]
 
 
 def plan_hardware_rate_downgrade(
@@ -59,65 +59,61 @@ def plan_hardware_rate_downgrade(
     """
     old_hw = int(config.sample_rate_hz)
     target_hw = int(new_hw_rate)
-    if target_hw >= old_hw:
+    if target_hw >= old_hw or (
+        config.source_kind == "ble" and target_hw not in V5_SUPPORTED_RATES_HZ
+    ):
         return None
 
     old_grid = int(config.resampler.target_sample_rate_hz)
     new_grid = min(old_grid, target_hw)
 
-    new_limit = round(new_grid / 2.0 - 5.0, 1)
-    old_bp_high = float(config.bandpass_high_hz)
-    new_bp_high = (
-        min(old_bp_high, new_limit) if config.enable_bandpass else old_bp_high
+    candidate = replace(
+        config, sample_rate_hz=target_hw,
+        resampler=replace(config.resampler, target_sample_rate_hz=new_grid),
     )
+    if new_grid != old_grid:
+        constrain_sampling_filters(candidate)
+    candidate.validate()
 
     old_notch = config.notch_strategy or ("comb" if config.enable_notch else "none")
-    notch_hz = float(config.notch_freq_hz)
-    single_ok = 2.0 < notch_hz <= new_limit
-    comb_min = (
-        (floor(notch_hz * 10) + 1) / 10
-        if (config.enable_bandpass and config.comb_exclude_highcut_edge)
-        else ceil(notch_hz * 10) / 10
-    )
-    comb_ok = single_ok and comb_min <= new_limit
-    new_notch = old_notch
-    if (old_notch == "single" and not single_ok) or (old_notch == "comb" and not comb_ok):
-        new_notch = "none"
-
-    old_fh = analog_fh_for_rate(old_hw)
-    new_fh = analog_fh_for_rate(target_hw)
-
+    new_notch = candidate.notch_strategy or ("comb" if candidate.enable_notch else "none")
+    is_ble = config.source_kind == "ble"
+    old_fh = analog_fh_for_rate(old_hw) if is_ble and old_hw in V5_SUPPORTED_RATES_HZ else None
+    new_fh = analog_fh_for_rate(target_hw) if is_ble else None
     changes: list[tuple[str, str, str]] = [
         ("硬件采样率", f"{old_hw} Hz", f"{target_hw} Hz"),
     ]
-    affected = False
     if new_grid != old_grid:
-        affected = True
         changes.append(("输出网格", f"{old_grid} Hz", f"{new_grid} Hz"))
-    if config.enable_bandpass and new_bp_high < old_bp_high - 1e-6:
-        affected = True
-        changes.append(("带通高截止", f"{old_bp_high:g} Hz", f"{new_bp_high:g} Hz"))
+    for label, before, after in (
+        ("带通低截止", config.bandpass_low_hz, candidate.bandpass_low_hz),
+        ("带通高截止", config.bandpass_high_hz, candidate.bandpass_high_hz),
+    ):
+        if before != after:
+            changes.append((label, f"{before:g} Hz", f"{after:g} Hz"))
     if new_notch != old_notch:
-        affected = True
         notch_names = {"none": "关闭", "single": "单频", "comb": "梳状"}
         changes.append((
             "陷波策略",
             notch_names.get(old_notch, old_notch),
             notch_names.get(new_notch, new_notch),
         ))
-    if new_fh != old_fh:
-        affected = True
-        changes.append(("腕带模拟低通 fH", f"{old_fh} Hz", f"{new_fh} Hz"))
+    if old_fh != new_fh and (old_fh is not None or new_grid != old_grid):
+        before = "未设置" if old_fh is None else f"{old_fh} Hz"
+        changes.append(("腕带模拟低通 fH", before, f"{new_fh} Hz"))
 
-    if not affected:
+    if len(changes) == 1:
         return None
     return {
+        "candidate": candidate,
         "old_hw_rate": old_hw,
         "new_hw_rate": target_hw,
         "old_grid_rate": old_grid,
         "new_grid_rate": new_grid,
-        "old_bp_high": old_bp_high,
-        "new_bp_high": new_bp_high,
+        "old_bp_low": config.bandpass_low_hz,
+        "new_bp_low": candidate.bandpass_low_hz,
+        "old_bp_high": config.bandpass_high_hz,
+        "new_bp_high": candidate.bandpass_high_hz,
         "old_notch": old_notch,
         "new_notch": new_notch,
         "old_analog_fh": old_fh,
@@ -176,6 +172,12 @@ class BleDevicePanel(CollapsibleSectionCard):
             config.sample_rate_hz,
             suffix=" Hz",
         )
+        self.ble_rate = combo(
+            "硬件标称采样率", ((f"{hz} Hz", hz) for hz in V5_SUPPORTED_RATES_HZ),
+            config.sample_rate_hz,
+        )
+        self.ble_rate_label = QLabel("硬件标称采样率")
+        self.ble_rate_label.setBuddy(self.ble_rate)
         self.target_sample_rate = LabeledSliderSpin(
             "输出网格采样率",
             MIN_TARGET_SAMPLE_RATE_HZ,
@@ -249,12 +251,14 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.body_layout.addWidget(self.scan_status)
         self.body_layout.addWidget(self.lock_hint)
         self.body_layout.addWidget(self.sample_rate)
+        self.body_layout.addWidget(self.ble_rate_label)
+        self.body_layout.addWidget(self.ble_rate)
+        self.body_layout.addWidget(self.protocol_rate_hint)
         self.body_layout.addWidget(self.high_rate_hint)
         self.body_layout.addWidget(self.target_sample_rate)
         self.body_layout.addWidget(self.max_interp_gap)
         self.body_layout.addWidget(self.reorder_window)
         self.body_layout.addWidget(self.reorder_hint)
-        self.body_layout.addWidget(self.protocol_rate_hint)
         self.body_layout.addWidget(self.mtu_hint)
         self.body_layout.addWidget(self.connect_button)
 
@@ -277,7 +281,7 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.mtu_status = QLabel("待连接")
         self.mtu_status.setWordWrap(True)
         diag_form.addRow("链路 MTU", self.mtu_status)
-        self.analog_fh_status = QLabel(f"{analog_fh_for_rate(config.sample_rate_hz)} Hz")
+        self.analog_fh_status = QLabel("—")
         diag_form.addRow("腕带模拟 fH", self.analog_fh_status)
         self.diagnostics_section.body_layout.addLayout(diag_form)
 
@@ -352,12 +356,14 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.body_layout.addWidget(self.diagnostics_section)
 
         self._register_hover_help()
+        self._sync_hardware_rate()
         self._set_options()
         self._refresh_enabled()
         self.source.currentIndexChanged.connect(self._source_changed)
         self.device_row.device.currentIndexChanged.connect(self._device_changed)
         self.device_row.refresh.clicked.connect(self.scan_requested)
         self.sample_rate.value_changed.connect(self._hardware_rate_edited)
+        self.ble_rate.currentIndexChanged.connect(self._ble_rate_selected)
         self.target_sample_rate.value_changed.connect(self._target_rate_edited)
         self.max_interp_gap.value_changed.connect(self._gap_edited)
         self.reorder_window.value_changed.connect(self._reorder_window_edited)
@@ -366,10 +372,14 @@ class BleDevicePanel(CollapsibleSectionCard):
     def _register_hover_help(self) -> None:
         self.hover_help.register(
             self.sample_rate,
-            "设置腕带 Intan RHS2116 硬件采样档位。主力推荐 1000 Hz，"
-            "与 1000 Hz 输出网格构成 1:1 槽直通映射，零插值衰减；"
-            "调低采样率若影响输出网格、带通或腕带模拟 fH 将弹窗二次确认。",
+            "模拟数据仅供测试。",
+            self._dynamic_locked_help,
+        )
+        self.hover_help.register(
+            self.ble_rate,
+            "调低采样率若影响输出网格、滤波或腕带模拟 fH，将弹窗列出变化。",
             self._dynamic_sample_rate_help,
+            label=self.ble_rate_label,
         )
         self.hover_help.register(
             self.target_sample_rate,
@@ -400,20 +410,22 @@ class BleDevicePanel(CollapsibleSectionCard):
     def _dynamic_sample_rate_help(self) -> str:
         if self._locked:
             return "采集进行中已锁定硬件采样率，停止采集后可修改。"
-        hw = int(self.sample_rate.value())
-        fh = analog_fh_for_rate(hw)
+        if self.config.source_kind == "mock":
+            return "模拟数据仅供测试。"
+        if reason := ble_rate_error(self.config):
+            return reason + _BLE_RATES_HINT
+        hw = self.config.sample_rate_hz
         if hw > 1000:
-            return (
-                f"当前 {hw} Hz 高于主力 1000 Hz 档，BLE 带宽余量偏紧，"
-                f"须先在预览中确认到达率稳定后再正式采集（联动模拟 fH = {fh} Hz）。"
-            )
-        return f"当前硬件档联动腕带模拟低通 fH = {fh} Hz，1:1 槽直通上限 {hw} Hz。"
+            return self.high_rate_hint.label.text()
+        return f"腕带模拟低通 fH = {analog_fh_for_rate(hw)} Hz，1:1 槽直通上限 {hw} Hz。"
 
     def _dynamic_target_rate_help(self) -> str:
         if self._locked:
             return "采集进行中已锁定输出网格，停止采集后可修改。"
-        hw = int(self.sample_rate.value())
+        hw = self.config.sample_rate_hz
         grid = int(self.target_sample_rate.value())
+        if reason := ble_rate_error(self.config):
+            return reason
         mode = "1:1 槽直通（零插值衰减）" if grid == hw else f"Kaiser-FIR 降采（{hw}→{grid} Hz）"
         return f"当前硬件采样率允许的最高输出网格为 {hw} Hz（当前：{mode}）。"
 
@@ -434,41 +446,56 @@ class BleDevicePanel(CollapsibleSectionCard):
     def _confirm_rate_downgrade(self, plan: dict[str, Any]) -> bool:
         if self._downgrade_confirmer is not None:
             return bool(self._downgrade_confirmer(plan))
-        lines = ["降低硬件采样率将联动调整以下参数，是否确认原子下发？", ""]
-        for name, before, after in plan["changes"]:
-            lines.append(f"• {name}：{before}  →  {after}")
-        answer = QMessageBox.question(
-            self,
-            "确认降档与联动参数变更",
-            "\n".join(lines),
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No,
-        )
-        return answer == QMessageBox.StandardButton.Yes
+        box = QMessageBox(self)
+        box.setWindowTitle("确认更改硬件采样率")
+        box.setText(f"改为 {plan['new_hw_rate']} Hz 后，以下设置也会改变。继续吗？")
+        box.setInformativeText("\n".join(
+            f"• {name}：{before}  →  {after}" for name, before, after in plan["changes"]
+        ))
+        cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+        confirm = box.addButton("确认更改", QMessageBox.ButtonRole.AcceptRole)
+        box.setDefaultButton(cancel)
+        box.exec()
+        accepted = box.clickedButton() is confirm
+        box.deleteLater()
+        return accepted
+
+    def _ble_rate_selected(self, index: int) -> None:
+        if index >= 0:
+            self._hardware_rate_edited(self.ble_rate.itemData(index))
+
+    def _sync_hardware_rate(self) -> None:
+        hw = self.config.sample_rate_hz
+        self.sample_rate.set_value(hw)
+        with QSignalBlocker(self.ble_rate):
+            self.ble_rate.setPlaceholderText(f"{hw} Hz（不支持）")
+            self.ble_rate.setCurrentIndex(self.ble_rate.findData(hw))
 
     def _hardware_rate_edited(self, value: float) -> None:
         new_hw = int(value)
-        old_hw = int(self.config.sample_rate_hz)
-        if new_hw == old_hw:
+        cfg = self.config
+        if self._locked or self._busy or self._scanning or new_hw == cfg.sample_rate_hz:
+            self._sync_hardware_rate()
             return
-        plan = plan_hardware_rate_downgrade(self.config, new_hw)
-        if plan is not None and not self._confirm_rate_downgrade(plan):
-            with QSignalBlocker(self.sample_rate):
-                self.sample_rate.set_value(old_hw)
+        if reason := ble_rate_error(replace(cfg, sample_rate_hz=new_hw)):
+            self._sync_hardware_rate()
+            self.protocol_rate_hint.set_message(reason + _BLE_RATES_HINT, tone="danger")
             return
-
-        self.config.sample_rate_hz = new_hw
-        new_grid = min(int(self.config.resampler.target_sample_rate_hz), new_hw)
-        with QSignalBlocker(self.target_sample_rate):
-            self.target_sample_rate.set_range(MIN_TARGET_SAMPLE_RATE_HZ, new_hw)
-            self.target_sample_rate.set_value(new_grid)
-        self.config.resampler = replace(
-            self.config.resampler,
-            enabled=True,
-            allow_static_upsampling=False,
-            target_sample_rate_hz=new_grid,
-        )
-        self.analog_fh_status.setText(f"{analog_fh_for_rate(new_hw)} Hz")
+        plan = plan_hardware_rate_downgrade(cfg, new_hw)
+        if plan is not None:
+            if not self._confirm_rate_downgrade(plan) or self._locked:
+                self._sync_hardware_rate()
+                return
+            candidate = plan["candidate"]
+            cfg.resampler = candidate.resampler
+            cfg.bandpass_low_hz = candidate.bandpass_low_hz
+            cfg.bandpass_high_hz = candidate.bandpass_high_hz
+            cfg.notch_strategy = candidate.notch_strategy
+            cfg.enable_notch = candidate.enable_notch
+        cfg.sample_rate_hz = new_hw
+        self._sync_hardware_rate()
+        self.target_sample_rate.set_range(MIN_TARGET_SAMPLE_RATE_HZ, new_hw)
+        self.target_sample_rate.set_value(cfg.effective_sample_rate_hz)
         self._reorder_mode = None
         self._refresh_enabled()
         self.sampling_changed.emit()
@@ -486,6 +513,7 @@ class BleDevicePanel(CollapsibleSectionCard):
             allow_static_upsampling=False,
             target_sample_rate_hz=new_grid,
         )
+        constrain_sampling_filters(self.config)
         self._reorder_mode = None
         self._refresh_enabled()
         self.sampling_changed.emit()
@@ -534,6 +562,7 @@ class BleDevicePanel(CollapsibleSectionCard):
 
     def _source_changed(self) -> None:
         self.config.source_kind = self.source.currentData()
+        self._sync_hardware_rate()
         self.config.target_device_id = None
         self._connected = False
         self.connection_ready = False
@@ -607,6 +636,10 @@ class BleDevicePanel(CollapsibleSectionCard):
         return "未命名腕带" if not text or text.lower() == "unknown" else text
 
     def _connect_scanned_device(self, identity: str) -> None:
+        if self._locked or self._busy or self.config.source_kind != "ble":
+            return
+        if ble_rate_error(self.config):
+            return
         index = self.device_row.device.findData(identity)
         if index < 0:
             return
@@ -618,11 +651,15 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.scan_dialog.update_status(text, payload)
 
     def _connect_clicked(self) -> None:
+        if not self.connect_button.isEnabled():
+            return
         connecting = not (self._connected or self._maintaining)
-        payload: dict[str, object] = {
-            "connect": connecting,
-            "emg_config": asdict(self.config),
-        }
+        rate_error = ble_rate_error(self.config)
+        if connecting and rate_error:
+            return
+        payload: dict[str, object] = {"connect": connecting}
+        if not rate_error:
+            payload["emg_config"] = asdict(self.config)
         if connecting:
             payload["preview"] = True
         self.connection_requested.emit(payload)
@@ -662,9 +699,14 @@ class BleDevicePanel(CollapsibleSectionCard):
         sampling_editable = idle and not self._scanning
         self.source.setEnabled(source_editable)
         self.device_row.device.setEnabled(editable and is_ble)
-        self.device_row.refresh.setEnabled(editable and is_ble)
+        valid_rate = not ble_rate_error(self.config)
+        self.device_row.refresh.setEnabled(editable and is_ble and valid_rate)
         self.lock_hint.setVisible(self._locked)
+        self.sample_rate.setVisible(not is_ble)
         self.sample_rate.setEnabled(sampling_editable)
+        self.ble_rate_label.setVisible(is_ble)
+        self.ble_rate.setVisible(is_ble)
+        self.ble_rate.setEnabled(sampling_editable)
         self.target_sample_rate.setEnabled(sampling_editable)
         self.max_interp_gap.setEnabled(sampling_editable)
         self.reorder_window.setEnabled(sampling_editable)
@@ -674,27 +716,23 @@ class BleDevicePanel(CollapsibleSectionCard):
                 self._connected
                 or self._maintaining
                 or not is_ble
-                or bool(self.config.target_device_id)
+                or (valid_rate and bool(self.config.target_device_id))
             )
         )
         self._refresh_protocol_hints()
 
     def _refresh_protocol_hints(self) -> None:
         hw = int(self.config.sample_rate_hz)
-        self.analog_fh_status.setText(f"{analog_fh_for_rate(hw)} Hz")
-        # DEC-007 high-rate bandwidth warning
+        reason = ble_rate_error(self.config)
+        supported = self.config.source_kind == "ble" and not reason
+        self.analog_fh_status.setText(f"{analog_fh_for_rate(hw)} Hz" if supported else "—")
         self.high_rate_hint.set_message(
-            f"当前选择 {hw} Hz（> 1000 Hz 高档），BLE 带宽余量偏紧，"
-            "请先在预览中确认到达率稳定后再正式采集。"
-            if hw > 1000
-            else "",
+            f"{hw} Hz 需要传输更多数据。采集前请先查看预览到达率。"
+            if supported and hw > 1000 else "",
             tone="warning",
         )
         self.protocol_rate_hint.set_message(
-            "当前采样率低于 250 Hz，不在 V5 标准固件档位（250/500/1000/1200/2000 Hz）内。"
-            if hw < 250 and self.config.source_kind == "ble"
-            else "",
-            tone="warning",
+            reason + _BLE_RATES_HINT if reason else "", tone="danger",
         )
         link = self._mtu_diagnostics
         required, mtu = link.get("required_att_mtu"), link.get("negotiated_mtu")
@@ -730,7 +768,10 @@ class BleDevicePanel(CollapsibleSectionCard):
             self._diagnostic_connected = self._connected
         link = payload.get("ble_link_diagnostics", {})
         self._maintaining = bool(payload.get("connection_requested", self._connected))
-        self.connection_ready = self._connected and bool(link.get("phase1_ready", True))
+        self.connection_ready = (
+            self._connected and bool(link.get("phase1_ready", True))
+            and not ble_rate_error(self.config)
+        )
         streaming = bool(payload.get("is_streaming"))
         session_active = bool(payload.get("session_active"))
         preview_active = bool(payload.get("preview_active")) or (

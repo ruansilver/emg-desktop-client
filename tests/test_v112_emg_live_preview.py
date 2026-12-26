@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication
 
 from emg_client.acceptance.ble import VirtualClock
 from emg_client.config.models import AppConfig, EmgConfig, EmgResamplerConfig
@@ -714,7 +714,6 @@ def test_workbench_mock_auto_preview_filter_zoom_switch_to_ble_and_seamless_sess
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
     app = _qapp()
     cfg = AppConfig(data_root_dir=str(tmp_path / "sessions"))
     cfg.vision.width = 64
@@ -722,6 +721,7 @@ def test_workbench_mock_auto_preview_filter_zoom_switch_to_ble_and_seamless_sess
     cfg.vision.target_fps = 30
     cfg.vision.shm_preview_name = f"emg_s019_mock_{uuid.uuid4().hex}"
     window = EmgMainWindow(cfg)
+    window.ble_panel._downgrade_confirmer = lambda _: True
     supervisor = ProcessSupervisor(AppConfig.from_dict(cfg.to_dict()))
     controller = WorkbenchController(window, supervisor, tmp_path / "settings.json")
     observed: list[StatusEvent] = []
@@ -832,7 +832,6 @@ def test_workbench_ble_starts_blank_connect_previews_and_clean_session_zip(
 ) -> None:
     """In-process BLE workbench harness: blank startup -> Connect preview -> rate edit -> ZIP."""
     monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
-    monkeypatch.setattr(QMessageBox, "question", lambda *a, **k: QMessageBox.StandardButton.Yes)
     app = _qapp()
     runtime, source, transport, _clock, owner, reader, data_q, p2_status = _make_ble_runtime(
         tmp_path / "sessions", sample_rate_hz=1000, target_rate_hz=500, tick_unit="us",
@@ -913,6 +912,7 @@ def test_workbench_ble_starts_blank_connect_previews_and_clean_session_zip(
 
     cfg = AppConfig.from_dict(runtime.config.to_dict())
     window = EmgMainWindow(cfg)
+    window.ble_panel._downgrade_confirmer = lambda _: True
     supervisor = InlineBleSupervisor()
     controller = WorkbenchController(
         window, supervisor, None, prepare_camera_on_start=False, prepare_emg_on_start=True,

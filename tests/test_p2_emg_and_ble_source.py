@@ -9,6 +9,7 @@ import json
 import multiprocessing as mp
 import queue
 import time
+from dataclasses import asdict, replace
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -1124,6 +1125,82 @@ def _preview_session(tmp_path, clock):
         connect=True, preview=True,
     )
     return runtime, source, transport, data, command
+
+
+@pytest.mark.parametrize("rate,fh_code", [(250, 16), (500, 14), (1000, 11), (1200, 11), (2000, 11)])
+def test_s027_ble_hardware_rates_round_trip(rate: int, fh_code: int) -> None:
+    transport = SimulatedBleGattTransport()
+    source = BleakEmgSource(
+        device_id="AA:BB:CC:DD:EE:01", sample_rate_hz=rate, transport=transport,
+    )
+    try:
+        source.connect()
+        source.start_stream()
+        assert source.last_set_config_response.sample_rate_hz == rate
+        assert source.last_set_config_response.eff_fh_code == fh_code
+        assert transport.written_opcodes.count(V5Opcode.SET_CONFIG) == 1
+        assert transport.written_opcodes.count(V5Opcode.START_STREAM) == 1
+    finally:
+        source.disconnect()
+
+
+@pytest.mark.parametrize("rate", [1949, 999, 249, 4000])
+def test_s027_invalid_ble_rate_never_connects_or_stops_preview(tmp_path, rate):
+    idle = SimulatedBleGattTransport()
+    cfg = AppConfig()
+    cfg.emg.source_kind = "ble"
+    cfg.emg.sample_rate_hz = rate
+    cfg.emg.enable_bandpass = False
+    cfg.emg.resampler = replace(cfg.emg.resampler, target_sample_rate_hz=min(rate, 798))
+    cfg.validate()
+    legacy = P2EmgRuntime(cfg, queue.Queue(), queue.Queue(), ble_transport=idle)
+    with pytest.raises(ValueError, match=str(rate)):
+        legacy.source.connect()
+    assert not idle.written_opcodes and not idle.is_connected()
+
+    runtime, source, transport, _, command = _preview_session(tmp_path, VirtualClock())
+    before = runtime.config.to_dict()
+    commands = list(transport.written_opcodes)
+    sid = source.active_stream_id
+    try:
+        cfg.emg.target_device_id = source.device_id
+        with pytest.raises(ValueError, match=str(rate)):
+            source.reconfigure_stream_parameters(sample_rate_hz=rate)
+        for kind, payload in (
+            (ControlCommandType.CONFIGURE_DEVICE,
+             {"connect": True, "preview": True, "emg_config": asdict(cfg.emg)}),
+            (ControlCommandType.CONFIGURE_DEVICE, {"connect": True, "emg_config": cfg.emg}),
+            (ControlCommandType.CONFIGURE_DEVICE, {"connect": False, "emg_config": cfg.emg}),
+            (ControlCommandType.DISCOVER_DEVICES, {"emg_config": asdict(cfg.emg)}),
+            (ControlCommandType.UPDATE_CONFIG, {"emg_config": asdict(cfg.emg)}),
+            (ControlCommandType.START_SESSION, {"config": cfg.to_dict()}),
+        ):
+            rejected = command(kind, StatusEventType.ERROR, **payload)
+            assert f"腕带不支持 {rate} Hz" in rejected["error"]
+            assert runtime.preview_active and source.active_stream_id == sid
+            assert transport.written_opcodes == commands
+            assert runtime.config.to_dict() == before
+    finally:
+        source.disconnect()
+
+
+def test_s027_bad_preview_request_does_not_cancel_background_control(tmp_path, monkeypatch):
+    runtime, source, transport, _, command = _preview_session(tmp_path, VirtualClock())
+    commands = list(transport.written_opcodes)
+    try:
+        bad = command(ControlCommandType.START_SESSION, StatusEventType.ERROR, config=None)
+        assert bad["preview_active"]
+        with pytest.raises(ValueError):
+            source.send_set_config(sample_rate_hz=1000.1)
+        invalid = replace(runtime.config.emg, sample_rate_hz=1949)
+        runtime._background_mode = True
+        monkeypatch.setattr(source, "cancel_control", lambda: pytest.fail("cancelled valid stream"))
+        result = command(ControlCommandType.CONFIGURE_DEVICE, StatusEventType.ERROR,
+                         connect=True, preview=True, emg_config=asdict(invalid))
+        assert result["preview_active"] and runtime.preview_active
+        assert not runtime._deferred_commands and transport.written_opcodes == commands
+    finally:
+        source.disconnect()
 
 
 def _preview_zip(tmp_path, runtime, data, stopped):

@@ -56,6 +56,7 @@ from emg_client.emg.contracts import (
     V5DeviceStatsSnapshot,
     V5MarkKind,
     V5MarkResponse,
+    ble_rate_error,
     rate_hz_to_v5_code,
 )
 from emg_client.emg.filter_config import EmgPipelineConfig, FilterEpochEvent
@@ -72,6 +73,12 @@ from emg_client.platform_adapters.clock import host_monotonic_ns
 from emg_client.platform_adapters.registry import get_platform_bundle
 
 _LIVE_QUALITY_INTERVAL_S = 0.1
+
+
+def _validate_device_config(config: EmgConfig) -> None:
+    if reason := ble_rate_error(config):
+        raise ConfigValidationError(reason)
+    config.validate()
 
 
 def build_emg_source_from_config(
@@ -1549,6 +1556,7 @@ class P2EmgRuntime:
             if not isinstance(payload["config"], dict):
                 raise ConfigValidationError("config must be an application configuration object")
             app = AppConfig.from_dict(payload["config"])
+            _validate_device_config(app.emg)
             target = EmgPipelineConfig.from_emg_config(app.emg, effective_rate=True)
         elif "pipeline_config" in wrapped:
             value = payload["pipeline_config"]
@@ -1579,7 +1587,7 @@ class P2EmgRuntime:
                 if resampler_changes:
                     emg_changes["resampler"] = replace(app.emg.resampler, **resampler_changes)
                 emg = replace(app.emg, **emg_changes)
-            emg.validate()
+            _validate_device_config(emg)
             app = replace(app, emg=emg)
             target = (EmgPipelineConfig.from_emg_config(emg, effective_rate=True)
                       if "emg_config" in wrapped or emg != self._config.emg else current)
@@ -1656,7 +1664,7 @@ class P2EmgRuntime:
             self._waveform.reset(raw=reset_raw, std=True)
 
     def _start_or_refresh_preview(self, config: EmgConfig) -> None:
-        config.validate()
+        _validate_device_config(config)
         hardware_same = self._hardware_matches(config)
         resampler_changed = config.resampler != self._config.emg.resampler
         reorder_changed = (
@@ -1698,7 +1706,7 @@ class P2EmgRuntime:
         self._last_live_quality_mono = time.monotonic()
 
     def _configure_source(self, config: EmgConfig) -> None:
-        config.validate()
+        _validate_device_config(config)
         target = EmgPipelineConfig.from_emg_config(config, effective_rate=True)
         self._set_source(config)
         if self._pipeline.config != target:
@@ -1835,11 +1843,11 @@ class P2EmgRuntime:
                                           -(r["rssi"] if r["rssi"] is not None else -999),
                                           r["device_id"]))
 
-    def _start_device_scan(self, cmd: ControlCommand) -> None:
+    def _start_device_scan(self, cmd: ControlCommand, config: EmgConfig | None) -> None:
         if self._session_active or self._source.is_connected or self._scan_thread is not None:
             raise RuntimeError("Stop collection and disconnect before scanning; one scan at a time")
-        if "emg_config" in cmd.payload:
-            self._configure_source(EmgConfig(**cmd.payload["emg_config"]))
+        if config is not None:
+            self._configure_source(config)
         transport = self._get_ble_transport()
         self._scan_stop.clear()
         self._scan_command_id = cmd.command_id
@@ -1988,12 +1996,12 @@ class P2EmgRuntime:
         self._scan_command_id = None
         self._scan_thread = None
 
-    def _handle_device_command(self, cmd: ControlCommand) -> None:
+    def _handle_device_command(self, cmd: ControlCommand, new_emg: EmgConfig | None) -> None:
         try:
             if self._session_active:
                 raise RuntimeError("Stop collection before changing device settings")
             if cmd.command_type == ControlCommandType.DISCOVER_DEVICES:
-                self._start_device_scan(cmd)
+                self._start_device_scan(cmd, new_emg)
                 return
             else:
                 if self._scan_thread is not None:
@@ -2008,11 +2016,7 @@ class P2EmgRuntime:
                             payload=self.build_telemetry_payload(gatt_probe=result),
                         )
                         return
-                    emg_raw = cmd.payload.get("emg_config")
-                    new_emg = (
-                        emg_raw if isinstance(emg_raw, EmgConfig)
-                        else (EmgConfig(**emg_raw) if emg_raw is not None else self._config.emg)
-                    )
+                    assert new_emg is not None
                     if cmd.payload.get("preview", False):
                         self._start_or_refresh_preview(new_emg)
                     else:
@@ -2024,12 +2028,7 @@ class P2EmgRuntime:
                     self._preview_enabled = False
                     self._micro_batcher.clear()
                     self._source.disconnect()
-                    emg_raw = cmd.payload.get("emg_config")
-                    if emg_raw is not None:
-                        new_emg = (
-                            emg_raw if isinstance(emg_raw, EmgConfig)
-                            else EmgConfig(**emg_raw)
-                        )
+                    if new_emg is not None:
                         self._configure_source(new_emg)
                     if self._waveform is not None:
                         self._waveform.reset()
@@ -2053,8 +2052,37 @@ class P2EmgRuntime:
             self._write_error_report(payload)
         self.emit_status(event, correlation_id=cmd.command_id, payload=payload)
 
+    def _reject_config(self, cmd: ControlCommand, exc: Exception) -> None:
+        """Report a local validation error without touching the live stream or its buffers."""
+        self.emit_status(
+            StatusEventType.ERROR,
+            correlation_id=cmd.command_id,
+            payload={
+                "error": str(exc), "operation": cmd.command_type.value,
+                "error_type": type(exc).__name__, "preview_active": self.preview_active,
+            },
+        )
+
     def handle_command(self, cmd: ControlCommand) -> bool:
         """Process a command; the worker keeps GATT lifecycle waits off its command loop."""
+        # Reject locally before cancelling background control or clearing a live preview.
+        # A plain disconnect must still work when the saved BLE rate needs correction.
+        device_config = None
+        if cmd.command_type in (
+            ControlCommandType.DISCOVER_DEVICES, ControlCommandType.CONFIGURE_DEVICE,
+        ):
+            try:
+                raw = cmd.payload.get("emg_config")
+                if raw is not None:
+                    device_config = raw if isinstance(raw, EmgConfig) else EmgConfig(**raw)
+                elif cmd.payload.get("connect"):
+                    device_config = self._config.emg
+                if device_config is not None:
+                    _validate_device_config(device_config)
+            except (ValueError, TypeError) as exc:
+                self._reject_config(cmd, exc)
+                return True
+
         if (self._background_mode and threading.current_thread() is not self._lifecycle_thread
                 and cmd.command_type not in (ControlCommandType.PING,
                                              ControlCommandType.CANCEL_DISCOVERY)):
@@ -2088,13 +2116,23 @@ class P2EmgRuntime:
         if cmd.command_type in (
             ControlCommandType.DISCOVER_DEVICES, ControlCommandType.CONFIGURE_DEVICE
         ):
-            self._handle_device_command(cmd)
+            self._handle_device_command(cmd, device_config)
             return True
 
         if cmd.command_type == ControlCommandType.START_SESSION:
             if self._session_active:
                 self.emit_status(StatusEventType.ERROR, correlation_id=cmd.command_id,
                                  payload={"error": "Stop the active EMG session before starting"})
+                return True
+            try:
+                session_app_cfg = self._config
+                if "config" in cmd.payload:
+                    if not isinstance(cmd.payload["config"], dict):
+                        raise ConfigValidationError("config must be an application configuration")
+                    session_app_cfg = AppConfig.from_dict(cmd.payload["config"])
+                _validate_device_config(session_app_cfg.emg)
+            except (ValueError, TypeError) as exc:
+                self._reject_config(cmd, exc)
                 return True
             operation = "connect"
             self._session_id = str(cmd.payload.get("session_id", "default"))
@@ -2128,11 +2166,6 @@ class P2EmgRuntime:
             try:
                 if self._scan_thread is not None:
                     raise RuntimeError("Stop scanning before starting collection")
-                session_app_cfg = (
-                    AppConfig.from_dict(cmd.payload["config"])
-                    if "config" in cmd.payload
-                    else self._config
-                )
                 raw_mode = str(
                     cmd.payload.get(
                         "mode",
@@ -2151,7 +2184,6 @@ class P2EmgRuntime:
                     self._collection_mode == "emg_only" and req_auto_resume
                 )
                 requested_emg = session_app_cfg.emg
-                requested_emg.validate()
                 seamless = (
                     self._preview_enabled
                     and self._source.is_connected

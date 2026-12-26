@@ -393,6 +393,105 @@ def test_legacy_windows_upgrade_clamps_tightened_fields_and_accepts_utf8_bom(
             AppConfig.from_dict(bad)
 
 
+@pytest.mark.parametrize("grid", [615, 798])
+def test_s027_bom_rate_correction_to_ble_preview_and_recording(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, grid: int,
+) -> None:
+    from PySide6.QtWidgets import QApplication
+
+    from emg_client.contracts.ipc import StatusEventType
+    from emg_client.emg.contracts import V5Opcode
+    from emg_client.gui.panels.devices import BleDevicePanel
+    from emg_client.gui.panels.emg_processing import EmgProcessingPanel
+    from tests.test_s010_orchestration_bundle12_gc_upload_gate import (
+        _make_ble_p2_and_p4,
+        _make_v5_fad3_packet,
+        _send_cmd,
+    )
+
+    monkeypatch.setenv("QT_QPA_PLATFORM", "offscreen")
+    app = QApplication.instance() or QApplication([])
+    p2, p4, source, transport, clock, _ = _make_ble_p2_and_p4(tmp_path, mode="emg_only")
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({
+        "data_root_dir": str(tmp_path / "sessions"),
+        "collection_mode": "emg_only",
+        "emg": {
+            "source_kind": "ble", "target_device_id": source.device_id,
+            "sample_rate_hz": 1949, "tick_unit": "ms", "reorder_window_seconds": 0.7,
+            "bandpass_low_hz": 16.3, "bandpass_high_hz": 49.9,
+            "resampler": {"target_sample_rate_hz": grid, "allow_static_upsampling": True,
+                          "max_interp_gap_ms": 5.2},
+        },
+    }), encoding="utf-8-sig")
+    cfg = AppConfig.load_json(path)
+    before = cfg.to_dict()
+    panel = BleDevicePanel(cfg.emg, downgrade_confirmer=lambda _: True)
+    filters = EmgProcessingPanel(cfg.emg)
+    panel.sampling_changed.connect(filters.refresh_sampling)
+    requests = []
+    panel.connection_requested.connect(requests.append)
+    try:
+        panel.set_devices([{"device_id": source.device_id, "name": "Test"}])
+        panel._connect_scanned_device(source.device_id)
+        panel.connect_button.click()
+        assert not requests and not panel.connect_button.isEnabled()
+        assert cfg.to_dict() == before and cfg.emg.sample_rate_hz == 1949
+        assert panel.high_rate_hint.isHidden()
+        assert "改为 1000 Hz" in panel.protocol_rate_hint.label.text()
+        assert not transport.written_opcodes
+        panel.ble_rate.setCurrentIndex(panel.ble_rate.findData(1000))
+        before["emg"]["sample_rate_hz"] = 1000
+        assert cfg.to_dict() == before
+        assert (filters.lowcut.value(), filters.highcut.value()) == (16.3, 49.9)
+        assert panel.protocol_rate_hint.isHidden()
+        panel.connect_button.click()
+        assert len(requests) == 1 and requests[0]["emg_config"] == before["emg"]
+        cmd = ControlCommandType
+        role = ProcessRole.P2_EMG
+        ready = _send_cmd(p2, role, cmd.CONFIGURE_DEVICE, requests[0])[-1]
+        assert ready.event_type == StatusEventType.DEVICE_CONFIGURED
+        assert transport.written_opcodes[-2:] == [V5Opcode.SET_CONFIG, V5Opcode.START_STREAM]
+        assert source.last_set_config_response.sample_rate_hz == 1000
+        assert p2.pipeline.config.fs == grid
+        assert (p2.pipeline.config.lowcut_hz, p2.pipeline.config.highcut_hz) == (16.3, 49.9)
+
+        payload = {"session_id": "s027", "mode": "emg_only", "config": cfg.to_dict()}
+        storage = ProcessRole.P4_STORAGE
+        _send_cmd(p4, storage, cmd.START_SESSION, payload)
+        started = _send_cmd(p2, role, cmd.START_SESSION, payload)[-1]
+        assert started.event_type == StatusEventType.SESSION_STARTED
+        for i in range(500):
+            transport.push_fad3_packet(_make_v5_fad3_packet(
+                stream_id=source.active_stream_id, pkt_seq=i,
+                start_slot=6 * i, t0_us=1_000_000 + 6000 * i,
+            ))
+            clock.sleep(0.006)
+            p2.acquire_and_process_once(0)
+            p4.drain_and_write_once()
+        stopped = _send_cmd(p2, role, cmd.STOP_SESSION)[-1].payload
+        assert stopped["confirmed_missing_slots"] == 0
+        assert stopped["tail_integrity"] == "verified"
+        result = _send_cmd(p4, storage, cmd.STOP_SESSION, {
+            "session_id": "s027", "producers_complete": stopped["session_success"],
+            "emg_batches_enqueued": stopped["data_accounting"]["enqueued"],
+            "emg_samples_enqueued": stopped["sample_accounting"]["enqueued"],
+            "emg_quality_metrics": stopped["quality_metrics"],
+            **{k: stopped[k] for k in ("standardized_rows", "resampling_quality",
+                                       "reorder_quality", "filter_epochs", "tail_integrity",
+                                       "raw_slot_segments", "disconnect_count",
+                                       "recording_duration_sec")},
+        })[-1]
+        with ZipFile(result.payload["bundle_summary"]["zip_path"]) as bundle:
+            assert len(bundle.read("emg_raw.csv").splitlines()) - 1 == 3000
+            assert len(bundle.read("emg.csv").splitlines()) - 1 == 3 * grid
+    finally:
+        source.disconnect()
+        panel.deleteLater()
+        filters.deleteLater()
+        app.processEvents()
+
+
 # ---------------------------------------------------------------------------
 # 2. Single-segment joint time alignment (ED-010 / P0-6) & emg_only bypass
 # ---------------------------------------------------------------------------

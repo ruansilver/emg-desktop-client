@@ -4,18 +4,18 @@ from __future__ import annotations
 
 import json
 import zipfile
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 import pytest
 from PySide6.QtCore import QEvent, QTimer
-from PySide6.QtWidgets import QApplication
+from PySide6.QtWidgets import QApplication, QMessageBox
 
 from emg_client.cloud.auth_client import AuthClient
 from emg_client.cloud.upload_worker import CloudUploadManager
-from emg_client.config.models import AppConfig
+from emg_client.config.models import AppConfig, EmgConfig, EmgResamplerConfig
 from emg_client.contracts.ipc import (
     ControlCommandType as Command,
 )
@@ -367,6 +367,169 @@ def test_continuous_no_300s_cap_and_discrete_dynamic_cap(tmp_path: Path) -> None
 # ---------------------------------------------------------------------------
 
 
+def test_s027_source_switch_blocks_invalid_ble_requests_and_clears_notice(tmp_path):
+    win = _make_window(tmp_path, emg=EmgConfig(sample_rate_hz=1949))
+    panel = win.ble_panel
+    supervisor = _FakeSupervisor()
+    ctrl = WorkbenchController(
+        win, supervisor, None, prepare_camera_on_start=False, prepare_emg_on_start=False,
+    )
+    try:
+        ctrl._ready = True
+        assert panel.high_rate_hint.isHidden() and "带宽" not in panel._dynamic_sample_rate_help()
+        panel.source.setCurrentIndex(panel.source.findData("ble"))
+        assert panel.config.sample_rate_hz == 1949 and panel.high_rate_hint.isHidden()
+        assert "腕带不支持 1949 Hz" in win.notice.text()
+        assert "更改硬件采样率" in win.task_panel.readiness_label.text()
+        assert not win.task_panel.start_button.isEnabled()
+        ctrl._start_emg_preview()
+        ctrl._configure_device({"connect": True, "emg_config": asdict(panel.config)})
+        ctrl.start_session({"collection_mode": "emg_only"})
+        assert all(payload == {"connect": False} for _, _, payload, _ in supervisor.sent)
+        assert panel.ble_rate.currentIndex() == -1
+        assert [panel.ble_rate.itemData(i) for i in range(panel.ble_rate.count())] == [
+            250, 500, 1000, 1200, 2000,
+        ]
+        panel.ble_rate.setCurrentIndex(panel.ble_rate.findData(1000))
+        assert panel.config.sample_rate_hz == 1000
+        assert win.notice_banner.isHidden()
+        assert "连接" in win.task_panel.readiness_label.text()
+        panel.ble_rate.setCurrentIndex(panel.ble_rate.findData(1200))
+        assert not panel.high_rate_hint.isHidden()
+        assert "1200 Hz" in panel.high_rate_hint.label.text()
+        panel.source.setCurrentIndex(panel.source.findData("mock"))
+        assert panel.high_rate_hint.isHidden()
+        count = len(supervisor.sent)
+        panel.scan_dialog.scan_requested.emit()
+        assert len(supervisor.sent) == count
+        panel.sample_rate.spinbox.setValue(1949)
+        assert panel.config.sample_rate_hz == 1949
+    finally:
+        _close_window(win)
+
+
+def test_s027_correction_does_not_recommend_incompatible_rate(tmp_path):
+    cfg = EmgConfig(source_kind="ble", sample_rate_hz=1949, bandpass_high_hz=600,
+                    resampler=EmgResamplerConfig(target_sample_rate_hz=1500))
+    win = _make_window(tmp_path, emg=cfg)
+    try:
+        panel = win.ble_panel
+        assert "请重新选择硬件采样率" in panel.protocol_rate_hint.label.text()
+        assert "改为 1000 Hz" not in panel.protocol_rate_hint.label.text()
+        assert "推荐 1000 Hz" not in panel.hover_help.resolve_text(panel.ble_rate)
+        assert panel.high_rate_hint.isHidden()
+        assert (cfg.sample_rate_hz, cfg.effective_sample_rate_hz) == (1949, 1500)
+    finally:
+        _close_window(win)
+
+
+def test_s027_downgrade_preview_matches_confirmed_snapshot(tmp_path):
+    from emg_client.emg.contracts import V5Opcode
+    from emg_client.emg.filter_config import EmgPipelineConfig
+    from tests.test_p2_emg_and_ble_source import VirtualClock, _preview_session
+
+    p2, source, tr, _, command = _preview_session(tmp_path, VirtualClock())
+    cfg = EmgConfig(source_kind="ble", target_device_id=source.device_id,
+                    bandpass_low_hz=220, bandpass_high_hz=450,
+                    notch_freq_hz=300, enable_notch=True, notch_strategy="comb")
+    command(Command.CONFIGURE_DEVICE, Event.DEVICE_CONFIGURED,
+            connect=True, preview=True, emg_config=asdict(cfg))
+    win = _make_window(tmp_path, emg=cfg)
+    panel = win.ble_panel
+    supervisor = _FakeSupervisor()
+    ctrl = WorkbenchController(
+        win, supervisor, None, prepare_camera_on_start=False, prepare_emg_on_start=False,
+    )
+    try:
+        ctrl._ready = ctrl._emg_preview_active = True
+        panel.update_status(p2.build_telemetry_payload())
+        ctrl._refresh_controls()
+        before = asdict(cfg)
+        writes = len(tr.written_opcodes)
+        plans = []
+        panel._downgrade_confirmer = lambda plan: plans.append(plan) or False
+        panel.sample_rate.spinbox.setValue(500)
+        assert asdict(cfg) == before and panel.sample_rate.value() == 1000
+        assert not ctrl._emg_sampling_timer.isActive() and not supervisor.sent
+        assert len(tr.written_opcodes) == writes
+        assert ("带通低截止", "220 Hz", "24.5 Hz") in plans[0]["changes"]
+        assert ("带通高截止", "450 Hz", "245 Hz") in plans[0]["changes"]
+        assert ("陷波策略", "梳状", "关闭") in plans[0]["changes"]
+        panel._downgrade_confirmer = lambda plan: plans.append(plan) or True
+        panel.ble_rate.setCurrentIndex(panel.ble_rate.findData(500))
+        assert plans[0] == plans[1]
+        assert asdict(cfg) == asdict(plans[1]["candidate"])
+        assert (win.processing_panel.lowcut.value(), win.processing_panel.highcut.value()) == (
+            24.5, 245.0,
+        )
+        assert win.processing_panel.notch.currentData() == "none"
+        assert ctrl._emg_sampling_timer.isActive()
+        ctrl._emg_sampling_timer.stop()
+        ctrl._send_emg_preview_refresh()
+        [(role, kind, payload, _)] = supervisor.sent
+        assert role == Role.P2_EMG and kind == Command.CONFIGURE_DEVICE
+        assert payload["emg_config"] == asdict(cfg)
+        command(kind, Event.DEVICE_CONFIGURED, **payload)
+        assert tr.written_opcodes[writes:] == [
+            V5Opcode.STOP_STREAM, V5Opcode.SET_CONFIG, V5Opcode.START_STREAM,
+        ]
+        assert source.last_set_config_response.sample_rate_hz == 500
+        assert p2.config.emg == cfg
+        assert p2.pipeline.config == EmgPipelineConfig.from_emg_config(cfg, effective_rate=True)
+        ctrl.handle_status(StatusEvent(
+            Event.DEVICE_CONFIGURED, Role.P2_EMG, 1, supervisor.sent[-1][-1],
+            payload=p2.build_telemetry_payload(),
+        ))
+        ctrl._start_emg_preview()
+        rejected = command(
+            Command.CONFIGURE_DEVICE, Event.ERROR, connect=True, preview=True,
+            emg_config={**asdict(cfg), "sample_rate_hz": 999},
+        )
+        ctrl.handle_status(StatusEvent(
+            Event.ERROR, Role.P2_EMG, 1, supervisor.sent[-1][-1], payload=rejected,
+        ))
+        assert ctrl._emg_preview_active and p2.preview_active
+        assert "腕带不支持 999 Hz" in win.notice.text()
+        panel.set_locked(True)
+        panel.sample_rate.spinbox.setValue(250)
+        assert not panel.ble_rate.isEnabled() and cfg.sample_rate_hz == 500
+    finally:
+        source.disconnect()
+        _close_window(win)
+
+
+def test_s027_downgrade_dialog_cancel_and_confirm(tmp_path):
+    win = _make_window(tmp_path, emg=EmgConfig(source_kind="ble", bandpass_low_hz=220))
+    panel = win.ble_panel
+    before = asdict(panel.config)
+    dialogs = []
+
+    def answer(label):
+        box = QApplication.activeModalWidget()
+        assert isinstance(box, QMessageBox)
+        dialogs.append((box.text(), box.informativeText(), box.defaultButton().text()))
+        for button in box.buttons():
+            if button.text() == label:
+                button.click()
+                return
+        box.reject()
+
+    try:
+        for label in ("取消", "确认更改"):
+            QTimer.singleShot(0, lambda name=label: answer(name))
+            panel.ble_rate.setCurrentIndex(panel.ble_rate.findData(500))
+            if label == "取消":
+                assert asdict(panel.config) == before and panel.ble_rate.currentData() == 1000
+        assert len(dialogs) == 2 and dialogs[0] == dialogs[1]
+        title, details, default = dialogs[0]
+        assert "改为 500 Hz" in title and default == "取消"
+        assert "220 Hz  →  24.5 Hz" in details and "450 Hz  →  245 Hz" in details
+        assert "腕带模拟低通 fH：500 Hz  →  200 Hz" in details
+        assert panel.config.sample_rate_hz == 500
+    finally:
+        _close_window(win)
+
+
 def test_downgrade_confirmation_high_rate_hint_and_recording_lock(tmp_path: Path) -> None:
     win = _make_window(tmp_path)
     ble = win.ble_panel
@@ -378,15 +541,16 @@ def test_downgrade_confirmation_high_rate_hint_and_recording_lock(tmp_path: Path
     assert not hasattr(ble, "tick_unit")
     assert analog_fh_for_rate(1000) == 500
     assert analog_fh_for_rate(500) == 200
-    assert analog_fh_for_rate(2000) == 1000
+    assert analog_fh_for_rate(2000) == 500
 
-    # High rate > 1000 Hz triggers DEC-007 bandwidth warning banner
+    ble.source.setCurrentIndex(ble.source.findData("ble"))
     ble.sample_rate.spinbox.setValue(2000)
     _qapp().processEvents()
     assert not ble.high_rate_hint.isHidden()
-    assert "BLE 带宽" in ble.high_rate_hint.label.text()
+    assert "2000 Hz 需要传输更多数据" in ble.high_rate_hint.label.text()
 
-    # Reset back to 1000 Hz (confirmed)
+    # The three upper rates share the same 500 Hz analog low-pass setting.
+    assert plan_hardware_rate_downgrade(win.config.emg, 1000) is None
     ble._downgrade_confirmer = lambda _plan: True
     ble.sample_rate.spinbox.setValue(1000)
     _qapp().processEvents()

@@ -16,10 +16,12 @@ from typing import Any
 from PySide6.QtCore import QIODevice, QObject, QSaveFile, QTimer, Signal
 from PySide6.QtWidgets import QMessageBox
 
+from emg_client.config.models import EmgConfig
 from emg_client.contracts.ipc import ControlCommandType as Command
 from emg_client.contracts.ipc import ProcessRole as Role
 from emg_client.contracts.ipc import SessionParticipants, StatusEvent
 from emg_client.contracts.ipc import StatusEventType as Event
+from emg_client.emg.contracts import ble_rate_error
 from emg_client.gui.app import EmgMainWindow
 from emg_client.gui.preview_bridge import CameraPreviewBridge
 from emg_client.platform_adapters.clock import host_monotonic_ns
@@ -299,6 +301,7 @@ class WorkbenchController(QObject):
         self._camera_ready = False
         self._emg_preview_active = False
         self._emg_preview_request: str | None = None
+        self._rate_notice = ""
         self._emg_preview_pending = False
         self._emg_manually_disconnected = False
         self._p2_session_started = False
@@ -801,6 +804,8 @@ class WorkbenchController(QObject):
             return
         if not self._ready or self._closing or self._device_busy or self._state != "idle":
             return
+        if self.config.emg.source_kind != "ble" or ble_rate_error(self.config.emg):
+            return
         try:
             self._ble_scan_request = self._request(
                 Role.P2_EMG,
@@ -816,6 +821,12 @@ class WorkbenchController(QObject):
         self._refresh_controls()
 
     def _configure_device(self, payload: dict) -> None:
+        if payload.get("connect"):
+            raw = payload.get("emg_config", self.config.emg)
+            requested = raw if isinstance(raw, EmgConfig) else EmgConfig(**raw)
+            if reason := ble_rate_error(self.config.emg) or ble_rate_error(requested):
+                self.window.show_notice(reason, error=True)
+                return
         if self._ble_scan_request:
             self._connect_after_scan = payload
             self._discover_ble()
@@ -841,7 +852,8 @@ class WorkbenchController(QObject):
 
     def _start_emg_preview(self) -> None:
         if (
-            not self._ready
+            ble_rate_error(self.config.emg)
+            or not self._ready
             or self._closing
             or self._state != "idle"
             or self._device_busy
@@ -887,14 +899,13 @@ class WorkbenchController(QObject):
             and not self._ble_scan_request
         ):
             if source_kind == "ble":
+                # Leave the Mock preview without installing a non-executable BLE preset.
+                payload = {"connect": False}
+                if not ble_rate_error(self.config.emg):
+                    payload["emg_config"] = asdict(self.config.emg)
                 try:
                     self._emg_preview_request = self._request(
-                        Role.P2_EMG,
-                        Command.CONFIGURE_DEVICE,
-                        {
-                            "connect": False,
-                            "emg_config": asdict(self.config.emg),
-                        },
+                        Role.P2_EMG, Command.CONFIGURE_DEVICE, payload,
                     )
                 except (RuntimeError, queue.Full) as exc:
                     self.window.show_notice(f"切换数据源失败：{exc}", error=True)
@@ -1030,10 +1041,15 @@ class WorkbenchController(QObject):
         # DEC-013: lock preprocessing parameters during active recording/starting/stopping.
         self.window.processing_panel.set_locked(not idle)
         self.window.camera_panel.set_locked(not idle or self._closing or bool(self._camera_request))
+        rate_error = ble_rate_error(self.config.emg)
+        if idle and not blocked and rate_error != self._rate_notice:
+            if rate_error or self.window.notice.text() == self._rate_notice:
+                self.window.show_notice(rate_error, error=bool(rate_error))
+            self._rate_notice = rate_error
         if idle and self.config.emg.source_kind == "ble":
             self.window.task_panel.start_button.setEnabled(
                 self.window.task_panel.start_button.isEnabled()
-                and self.window.ble_panel.connection_ready
+                and self.window.ble_panel.connection_ready and not rate_error
             )
         if idle and needs_camera and self._prepare_camera_on_start and not self._camera_ready:
             self.window.task_panel.start_button.setEnabled(False)
@@ -1097,6 +1113,9 @@ class WorkbenchController(QObject):
             text, tone = "正在初始化后台进程…", "muted"
         elif self._ble_scan_request:
             text, tone = "正在扫描蓝牙设备…", "warning"
+        elif ble_rate_error(self.config.emg):
+            text, tone = "请先更改硬件采样率。", "danger"
+            action_label, action_key = "更改采样率", "open_ble"
         elif self.config.emg.source_kind == "ble" and not self.window.ble_panel.connection_ready:
             text, tone = "需先连接蓝牙腕带", "warning"
             action_label, action_key = "连接腕带", "open_ble"
@@ -1128,6 +1147,10 @@ class WorkbenchController(QObject):
             return
         mode = str(payload.get("collection_mode") or self.config.collection_mode or "continuous")
         participants = SessionParticipants.for_mode(mode)
+        if reason := ble_rate_error(self.config.emg):
+            self.window.show_notice(reason, error=True)
+            self.window.open_drawer_section("ble")
+            return
         if self.config.emg.source_kind == "ble" and not self.window.ble_panel.connection_ready:
             self.window.show_notice("请先扫描、选择腕带并连接，等待显示连接就绪。", error=True)
             self.window.open_drawer_section("ble")
@@ -1660,7 +1683,7 @@ class WorkbenchController(QObject):
                             notice_text,
                             tone="positive" if payload.get("is_connected") else "neutral",
                         )
-                elif event == Event.ERROR:
+                elif event == Event.ERROR and not payload.get("preview_active"):
                     self._emg_preview_active = False
                     self._emg_preview_pending = False
                     self._emg_sampling_timer.stop()

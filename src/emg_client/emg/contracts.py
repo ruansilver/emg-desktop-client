@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import InitVar, dataclass, field
+from dataclasses import InitVar, dataclass, field, replace
 from enum import IntEnum, IntFlag
 from typing import Literal
 
 import numpy as np
 
-from emg_client.config.models import MAX_HARDWARE_SAMPLE_RATE_HZ, MIN_HARDWARE_SAMPLE_RATE_HZ
+from emg_client.config.models import (
+    MAX_HARDWARE_SAMPLE_RATE_HZ,
+    MIN_HARDWARE_SAMPLE_RATE_HZ,
+    ConfigValidationError,
+    EmgConfig,
+)
 from emg_client.platform_adapters.base import is_valid_ble_device_id, normalize_ble_device_id
 from emg_client.platform_adapters.clock import host_monotonic_ns
 
@@ -20,12 +25,10 @@ VALID_SOURCE_KINDS: tuple[EmgSourceKind, ...] = ("mock", "ble")
 RHS2116_LSB_UV: float = 0.195
 
 V5_SUPPORTED_RATES_HZ: tuple[int, ...] = (250, 500, 1000, 1200, 2000)
-V5_RATE_CODE_TO_HZ: dict[int, int] = {
-    0: 250,
-    1: 500,
-    2: 1000,
-    3: 1200,
-    4: 2000,
+V5_RATE_CODE_TO_HZ = dict(enumerate(V5_SUPPORTED_RATES_HZ))
+# RHS2116 k_rate_default_bw: hardware Hz -> (analog fH in Hz, register table index).
+V5_DEFAULT_FH_BY_RATE = {
+    250: (100, 16), 500: (200, 14), 1000: (500, 11), 1200: (500, 11), 2000: (500, 11),
 }
 V5_HZ_TO_RATE_CODE: dict[int, int] = {hz: code for code, hz in V5_RATE_CODE_TO_HZ.items()}
 
@@ -129,6 +132,20 @@ def decode_v5_dsp_flags(flags: int) -> tuple[bool, int, bool]:
         (raw >> 1) & 0x0F,
         bool(raw & int(V5DspFlags.RESET_ONCE)),
     )
+
+
+def ble_rate_error(config: EmgConfig) -> str:
+    """Legacy and Mock rates are loadable. Only an executable BLE request needs a V5 code."""
+    hz = config.sample_rate_hz
+    if config.source_kind != "ble" or (type(hz) is int and hz in V5_SUPPORTED_RATES_HZ):
+        return ""
+    reason = f"腕带不支持 {hz} Hz。"
+    try:
+        # Recommend a correction only if it preserves the entire output and filter setup.
+        replace(config, sample_rate_hz=1000).validate()
+    except ConfigValidationError:
+        return reason + "请重新选择硬件采样率。"
+    return reason + "请把“硬件标称采样率”改为 1000 Hz 后重新连接。"
 
 
 def rate_hz_to_v5_code(sample_rate_hz: int) -> int:
