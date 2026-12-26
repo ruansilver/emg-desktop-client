@@ -712,6 +712,111 @@ def test_dec017_gap_deadline_not_extended_and_anti_lag_backfill() -> None:
     assert rb.diagnostics.confirmed_missing_slots == 0
 
 
+@pytest.mark.parametrize(
+    "last_ns", [150_000_000, 170_000_000, 189_999_999, 190_000_000, 190_000_001]
+)
+def test_dec017_successive_gaps_use_their_own_callback_deadlines(last_ns: int) -> None:
+    rb = EmgReorderBuffer(sample_rate_hz=1000, reorder_window_seconds=0.15)
+    start = 1_000_000_000
+    emitted = []
+    for seq, ms in [(0, 0), (2, 12), (4, 40), (1, 100)]:
+        host = start + ms * 1_000_000
+        packet = _make_v5_batch(list(range(seq * 6, seq * 6 + 6)), host, packet_seq=seq)
+        res = rb.push(packet, host)
+        emitted.extend(s for b in res.batches for s in b.slot_nums.tolist())
+        assert not res.settled_gaps
+        if seq in (2, 4):
+            assert rb.gap_deadline_ns == 1_162_000_000
+
+    assert emitted == list(range(18))
+    assert rb.gap_exposed_host_ns == 1_040_000_000
+    assert rb.gap_deadline_ns == 1_190_000_000
+    host = start + last_ns
+    res = rb.push(_make_v5_batch(list(range(18, 24)), host, packet_seq=3), host)
+    emitted.extend(s for b in res.batches for s in b.slot_nums.tolist())
+
+    expired = last_ns >= 190_000_000
+    assert emitted == [s for s in range(30) if not (expired and 18 <= s < 24)]
+    assert [(g.start_slot, g.end_slot, g.reason) for g in res.settled_gaps] == (
+        [(18, 24, "reorder_timeout")] if expired else []
+    )
+    assert rb.pop_due_with_gaps(2_000_000_000) == ([], ())
+    assert rb.settled_gaps == res.settled_gaps
+    assert rb.next_expected_slot == 30 and rb.pending_samples == 0
+    assert rb.gap_deadline_ns is None and rb.gap_exposed_host_ns is None
+    diag = rb.diagnostics_snapshot()
+    assert diag["emitted_samples"] == diag["unique_samples_accepted"] == len(emitted)
+    assert diag["duplicate_skipped_count"] == 0
+    assert diag["late_dropped_count"] == diag["confirmed_missing_slots"] == (6 if expired else 0)
+    assert diag["settled_gap_count"] == diag["confirmed_missing_packets"] == int(expired)
+    assert diag["packet_seq_quality"]["recovered_out_of_order_packets"] == (1 if expired else 2)
+    assert diag["packet_seq_quality"]["duplicate_packets_count"] == 0
+
+
+def test_dec017_successive_backfills_in_one_delayed_queue_read() -> None:
+    rb = EmgReorderBuffer(sample_rate_hz=1000, reorder_window_seconds=0.15)
+    batch = _make_v5_batch(
+        [0, 2, 4, 1, 3],
+        [1_000_000_000, 1_012_000_000, 1_040_000_000, 1_100_000_000, 1_170_000_000],
+        packet_seq=[0, 2, 4, 1, 3],
+    )
+    res = rb.push(batch, 2_000_000_000)
+    assert [s for b in res.batches for s in b.slot_nums.tolist()] == list(range(5))
+    assert not res.settled_gaps
+    assert rb.diagnostics_snapshot()["backfill_lateness_ms"]["max"] == 130
+
+
+def test_dec017_partial_fill_keeps_earliest_exposure_even_beyond_nearer_packet() -> None:
+    rb = EmgReorderBuffer(sample_rate_hz=1000, reorder_window_seconds=0.15)
+    rb.push(_make_v5_batch([0], 1_000_000_000), 1_000_000_000)
+    # Slot 5 exposed every hole before it. Filling 1 and then 2 also releases 3.
+    for slot, ms in [(5, 12), (3, 40), (6, 50), (1, 100), (2, 110)]:
+        host = 1_000_000_000 + ms * 1_000_000
+        rb.push(_make_v5_batch([slot], host, packet_seq=slot), host)
+        assert rb.gap_exposed_host_ns == 1_012_000_000
+        assert rb.gap_deadline_ns == 1_162_000_000
+    assert rb.next_expected_slot == 4
+    assert not rb.pop_due(1_161_999_999)
+    batches, gaps = rb.pop_due_with_gaps(1_162_000_000)
+    assert [(g.start_slot, g.end_slot) for g in gaps] == [(4, 5)]
+    assert batches[0].slot_nums.tolist() == [5, 6]
+
+
+def test_dec017_capacity_eviction_rearms_from_remaining_callbacks() -> None:
+    rb = EmgReorderBuffer(sample_rate_hz=1000, reorder_window_seconds=0.15, max_buffered_slots=16)
+    for seq, first, ms in [(0, 0, 0), (2, 12, 12), (4, 24, 40), (5, 30, 50)]:
+        host = 1_000_000_000 + ms * 1_000_000
+        res = rb.push(_make_v5_batch(list(range(first, first + 6)), host, packet_seq=seq), host)
+    assert [(g.start_slot, g.end_slot, g.reason) for g in res.settled_gaps] == [
+        (6, 12, "buffer_capacity_eviction")
+    ]
+    assert res.batches[0].slot_nums.tolist() == list(range(12, 18))
+    assert rb.diagnostics.peak_occupancy_samples == rb.capacity == 16
+    assert rb.diagnostics.buffer_overflow_evicted_count == 1
+    assert rb.gap_deadline_ns == 1_190_000_000
+    batches, gaps = rb.pop_due_with_gaps(1_190_000_000)
+    assert [(g.start_slot, g.end_slot) for g in gaps] == [(18, 24)]
+    assert batches[0].slot_nums.tolist() == list(range(24, 36))
+    assert rb.pending_samples == 0 and rb.gap_deadline_ns is None
+
+
+def test_dec017_mark_timeout_preserves_later_preview_gap_deadline() -> None:
+    rb = EmgReorderBuffer(sample_rate_hz=1000, reorder_window_seconds=0.15)
+    for slot, ms in [(0, 0), (2, 12), (4, 40)]:
+        host = 1_000_000_000 + ms * 1_000_000
+        rb.push(_make_v5_batch([slot], host, packet_seq=slot), host)
+    deadline = rb.begin_mark_record_end(1, 3, 1_100_000_000, drain_timeout_s=0.07)
+    assert not rb.pop_due(1_162_000_000)
+    batches, gaps = rb.pop_due_with_gaps(deadline)
+    assert [(g.start_slot, g.end_slot, g.reason) for g in gaps] == [(1, 2, "mark_drain_timeout")]
+    assert batches[0].slot_nums.tolist() == [2]
+    assert rb.mark_drain_state.timed_out
+    assert rb.gap_deadline_ns == 1_190_000_000
+    res = rb.push(_make_v5_batch([3], 1_180_000_000, packet_seq=3), 1_180_000_000)
+    assert res.batches[0].slot_nums.tolist() == [3, 4]
+    assert not res.settled_gaps
+
+
 def test_dec017_slot_value_conflict_and_duplicate_vs_late() -> None:
     rb = EmgReorderBuffer(sample_rate_hz=1000, reorder_window_seconds=0.15)
     rb.push(_make_v5_batch([0, 1], 1_000_000_000, packet_seq=0, adc_value=33000), 1_000_000_000)

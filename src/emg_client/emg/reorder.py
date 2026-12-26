@@ -1048,6 +1048,11 @@ class EmgReorderBuffer:
         while self._slot_heap and self._slot_heap[0] == self._next_expected_slot:
             slot = heapq.heappop(self._slot_heap)
             entry = self._buffered.pop(slot)
+            # Only a still-buffered callback can expose the next gap. Re-arm once
+            # after the prefix, never from the time the missing packet arrived.
+            if entry.recv_host_ns == self._gap_exposed_host_ns:
+                self._gap_exposed_host_ns = None
+                self._gap_deadline_ns = None
             entries.append(entry)
             self._next_expected_slot += 1
         if not entries:
@@ -1091,10 +1096,6 @@ class EmgReorderBuffer:
             emitted = self._emit_contiguous_prefix()
             if emitted is not None:
                 ready.append(emitted)
-            # Clear timer so any subsequent gap starts fresh from its own earliest exposing packet
-            self._gap_exposed_host_ns = None
-            self._gap_deadline_ns = None
-            self._refresh_gap_timer()
         return ready, gaps
 
     def _evict_for_capacity(
@@ -1119,8 +1120,6 @@ class EmgReorderBuffer:
         emitted = self._emit_contiguous_prefix()
         if emitted is not None:
             ready.append(emitted)
-        self._gap_exposed_host_ns = None
-        self._gap_deadline_ns = None
         self._refresh_gap_timer()
         return ready, gaps
 
