@@ -359,13 +359,14 @@ def test_ui006_camera_label_page_drawer_hiding_and_badge_keyboard_activation(
         _dispose(win, qapp)
 
 
+@pytest.mark.parametrize("emg_only_quality", [None, "unknown"])
 def test_ui007_emg_only_summary_quality_i18n_filter_and_wrapping_tags(
-    tmp_path: Path, qapp: QApplication,
+    tmp_path: Path, qapp: QApplication, emg_only_quality: str | None,
 ) -> None:
     data_root = tmp_path / "sessions"
     data_root.mkdir()
     z_emg = _make_session_zip(
-        data_root, "sess_emg_only", mode="emg_only", emg_source="ble", quality_state="unknown"
+        data_root, "sess_emg_only", mode="emg_only", quality_state=emg_only_quality,
     )
     z_tracked = _make_session_zip(
         data_root, "sess_tracked", mode="continuous", emg_source="ble", quality_state="TRACKED"

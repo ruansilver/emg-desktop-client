@@ -724,7 +724,11 @@ class SessionLedger(MetadataSyncRepository):
             clauses.append("uploaded = ?")
             params.append(int(uploaded))
         if quality_state and quality_state != "all":
-            clauses.append("(quality_state = ? OR vision_quality_state = ?)")
+            match = "quality_state = ? OR vision_quality_state = ?"
+            if quality_state == "unknown":
+                # Match LocalSessionRecord.quality_state when neither source reports a state.
+                match += " OR (quality_state IS NULL AND vision_quality_state IS NULL)"
+            clauses.append(f"({match})")
             params.extend([quality_state, quality_state])
         if tag_name:
             tag_filter = "SELECT session_id FROM tags WHERE name = ?"
