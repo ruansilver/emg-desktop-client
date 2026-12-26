@@ -14,14 +14,15 @@
 
 ## 下载
 
-当前版本 **v1.2.3**。应用包已包含运行环境和手部模型，解压后即可启动，无需单独安装 Python。
+当前版本 **v1.2.3**。Windows 应用包含运行环境和手部模型，解压后即可启动。Mac 本次提供含模型的源码构建包，需要在 Apple Silicon 设备上构建。希望直接打开 Mac 应用的用户可以继续使用 v1.2.2。
 
 > **兼容性提示**　v1.2.3 仅支持 V5 协议，须配合 **1.2.1 固件**和 **1.2.1 平台**使用。尚未升级固件的旧版腕带请继续使用 [v1.1.4](https://github.com/ruansilver/emg-desktop-client/releases/tag/v1.1.4)。
 
-| 平台 | 应用包 | 启动方式 |
+| 平台 | 下载 | 使用方式 |
 | --- | --- | --- |
 | **Windows · x64** | [下载 Windows ZIP](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.2.3/emg-desktop-client-1.2.3-windows-x64.zip) | 解压完整目录，运行 `EMGDesktop/EMGDesktop.exe` |
-| **macOS · Apple Silicon** | [下载 Mac ARM64 ZIP](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.2.3/emg-desktop-client-1.2.3-darwin-arm64.zip) | 解压后打开 `EMGDesktop.app` |
+| **macOS · Apple Silicon** | [v1.2.3 源码构建包](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.2.3/emg-desktop-client-1.2.3-macos-arm64-build-kit.zip) | 准备 Python 3.12 和 Xcode 命令行工具，解压后运行 `BUILD-MAC.command`。[构建说明](packaging/README-native.md) |
+| **macOS · Apple Silicon** | [v1.2.2 原生应用](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.2.2/emg-desktop-client-1.2.2-darwin-arm64.zip) | 解压后打开 `EMGDesktop.app`，该版本不含 v1.2.3 的改动 |
 
 Mac 面向 M4 等 Apple Silicon 设备，需要 macOS 13 或更高版本。Linux 当前使用源码运行。
 
@@ -74,8 +75,9 @@ Mac 面向 M4 等 Apple Silicon 设备，需要 macOS 13 或更高版本。Linux
 ## 版本状态
 
 - **Linux** 的真机记录来自 1.2.1 基线。在 Ubuntu 24.04.5、BlueZ `hci0` 和绿色测试板（固件 `ff00832a`）组合上，500 Hz 与 1000 Hz 分别通过 30 秒、5 分钟和 30 分钟落盘验收。本次仅做离线回归。
-- **Windows x64 / macOS ARM64** 应用包通过 GitHub Actions 原生环境进行启动自检、手部模型 CPU 推理、四进程启动退出与摄像头枚举检查。目标机实体蓝牙腕带、多摄像头与 30 分钟稳态采集仍待现场验收。
-- Windows 应用尚未签名，Mac 采用 ad-hoc 签名且尚未完成 Apple 公证，首次打开时可能出现系统安全提示。每个版本的验证范围随发布记录提供。[查看 v1.2.3 说明](https://github.com/ruansilver/emg-desktop-client/releases/tag/v1.2.3)
+- **Windows x64** 应用包已在 GitHub Actions 原生环境通过启动自检、手部模型 CPU 推理、四进程启动退出与摄像头枚举检查。应用尚未签名，首次打开时可能出现系统安全提示。
+- **macOS ARM64** 因 GitHub 运行机容量不足，v1.2.3 暂无预编译应用。已核对源码构建包中的文件、模型和提交号，尚未在 Mac 上验证构建和运行。
+- Windows 和 macOS 目标机的实体蓝牙腕带、多摄像头与 30 分钟稳态采集仍待现场验收。[查看 v1.2.3 说明](https://github.com/ruansilver/emg-desktop-client/releases/tag/v1.2.3)
 
 升级前请先确认配套平台已升级至 1.2.1，停止采集并保留原应用目录、配置与实验数据，再将新版本解压到独立目录。尚未升级固件的存量旧版腕带请保留并使用 [v1.1.4](https://github.com/ruansilver/emg-desktop-client/releases/tag/v1.1.4)。
 
