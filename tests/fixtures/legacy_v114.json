@@ -1,0 +1,131 @@
+{
+  "emg": {
+    "source_kind": "mock",
+    "sample_rate_hz": 1000,
+    "channels": 16,
+    "target_device_id": null,
+    "bluez_adapter": null,
+    "tick_unit": "ms",
+    "bandpass_low_hz": 20.0,
+    "bandpass_high_hz": 200.0,
+    "bandpass_order": 4,
+    "notch_freq_hz": 50.0,
+    "notch_q": 30.0,
+    "enable_bandpass": true,
+    "enable_notch": false,
+    "enable_rectify": false,
+    "enable_normalize": false,
+    "notch_strategy": "none",
+    "rectify_mode": null,
+    "resampler": {
+      "enabled": true,
+      "algorithm": "grid_polyphase_fir",
+      "target_sample_rate_hz": 500,
+      "allow_static_upsampling": false,
+      "n_half": 12,
+      "kaiser_beta": 7.0,
+      "cutoff_ratio": 0.45,
+      "max_interp_gap_ms": 5.0,
+      "filter_reset_gap_ms": 10.0,
+      "prefill_mode": "linear"
+    },
+    "segment_reset_mode": "steady_init",
+    "rate_window_seconds": 0.5,
+    "reorder_window_seconds": 1.0,
+    "warmup_seconds": null,
+    "comb_exclude_highcut_edge": true
+  },
+  "vision": {
+    "source_kind": "synthetic",
+    "camera_id": "cam0",
+    "device_index": 0,
+    "device_path": null,
+    "width": 1920,
+    "height": 1080,
+    "target_fps": 60,
+    "prefer_mjpeg": true,
+    "mediapipe_workers": 2,
+    "preview_max_width": 960,
+    "preview_max_height": 540,
+    "inference_max_width": 640,
+    "inference_max_height": 640,
+    "idle_preview_fps": 30,
+    "recording_buffer_bytes": 201326592,
+    "accelerator_preference": "auto",
+    "model_asset_path": null,
+    "shm_preview_name": "emg_vision_preview_v1",
+    "record_raw_video": false,
+    "offline_full_frame_backfill": true,
+    "enable_augmentation_hook": false
+  },
+  "discrete": {
+    "sub_mode": "fast_transition",
+    "motion_mode": "finger_wrist",
+    "finger_motion_on": 0.067,
+    "finger_motion_off": 0.036,
+    "image_motion_on": 0.15,
+    "image_motion_off": 0.08,
+    "min_motion_duration_ms": 80.0,
+    "min_still_duration_ms": 50.0,
+    "motion_ema_tau_s": 0.09345577506857095,
+    "max_tracking_gap_ms": 250.0,
+    "finger_z_weight": 0.5,
+    "image_z_weight": 0.25,
+    "start_pause_sec": 1.0,
+    "prepare_countdown_sec": 3.0,
+    "action_window_sec": 3.0,
+    "fast_transition_delay_sec": 0.5,
+    "max_actions_per_session": 20,
+    "max_session_duration_sec": 300,
+    "enable_augmentation_hook": false,
+    "labels": [
+      {
+        "code": 0,
+        "name": "无",
+        "asset_path": null
+      },
+      {
+        "code": 1,
+        "name": "左",
+        "asset_path": null
+      },
+      {
+        "code": 2,
+        "name": "右",
+        "asset_path": null
+      },
+      {
+        "code": 3,
+        "name": "前",
+        "asset_path": null
+      },
+      {
+        "code": 4,
+        "name": "后",
+        "asset_path": null
+      }
+    ]
+  },
+  "gc": {
+    "clean_partial_on_startup": true,
+    "clean_expired_logs_on_startup": true,
+    "log_retention_days": 7,
+    "storage_quota_gib": 50.0,
+    "auto_clean_uploaded_cache": false,
+    "auto_clean_raw_video_days": null
+  },
+  "gui": {
+    "theme": "light",
+    "waveform_refresh_hz": 60,
+    "preview_unthrottled": true
+  },
+  "cloud": {
+    "base_url": "http://127.0.0.1:8080/api/v1",
+    "source": "desktop",
+    "chunk_size_bytes": 5242880,
+    "freeze_upload_during_collection": true,
+    "device_label": "desktop-client-01",
+    "max_concurrent_uploads": 5
+  },
+  "data_root_dir": "sessions"
+}

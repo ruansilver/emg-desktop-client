@@ -62,7 +62,24 @@ def main(argv: list[str] | None = None) -> int:
     config_path = args.config
 
     if args.headless_smoke or args.self_check:
-        config = AppConfig.load_json(args.config) if args.config else AppConfig()
+        try:
+            config = AppConfig.load_json(args.config) if args.config else AppConfig()
+        except (OSError, ValueError, TypeError, OverflowError) as exc:
+            from emg_client.config.models import LegacyConfigConflict
+            from emg_client.platform_adapters.registry import detect_host_platform
+            from emg_client.platform_adapters.self_check import StartupCheck, StartupCheckReport
+
+            detail = f"{config_path}\n{exc}"
+            if isinstance(exc, LegacyConfigConflict):
+                detail += "\n请用图形界面打开此配置，修正并保存后再自检。"
+            report = StartupCheckReport(
+                platform=args.platform or detect_host_platform().value,
+                checks=(StartupCheck("configuration", "error", detail),),
+                camera_backend="not_checked", ble_backend="not_checked",
+                accelerator_delegate="not_checked",
+            )
+            print(report.to_json())
+            return 1
     else:
         from PySide6.QtCore import QStandardPaths
         from PySide6.QtWidgets import QApplication
@@ -75,7 +92,11 @@ def main(argv: list[str] | None = None) -> int:
         settings_path = Path(location) / "settings.json"
         config_path = args.config or settings_path
         if args.config or config_path.exists():
-            config = AppConfig.load_json(config_path)
+            from emg_client.gui.config_repair import load_startup_config
+
+            config = load_startup_config(config_path)
+            if config is None:
+                return 1
         else:
             config = AppConfig()
 

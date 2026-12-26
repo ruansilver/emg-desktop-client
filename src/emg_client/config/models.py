@@ -608,7 +608,7 @@ class AppConfig:
         is_legacy_schema = raw.get("config_schema_version") != CONFIG_SCHEMA_VERSION
 
         emg_raw = dict(raw.get("emg", {}))
-        legacy_pre_v11 = "resampler" not in emg_raw
+        legacy_pre_v11 = is_legacy_schema and "resampler" not in emg_raw
         if legacy_pre_v11 and emg_raw.get("enable_notch") and emg_raw.get("notch_strategy") is None:
             emg_raw.setdefault("notch_strategy", None)
         upsampling_clamped = False
@@ -617,7 +617,8 @@ class AppConfig:
                 emg_raw, legacy_pre_v11=legacy_pre_v11
             )
         emg = EmgConfig(**emg_raw)
-        if legacy_pre_v11 or upsampling_clamped:
+        migrate_filters = legacy_pre_v11 or upsampling_clamped
+        if migrate_filters:
             cls._migrate_emg_bandpass(emg)
 
         vision_raw = dict(raw.get("vision", {}))
@@ -662,6 +663,16 @@ class AppConfig:
             emg_only_auto_resume_on_disconnect=emg_only_auto_resume,
             config_schema_version=CONFIG_SCHEMA_VERSION,
         )
+        if is_legacy_schema:
+            limit = emg.effective_sample_rate_hz / 2.0 - 5.0
+            bandpass = migrate_filters and emg.enable_bandpass and emg.bandpass_low_hz >= limit
+            timing = discrete.max_schedulable_actions == 0
+            if bandpass or timing:
+                raise LegacyConfigConflict(
+                    cfg, bandpass_limit=limit if bandpass else None, timing=timing,
+                    old_grid=raw["emg"]["resampler"]["target_sample_rate_hz"]
+                    if upsampling_clamped else None,
+                )
         cfg.validate()
         return cfg
 
@@ -867,7 +878,8 @@ class AppConfig:
             nyquist_limit = emg.effective_sample_rate_hz / 2.0 - 5.0
             high = nyquist_limit
 
-        if emg.enable_bandpass and emg.bandpass_high_hz > nyquist_limit:
+        # Keep both original edges for review if no legal high cutoff remains.
+        if emg.enable_bandpass and emg.bandpass_low_hz < nyquist_limit < emg.bandpass_high_hz:
             old_high = emg.bandpass_high_hz
             emg.bandpass_high_hz = high if high > emg.bandpass_low_hz else nyquist_limit
             _LOGGER.info(
@@ -892,7 +904,40 @@ class AppConfig:
 
     @classmethod
     def load_json(cls, path: Path) -> AppConfig:
-        raw = json.loads(path.read_text(encoding="utf-8-sig"))
+        return cls.from_json_bytes(path.read_bytes())
+
+    @classmethod
+    def from_json_bytes(cls, content: bytes) -> AppConfig:
+        raw = json.loads(content.decode("utf-8-sig"))
         if not isinstance(raw, dict):
             raise ConfigValidationError("Configuration root JSON must be an object")
         return cls.from_dict(raw)
+
+
+class LegacyConfigConflict(ConfigValidationError):
+    """Unvalidated migration draft for explicit correction before starting any worker."""
+
+    def __init__(
+        self, draft: AppConfig, *, bandpass_limit: float | None, timing: bool,
+        old_grid: int | None,
+    ) -> None:
+        self.draft = draft
+        self.bandpass_limit = bandpass_limit
+        self.timing = timing
+        details = []
+        if bandpass_limit is not None:
+            emg = draft.emg
+            grid = f"原输出 {old_grid} Hz，新版不支持上采样。" if old_grid else ""
+            details.append(
+                f"硬件采样率 {emg.sample_rate_hz} Hz。{grid}"
+                f"原带通 {emg.bandpass_low_hz}–{emg.bandpass_high_hz} Hz 超出范围。"
+                f"请设置 0.1 Hz ≤ 低截止 < 高截止 ≤ {bandpass_limit:g} Hz。"
+            )
+        if timing:
+            d = draft.discrete
+            details.append(
+                f"离散模式的单场时长上限为 {d.max_session_duration_sec} 秒，"
+                f"动作窗口为 {d.action_window_sec} 秒。"
+                "当前时序无法完成一次试次，请调整单场时长或动作时序。"
+            )
+        super().__init__("旧配置需要修正。\n" + "\n".join(details))
