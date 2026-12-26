@@ -26,6 +26,8 @@ Windows 打包约束采用 Qt 6.8.3，满足项目声明的最低版本。本轮
 
 ## Apple Silicon / M4
 
+GitHub Actions 的 `Build macOS ARM64` 默认使用 `macos-latest`。若任务因运行机容量不足而在排队阶段超时，可在手动运行时勾选 `use_macos_15`，或给 `gh workflow run build-macos-arm64.yml` 添加 `-f use_macos_15=true`。两种环境都要求原生 ARM64，并执行相同的签名、模型和启动检查。
+
 使用原生 `arm64` Python 3.12，以及系统提供的 `codesign`、`lipo`、`ditto`。本轮 PySide6 和 OpenCV wheel 要求 macOS 13 或更高版本。若构建工具缺失，先安装 Apple Command Line Tools。Python 可使用 python.org 的 macOS universal2 安装包，再确认运行架构为 `arm64`。[Python macOS 下载](https://www.python.org/downloads/macos/) · [Apple Command Line Tools](https://developer.apple.com/documentation/xcode/installing-the-command-line-tools/)
 
 在 Mac 终端中进入源码目录执行下方命令。脚本兼容从 Git checkout 和含 `SOURCE_COMMIT` 的构建包启动，并在开始时检查系统、Python 和模型路径。

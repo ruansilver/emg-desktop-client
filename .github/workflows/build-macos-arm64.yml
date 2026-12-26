@@ -8,13 +8,17 @@ on:
         description: Optional identifier used to locate this build from gh
         required: false
         type: string
+      use_macos_15:
+        description: Use the macOS 15 ARM64 image when macos-latest is unavailable
+        type: boolean
+        default: false
 
 permissions:
   contents: read
 
 jobs:
   build:
-    runs-on: macos-latest
+    runs-on: ${{ inputs.use_macos_15 && 'macos-15' || 'macos-latest' }}
     timeout-minutes: 60
     defaults:
       run:
@@ -51,7 +55,7 @@ jobs:
           print(sys.version)
           print(platform.platform())
           assert sys.platform == "darwin", "A macOS runner is required"
-          assert platform.machine() == "arm64", "macos-latest must provide ARM64"
+          assert platform.machine() == "arm64", "The macOS runner must provide ARM64"
           assert sys.version_info[:2] == (3, 12), "The build requires Python 3.12"
           PY
           curl --fail --location --show-error --retry 3 --connect-timeout 30 --max-time 120 \
