@@ -230,6 +230,7 @@ class P2EmgRuntime:
         self._active_stream_source_epoch: int | None = None
         self._active_stream_id_started: int = 0
         self._active_stream_start_slot_bound: int | None = None
+        self._sealed_segments: list[dict[str, Any]] = []
         self._device_stats_start: V5DeviceStatsSnapshot | None = None
         self._start_mark: V5MarkResponse | None = None
         self._last_stop_reconciliation: dict[str, Any] | None = None
@@ -319,7 +320,9 @@ class P2EmgRuntime:
         elif not self._tail_integrity_reason:
             self._tail_integrity_reason = reason
 
-    def _record_started_ble_stream_boundary(self, *, start_slot_bound: int | None) -> None:
+    def _record_started_ble_stream_boundary(
+        self, *, start_slot_bound: int | None = None, started_fresh: bool = False,
+    ) -> None:
         """Capture started/resumed BLE stream identity and recording slot lower bound."""
         if not isinstance(self._source, BleakEmgSource):
             self._active_stream_boot_id = None
@@ -332,6 +335,9 @@ class P2EmgRuntime:
             self._active_stream_boot_id = ident.boot_id
             self._active_stream_source_epoch = ident.source_epoch_id
             self._active_stream_id_started = ident.stream_id
+            if started_fresh:
+                start_slot_bound = 0
+                self._reorder.expect_fresh_stream(ident.source_epoch_id, ident.stream_id)
         else:
             fad0 = self._source.fad0_capabilities
             self._active_stream_boot_id = (
@@ -458,16 +464,19 @@ class P2EmgRuntime:
         meta["mark_drain_completed"] = md.completed and self._tail_integrity == "verified"
         return meta
 
-    def _mark_segments(self, end: int | None) -> list[dict[str, Any]] | None:
-        """Extend observed spans to MARK bounds. The resampler already emits interior gaps."""
+    def _seal_stream_segments(self, mark_end: int | None = None) -> None:
+        """Extend only this stream's observed spans. Interior gaps come from the resampler."""
         start = self._active_stream_start_slot_bound
-        if start is None or end is None or end <= start or self._disconnect_count:
-            return None
-        segments = [asdict(seg) for seg in self._recording.resampler.raw_slot_segments()]
+        if start is None and not self._disconnect_count:
+            return
+        # A reconnect keeps the resampler history, even when the next stream reuses an ID.
+        spans = self._recording.resampler.raw_slot_segments()
+        segments = [asdict(seg) for seg in spans[len(self._sealed_segments):]]
         rate = self._session_hardware_rate_hz
         if not segments:
-            if self._start_mark is None:
-                return None
+            if (self._disconnect_count or self._start_mark is None or mark_end is None
+                    or start is None or mark_end <= start):
+                return
             origin = self._start_mark.mark_time_us / 1e6
             segments.append({
                 "clock_epoch": self._active_stream_source_epoch or 0,
@@ -476,11 +485,16 @@ class P2EmgRuntime:
                 "start_s": origin, "end_s": origin,
             })
         first, last = segments[0], segments[-1]
+        if start is None:
+            start = first["start_slot"]
+        # STOP_STREAM's upper bound is handled separately after validating the ACK.
+        end = last["end_slot"] if mark_end is None else mark_end
         if first["start_slot"] < start or last["end_slot"] > end:
             self._mark_tail_unknown("recorded_outside_mark_range")
-            return None
+            return
+        start_reason = "mark_start_missing" if mark_end is not None else "stream_start_missing"
         edges = (
-            (first, start, first["start_slot"], "mark_start_missing"),
+            (first, start, first["start_slot"], start_reason),
             (last, last["end_slot"], end, "mark_drain_incomplete"),
         )
         for segment, low, high, reason in edges:
@@ -500,7 +514,7 @@ class P2EmgRuntime:
         last["end_s"] += (end - last["end_slot"]) / rate
         last["end_slot"] = end
         last["tail_verified"] = self._tail_integrity == "verified"
-        return segments
+        self._sealed_segments.extend(segments)
 
     def _reconcile_stop_stream_tail(
         self,
@@ -654,6 +668,10 @@ class P2EmgRuntime:
                 rec.missing_gap.start_slot,
                 rec.missing_gap.end_slot,
             ]
+            if matches_resampler_epoch and self._sealed_segments:
+                last = self._sealed_segments[-1]
+                last["end_slot"] = rec.missing_gap.end_slot
+                last["end_s"] = rec.missing_gap.end_s
             if record_to_storage:
                 self._enqueue_recording(
                     EmgRecordedPacket(slot_gap_intervals=(rec.missing_gap,)),
@@ -807,6 +825,7 @@ class P2EmgRuntime:
             # next resumed epoch triggers clean resampler epoch break + 0x40 + IIR reset.
             self._consume_ordered(self._reorder.flush_all(), record_to_storage=True)
             self.flush_pending_samples(record_to_storage=True)
+            self._seal_stream_segments()
             self._reconnecting_for_resume = True
             self._reconnect_attempt_index = 0
             self._next_resume_attempt_ns = disconnect_host_ns
@@ -854,8 +873,7 @@ class P2EmgRuntime:
         )
         self.emit_status(
             StatusEventType.SESSION_STOPPED,
-            payload=self.build_telemetry_payload(
-                live_rate=False,
+            payload=self._session_stopped_payload(
                 session_terminal=True,
                 disconnect_ended_session=True,
             ),
@@ -952,8 +970,7 @@ class P2EmgRuntime:
         )
         self.emit_status(
             StatusEventType.SESSION_STOPPED,
-            payload=self.build_telemetry_payload(
-                live_rate=False,
+            payload=self._session_stopped_payload(
                 session_terminal=True,
                 disconnect_ended_session=True,
                 resume_rejected=True,
@@ -1032,7 +1049,7 @@ class P2EmgRuntime:
             return
 
         resume_host_ns = self._source.clock_mono_ns()
-        self._record_started_ble_stream_boundary(start_slot_bound=0)
+        self._record_started_ble_stream_boundary(started_fresh=True)
         self._emit_disconnect_gap_to_storage(end_host_ns=resume_host_ns, resumed=True)
         self._reconnecting_for_resume = False
         self._reconnect_attempt_index = 0
@@ -1202,6 +1219,15 @@ class P2EmgRuntime:
             }
         return payload
 
+    def _session_stopped_payload(self, **extra: Any) -> dict[str, Any]:
+        payload = self.build_telemetry_payload(live_rate=False, **extra)
+        if self._sealed_segments:
+            # STOP validation and the final stats read can still invalidate the tail.
+            self._sealed_segments[-1]["tail_verified"] = self._tail_integrity == "verified"
+            payload["raw_slot_segments"] = self._sealed_segments
+            payload["quality_metrics"]["raw_slot_segments"] = self._sealed_segments
+        return payload
+
     def emit_status(
         self,
         event_type: StatusEventType,
@@ -1313,15 +1339,15 @@ class P2EmgRuntime:
 
     def _finish_recording(
         self, *, record_to_storage: bool = True, mark_end: int | None = None,
-    ) -> list[dict[str, Any]] | None:
+    ) -> None:
         self._consume_ordered(self._reorder.flush_all(), record_to_storage=record_to_storage)
         self.flush_pending_samples(record_to_storage=record_to_storage)
         # Snapshot before flush_session seals the still-current segment into history.
-        segments = self._mark_segments(mark_end) if mark_end is not None else None
+        if record_to_storage and self._session_active:
+            self._seal_stream_segments(mark_end)
         self._publish_output(
             None, self._recording.flush_session(), record_to_storage=record_to_storage,
         )
-        return segments
 
     def _consume_ordered(
         self, batches: list[EmgBatch], *, record_to_storage: bool | None = None,
@@ -2144,6 +2170,7 @@ class P2EmgRuntime:
             self._active_stream_source_epoch = None
             self._active_stream_id_started = 0
             self._active_stream_start_slot_bound = None
+            self._sealed_segments = []
             self._device_stats_start = None
             self._start_mark = None
             self._last_stop_reconciliation = None
@@ -2260,9 +2287,7 @@ class P2EmgRuntime:
                         operation = "start_stream"
                         self._source.start_stream()
                         started_fresh = True
-                    self._record_started_ble_stream_boundary(
-                        start_slot_bound=0 if started_fresh else None,
-                    )
+                    self._record_started_ble_stream_boundary(started_fresh=started_fresh)
                 self._session_active = True
                 self._session_device_id = self._source.device_id
                 self._session_hardware_rate_hz = self._source.sample_rate_hz
@@ -2319,7 +2344,7 @@ class P2EmgRuntime:
                 self.emit_status(
                     StatusEventType.SESSION_STOPPED,
                     correlation_id=cmd.command_id,
-                    payload=self.build_telemetry_payload(live_rate=False),
+                    payload=self._session_stopped_payload(),
                 )
                 return True
 
@@ -2328,7 +2353,7 @@ class P2EmgRuntime:
                 self.emit_status(
                     StatusEventType.SESSION_STOPPED,
                     correlation_id=cmd.command_id,
-                    payload=self.build_telemetry_payload(live_rate=False),
+                    payload=self._session_stopped_payload(),
                 )
                 return True
 
@@ -2350,18 +2375,15 @@ class P2EmgRuntime:
                     end_slot = stop_meta["mark_end_slot"]
                     stop_meta.update(self._device_ledger(end_slot, frozen=False))
                     stop_meta["connected_after_local_stop"] = self._source.is_connected
-                segments = self._finish_recording(
+                self._finish_recording(
                     mark_end=stop_meta["mark_end_slot"] if stop_meta else None,
                 )
                 self._session_wall_end_mono_ns = self._source.clock_mono_ns()
                 self._session_active = False
                 self._restore_source_auto_reconnect()
-                payload = self.build_telemetry_payload(live_rate=False)
+                payload = self._session_stopped_payload()
                 if stop_meta is not None:
                     payload["quality_metrics"]["stop_command"] = stop_meta
-                if segments is not None:
-                    payload["raw_slot_segments"] = segments
-                    payload["quality_metrics"]["raw_slot_segments"] = segments
                 self.emit_status(
                     StatusEventType.SESSION_STOPPED,
                     correlation_id=cmd.command_id,
@@ -2428,7 +2450,7 @@ class P2EmgRuntime:
                 self._session_wall_end_mono_ns = self._source.clock_mono_ns()
             self._session_active = False
             self._restore_source_auto_reconnect()
-            payload = self.build_telemetry_payload(live_rate=False)
+            payload = self._session_stopped_payload()
             if isinstance(self._source, BleakEmgSource):
                 stop_cmd_meta: dict[str, Any] = {
                     "ack_required": False,

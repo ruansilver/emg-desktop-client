@@ -586,13 +586,150 @@ def test_continuous_and_discrete_ble_disconnect_ends_safely_with_tail_unknown_an
         assert "clock_probe" in anchors_csv
 
 
+def _stop_emg_only_storage(p4, sid, stop_payload):
+    p4_evs = _send_cmd(
+        p4,
+        ProcessRole.P4_STORAGE,
+        ControlCommandType.STOP_SESSION,
+        {
+            "session_id": sid,
+            "producers_complete": stop_payload["session_success"],
+            "emg_batches_enqueued": stop_payload["data_accounting"]["enqueued"],
+            "emg_samples_enqueued": stop_payload["sample_accounting"]["enqueued"],
+            "standardized_rows": stop_payload["standardized_rows"],
+            "emg_quality_metrics": stop_payload["quality_metrics"],
+            "resampling_quality": stop_payload["resampling_quality"],
+            "reorder_quality": stop_payload["reorder_quality"],
+            "filter_epochs": stop_payload["filter_epochs"],
+            "raw_slot_segments": stop_payload.get("raw_slot_segments"),
+            "tail_integrity": stop_payload["tail_integrity"],
+            "disconnect_count": stop_payload["disconnect_count"],
+            "recording_duration_sec": stop_payload["recording_duration_sec"],
+        },
+    )
+    assert p4_evs[-1].event_type == StatusEventType.SESSION_STOPPED
+    return p4_evs[-1].payload["bundle_summary"]
+
+
+@pytest.mark.parametrize("case", ["ordered", "swapped", "missing", "head_interior_tail"])
+def test_fresh_ble_stream_preserves_planned_slots_and_exact_raw_rows(tmp_path: Path, case: str):
+    p2, p4, source, transport, clock, cfg = _make_ble_p2_and_p4(tmp_path, mode="emg_only")
+    cfg.emg.reorder_window_seconds = 0.15
+    info = {"session_id": case, "mode": "emg_only", "config": cfg.to_dict()}
+    _send_cmd(p4, ProcessRole.P4_STORAGE, ControlCommandType.START_SESSION, info)
+    _send_cmd(p2, ProcessRole.P2_EMG, ControlCommandType.START_SESSION, info)
+    stream = source.active_stream_id
+    order = list(range(20))
+    missed = 6 if case in ("missing", "head_interior_tail") else 0
+    gaps = [(0, 6)] if missed else []
+    end = 120
+    if case == "swapped":
+        order[:2] = [1, 0]
+    if missed:
+        order.remove(0)  # Missed scans consume slots but no packet sequence numbers.
+        snapshot = transport._make_stats_snapshot
+
+        def missed_scans(sid):
+            sid, num, page, page1, page2 = snapshot(sid)
+            return sid, num, replace(page, missed_period_slots=missed), page1, page2
+
+        transport._make_stats_snapshot = missed_scans
+    if case == "head_interior_tail":
+        order.remove(9)
+        end = transport.stop_stream_end_slot_override = 121
+        gaps.extend([(54, 60), (120, 121)])
+    try:
+        for index in order:
+            transport.push_fad3_packet(
+                _make_v5_fad3_packet(
+                    stream_id=stream, pkt_seq=index - missed // 6, start_slot=index * 6,
+                    t0_us=1_000_000 + index * 6000, adc_offset=33000 + index * 6,
+                )
+            )
+            clock.sleep(0.006)
+            p2.acquire_and_process_once(0)
+            p4.drain_and_write_once()
+        stop = _send_cmd(p2, ProcessRole.P2_EMG, ControlCommandType.STOP_SESSION)[-1].payload
+        bundle = _stop_emg_only_storage(p4, case, stop)
+    finally:
+        source.disconnect()
+
+    slots = [i for i in range(end) if not any(lo <= i < hi for lo, hi in gaps)]
+    ledger = stop["quality_metrics"]["stop_command"]
+    reorder = stop["reorder_quality"]
+    assert stop["session_success"] and stop["tail_integrity"] == "verified"
+    assert ledger["planned_slots_s"] == end
+    assert ledger["delta_missed"] == missed
+    assert reorder["late_dropped_count"] == reorder["duplicate_slots_dropped"] == 0
+    assert reorder["emitted_samples"] == stop["sample_accounting"]["enqueued"] == len(slots)
+    assert stop["confirmed_missing_slots"] == end - len(slots)
+    assert [(g["start_slot"], g["end_slot"]) for g in reorder["settled_gaps"]] == gaps
+
+    with zipfile.ZipFile(bundle["zip_path"]) as zf:
+        manifest = json.loads(zf.read(MANIFEST_FILENAME))
+        quality = json.loads(zf.read(QUALITY_FILENAME))
+        timing = list(csv.DictReader(io.StringIO(zf.read(EMG_TIMING_FILENAME).decode())))
+        raw = np.loadtxt(io.BytesIO(zf.read("emg_raw.csv")), delimiter=",", skiprows=1)
+        rows = list(csv.DictReader(io.StringIO(zf.read(EMG_SLOT_GAPS_FILENAME).decode())))
+    assert bundle["emg_raw_rows"] == quality["emg_raw_rows_written"] == len(slots)
+    assert [int(row["slot"]) for row in timing] == slots
+    assert [int(row["seq"]) for row in timing] == list(range(len(slots)))
+    expected = np.array([[1 + i / 1000, *[(33000 + i - 32768) * 0.195] * 16] for i in slots])
+    np.testing.assert_allclose(raw, expected, rtol=0, atol=1e-6)
+    assert manifest["raw_slot_segments"] == stop["raw_slot_segments"]
+    assert quality["emg_quality_metrics"]["raw_slot_segments"] == stop["raw_slot_segments"]
+    segment, = manifest["raw_slot_segments"]
+    assert (segment["stream_id"], segment["start_slot"], segment["end_slot"]) == (stream, 0, end)
+    assert (segment["start_s"], segment["end_s"]) == pytest.approx((1, 1 + end / 1000))
+    assert segment["tail_verified"]
+    assert quality["emg_slot_gap_count"] == len(gaps)
+    assert quality["emg_slot_gap_total_slots"] == end - len(slots)
+    for row, (lo, hi) in zip(sorted(rows, key=lambda r: int(r["start_slot"])), gaps, strict=True):
+        assert int(row["stream_id"]) == stream
+        assert int(row["clock_epoch"]) == segment["clock_epoch"]
+        assert (int(row["start_slot"]), int(row["end_slot"]), int(row["gap_slots"])) == (
+            lo, hi, hi - lo,
+        )
+        assert (float(row["start_s"]), float(row["end_s"])) == pytest.approx(
+            (1 + lo / 1000, 1 + hi / 1000)
+        )
+
+
+def test_already_streaming_without_mark_does_not_infer_zero_or_verified_tail(tmp_path: Path):
+    p2, _, source, transport, clock, _ = _make_ble_p2_and_p4(tmp_path, mode="emg_only")
+    source.connect()
+    source.start_stream()
+    try:
+        _send_cmd(p2, ProcessRole.P2_EMG, ControlCommandType.START_SESSION)
+        transport.push_fad3_packet(
+            _make_v5_fad3_packet(
+                stream_id=source.active_stream_id, pkt_seq=20, start_slot=120, t0_us=1_120_000,
+            )
+        )
+        clock.sleep(0.006)
+        p2.acquire_and_process_once(0)
+        transport.stop_stream_drained_flag = 0
+        stop = _send_cmd(p2, ProcessRole.P2_EMG, ControlCommandType.STOP_SESSION)[-1].payload
+        assert stop["quality_metrics"]["stop_command"]["planned_slots_s"] is None
+        assert stop["tail_integrity"] == "unknown"
+        assert stop["confirmed_missing_slots"] == 0
+        assert stop["sample_accounting"]["enqueued"] == 6
+        assert not stop.get("raw_slot_segments")
+    finally:
+        source.disconnect()
+
+
+@pytest.mark.parametrize(
+    "resume_order", [tuple(range(7)), (1, 0, 2, 3, 4, 5, 6), tuple(range(1, 7))]
+)
 def test_emg_only_auto_resume_across_device_reboot_is_monotonic_with_0x40_and_zero_probes(
-    tmp_path: Path,
+    tmp_path: Path, resume_order: tuple[int, ...],
 ) -> None:
     """emg_only auto-resume verifies identity+rate, survives reboot clock reset monotonically."""
     p2, p4, source, transport, clock, cfg = _make_ble_p2_and_p4(
         tmp_path, mode="emg_only", auto_resume=True, clock_probe_interval_sec=0.01
     )
+    cfg.emg.reorder_window_seconds = 0.15
     sid = "emg_only_reboot_resume"
     _send_cmd(
         p4,
@@ -642,6 +779,9 @@ def test_emg_only_auto_resume_across_device_reboot_is_monotonic_with_0x40_and_ze
 
     # Simulate wristband reboot: clock resets to 0, boot_id increments, same UID & rate
     transport.boot_id += 1
+    reuse_id = 0 not in resume_order
+    if reuse_id:
+        transport._last_stream_id = 0
     transport._dev_clock_us = 0
     clock.sleep(2.5)  # 2.5 s host wall-clock disconnect gap
 
@@ -653,10 +793,10 @@ def test_emg_only_auto_resume_across_device_reboot_is_monotonic_with_0x40_and_ze
     assert resumed_link.payload["has_disconnect"] is True
     assert resumed_link.payload["disconnect_count"] == 1
     stream_2 = source.active_stream_id
-    assert stream_2 != 0 and stream_2 != stream_1
+    assert stream_2 != 0 and (stream_2 == stream_1) == reuse_id
 
-    # Segment 2: 42 samples with REBOOTED device clock t0_us=0 and slot=0!
-    for idx in range(7):
+    # Segment 2 starts at slot zero even if its first packet arrives late or never.
+    for idx in resume_order:
         transport.push_fad3_packet(
             _make_v5_fad3_packet(
                 stream_id=stream_2,
@@ -679,27 +819,8 @@ def test_emg_only_auto_resume_across_device_reboot_is_monotonic_with_0x40_and_ze
     assert stop_payload["clock_probe_count"] == 0
     assert V5Opcode.CLOCK_PROBE not in transport.written_opcodes
 
-    p4_evs = _send_cmd(
-        p4,
-        ProcessRole.P4_STORAGE,
-        ControlCommandType.STOP_SESSION,
-        {
-            "session_id": sid,
-            "producers_complete": True,
-            "emg_batches_enqueued": stop_payload["data_accounting"]["enqueued"],
-            "emg_samples_enqueued": stop_payload["sample_accounting"]["enqueued"],
-            "standardized_rows": stop_payload["standardized_rows"],
-            "emg_quality_metrics": stop_payload["quality_metrics"],
-            "resampling_quality": stop_payload["resampling_quality"],
-            "reorder_quality": stop_payload["reorder_quality"],
-            "filter_epochs": stop_payload["filter_epochs"],
-            "tail_integrity": stop_payload["tail_integrity"],
-            "disconnect_count": stop_payload["disconnect_count"],
-            "recording_duration_sec": stop_payload["recording_duration_sec"],
-        },
-    )
-    assert p4_evs[-1].event_type == StatusEventType.SESSION_STOPPED
-    zip_path = Path(p4_evs[-1].payload["bundle_summary"]["zip_path"])
+    bundle = _stop_emg_only_storage(p4, sid, stop_payload)
+    zip_path = Path(bundle["zip_path"])
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         manifest = json.loads(zf.read(MANIFEST_FILENAME).decode("utf-8"))
@@ -710,8 +831,8 @@ def test_emg_only_auto_resume_across_device_reboot_is_monotonic_with_0x40_and_ze
         emg_lines = zf.read("emg.csv").decode("utf-8").strip().splitlines()
         raw_ts = np.array([float(line.split(",")[0]) for line in raw_lines[1:]], dtype=np.float64)
         emg_ts = np.array([float(line.split(",")[0]) for line in emg_lines[1:]], dtype=np.float64)
-        assert len(raw_ts) == 84
-        assert len(emg_ts) == 84
+        expected_rows = 42 + 6 * len(resume_order)
+        assert len(raw_ts) == len(emg_ts) == expected_rows
         assert np.all(np.diff(raw_ts) > 0.0), "Raw timestamps must be strictly monotonic on reboot"
         assert np.all(np.diff(emg_ts) > 0.0), "EMG timestamps must be strictly monotonic on reboot"
         assert (raw_ts[42] - raw_ts[41]) >= 2.0, "Host-clock disconnect gap must advance timeline"
@@ -733,8 +854,20 @@ def test_emg_only_auto_resume_across_device_reboot_is_monotonic_with_0x40_and_ze
         )
         assert any(row["reason"] == "disconnect_unknown" for row in gap_rows)
 
-        assert len(manifest["raw_slot_segments"]) == 2
-        assert manifest["raw_slot_segments"][0]["tail_verified"] is False
+        assert manifest["raw_slot_segments"] == stop_payload["raw_slot_segments"]
+        first, second = manifest["raw_slot_segments"]
+        assert (first["stream_id"], first["start_slot"], first["end_slot"]) == (stream_1, 0, 42)
+        assert (second["stream_id"], second["start_slot"], second["end_slot"]) == (stream_2, 0, 42)
+        assert second["clock_epoch"] != first["clock_epoch"]
+        assert not second["tail_verified"]
+        assert stop_payload["confirmed_missing_slots"] == 84 - expected_rows
+        resumed_gaps = [row for row in gap_rows if int(row["clock_epoch"]) == second["clock_epoch"]]
+        assert len(resumed_gaps) == int(0 not in resume_order)
+        if resumed_gaps:
+            gap, = resumed_gaps
+            assert int(gap["stream_id"]) == stream_2
+            assert (int(gap["start_slot"]), int(gap["end_slot"])) == (0, 6)
+        assert not first["tail_verified"]
         assert manifest["tail_integrity"] == "unknown"
         assert manifest["upload_eligibility"] == "local_only_emg_only"
         assert quality["disconnect_count"] == 1

@@ -630,6 +630,10 @@ def test_s021_p2_stop_reproduces_s014_tail_missing_1_and_writes_slot_gap(tmp_pat
     transport.push_fad3_packet(pkt)
     clock.advance_ms(6.0)
     runtime.acquire_and_process_once(read_timeout_s=0.0)
+    # This tail-only replay omitted [0, 30156) of a freshly started V5 stream.
+    assert runtime._reorder.next_expected_slot == 0
+    clock.advance_ms(runtime.config.emg.reorder_window_seconds * 1000)
+    runtime.acquire_and_process_once(read_timeout_s=0.0)
     assert runtime._reorder.next_expected_slot == 30162
 
     transport.stop_stream_end_slot_override = 30163
@@ -640,9 +644,9 @@ def test_s021_p2_stop_reproduces_s014_tail_missing_1_and_writes_slot_gap(tmp_pat
     stopped = _drain_status_until(status_q, StatusEventType.SESSION_STOPPED)
 
     # Known missing tail slot [30162, 30163) recorded; zero fake raw points synthesized!
-    assert stopped["confirmed_missing_slots"] == 1
-    assert stopped["reorder_quality"]["confirmed_missing_slots"] == 1
-    assert stopped["reorder_quality"]["settled_gap_count"] == 1
+    assert stopped["confirmed_missing_slots"] == 30156 + 1
+    assert stopped["reorder_quality"]["confirmed_missing_slots"] == 30156 + 1
+    assert stopped["reorder_quality"]["settled_gap_count"] == 2
     assert stopped["reorder_quality"]["next_expected_slot"] == 30163
     assert stopped["sample_accounting"]["enqueued"] == 6
     assert stopped["tail_integrity"] == "verified"
@@ -660,12 +664,9 @@ def test_s021_p2_stop_reproduces_s014_tail_missing_1_and_writes_slot_gap(tmp_pat
     while not data_q.empty():
         packets.append(data_q.get_nowait())
     emitted_gaps = [g for p in packets for g in p.slot_gap_intervals]
-    assert len(emitted_gaps) == 1
-    assert (emitted_gaps[0].stream_id, emitted_gaps[0].start_slot, emitted_gaps[0].end_slot) == (
-        1,
-        30162,
-        30163,
-    )
+    assert [(g.stream_id, g.start_slot, g.end_slot) for g in emitted_gaps] == [
+        (1, 0, 30156), (1, 30162, 30163),
+    ]
 
     p4_q: queue.Queue = queue.Queue()
     for p in packets:
@@ -688,6 +689,7 @@ def test_s021_p2_stop_reproduces_s014_tail_missing_1_and_writes_slot_gap(tmp_pat
             "p4-stop",
             {
                 "emg_quality_metrics": stopped["quality_metrics"],
+                "raw_slot_segments": stopped["raw_slot_segments"],
                 "resampling_quality": stopped["resampling_quality"],
                 "reorder_quality": stopped["reorder_quality"],
                 "filter_epochs": stopped["filter_epochs"],
@@ -699,9 +701,11 @@ def test_s021_p2_stop_reproduces_s014_tail_missing_1_and_writes_slot_gap(tmp_pat
     assert p4._last_finalize_summary is not None
     with ZipFile(p4._last_finalize_summary.zip_path, "r") as zf:
         gap_rows = list(csv.DictReader(io.StringIO(zf.read("emg_slot_gaps.csv").decode("utf-8"))))
-    assert len(gap_rows) == 1
-    assert (int(gap_rows[0]["start_slot"]), int(gap_rows[0]["end_slot"])) == (30162, 30163)
-    assert int(gap_rows[0]["gap_slots"]) == 1
+        segment, = json.loads(zf.read("manifest.json"))["raw_slot_segments"]
+    assert (segment["start_slot"], segment["end_slot"]) == (0, 30163)
+    assert [(int(g["start_slot"]), int(g["end_slot"]), int(g["gap_slots"])) for g in gap_rows] == [
+        (0, 30156, 30156), (30162, 30163, 1),
+    ]
     source.disconnect()
 
 
@@ -768,7 +772,11 @@ def test_s021_p2_stop_normal_short_tail_10151_and_late_final_packets(tmp_path: P
     )
     stopped1 = _drain_status_until(status_q, StatusEventType.SESSION_STOPPED)
     assert stopped1["tail_integrity"] == "verified"
-    assert stopped1["confirmed_missing_slots"] == 0
+    # Only the omitted prefix is missing. The short tail itself is complete.
+    assert stopped1["confirmed_missing_slots"] == 10140
+    prefix, = stopped1["reorder_quality"]["settled_gaps"]
+    assert (prefix["start_slot"], prefix["end_slot"]) == (0, 10140)
+    assert stopped1["quality_metrics"]["stop_command"]["tail_missing_slots"] == 0
     assert stopped1["reorder_quality"]["next_expected_slot"] == 10151
     assert stopped1["quality_metrics"]["stop_command"]["tail_reconciliation"] == "complete"
     ledger = stopped1["quality_metrics"]["stop_command"]
@@ -847,6 +855,8 @@ def test_s021_p2_stop_empty_stream_not_drained_timeout_and_mismatches(tmp_path: 
     s_empty0 = _drain_status_until(status_q, StatusEventType.SESSION_STOPPED)
     assert s_empty0["tail_integrity"] == "verified"
     assert s_empty0["confirmed_missing_slots"] == 0
+    assert not s_empty0.get("raw_slot_segments")
+    assert s_empty0["sample_accounting"]["enqueued"] == 0
     assert s_empty0["quality_metrics"]["stop_command"]["tail_reconciliation"] == "empty"
 
     # 2. Empty stream with end_slot=4, drained=1 -> exact missing [0, 4)
@@ -865,6 +875,8 @@ def test_s021_p2_stop_empty_stream_not_drained_timeout_and_mismatches(tmp_path: 
     )
     s_empty4 = _drain_status_until(status_q, StatusEventType.SESSION_STOPPED)
     assert s_empty4["confirmed_missing_slots"] == 4
+    assert s_empty4["sample_accounting"]["enqueued"] == 0
+    assert s_empty4["reorder_quality"]["settled_gap_count"] == 1
     assert s_empty4["quality_metrics"]["stop_command"]["tail_missing_range"] == [0, 4]
 
     # 3. Timeout / not drained (drained_flag=0) -> unknown, NO fabricated gap
@@ -889,6 +901,8 @@ def test_s021_p2_stop_empty_stream_not_drained_timeout_and_mismatches(tmp_path: 
     assert s_undrained["tail_integrity"] == "unknown"
     assert s_undrained["tail_integrity_reason"] == "stop_stream_not_drained"
     assert s_undrained["confirmed_missing_slots"] == 0
+    segment, = s_undrained["raw_slot_segments"]
+    assert segment["end_slot"] == 6 and not segment["tail_verified"]
 
     # 4. STOP_STREAM ACK timeout -> unknown, NO fabricated gap
     transport.stop_stream_drained_flag = 1
@@ -913,6 +927,7 @@ def test_s021_p2_stop_empty_stream_not_drained_timeout_and_mismatches(tmp_path: 
     assert s_timeout["tail_integrity"] == "unknown"
     assert s_timeout["tail_integrity_reason"] == "stop_stream_timeout"
     assert s_timeout["confirmed_missing_slots"] == 0
+    assert not s_timeout["raw_slot_segments"][-1]["tail_verified"]
 
     # 5. Mismatched stream_id in STOP_STREAM ACK -> unknown, NO fabricated gap
     transport.drop_next_fad2_acks = 0

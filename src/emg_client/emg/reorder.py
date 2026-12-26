@@ -354,6 +354,7 @@ class EmgReorderBuffer:
         self._tick_floor = session_start_tick_floor
         self._floor_epoch = session_start_clock_epoch_id
         self._configured_initial_slot = initial_expected_slot
+        self._fresh_stream: tuple[int, int] | None = None
 
         self._identity: tuple[str, str] | None = None
         self._epoch: int | None = None
@@ -450,6 +451,10 @@ class EmgReorderBuffer:
         intervals = tuple(self._pending_conflicts)
         self._pending_conflicts.clear()
         return intervals
+
+    def expect_fresh_stream(self, source_epoch_id: int, stream_id: int) -> None:
+        """Bind slot zero to the acknowledged START_STREAM, even after a device reboot."""
+        self._fresh_stream = (source_epoch_id, stream_id)
 
     # ------------------------------------------------------------------
     # Independent MARK(RECORD_START / RECORD_END) Tail Drain Control
@@ -693,7 +698,10 @@ class EmgReorderBuffer:
         self._stream_id = stream_id
         self._epoch_reason = reason
         self._packet_tracker = PacketSeqTracker(self.history_capacity)
-        if self._configured_initial_slot is not None and len(self.diagnostics.clock_epochs) == 0:
+        if self._fresh_stream == (source_epoch, stream_id):
+            self._next_expected_slot = 0
+            self._fresh_stream = None
+        elif reason == "initial":
             self._next_expected_slot = self._configured_initial_slot
 
     def _remember_emitted(
