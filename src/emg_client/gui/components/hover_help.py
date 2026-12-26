@@ -5,8 +5,9 @@ from __future__ import annotations
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QTimer
+from PySide6.QtCore import QEvent, QObject, QPoint, QTimer, Slot
 from PySide6.QtWidgets import QFormLayout, QLabel, QToolTip, QWidget
+from shiboken6 import isValid
 
 DEFAULT_HOVER_DELAY_MS: int = 500
 
@@ -88,7 +89,30 @@ class HoverHelpManager(QObject):
             if target not in self._watched_to_owner:
                 target.setMouseTracking(True)
                 target.installEventFilter(self)
+                target.destroyed.connect(self._remove_destroyed)
             self._watched_to_owner[target] = widget
+
+    @Slot()
+    def _remove_destroyed(self) -> None:
+        # PySide can emit destroyed with a new wrapper. Check the registered ones.
+        watched = getattr(self, "_watched_to_owner", None)
+        if not watched:
+            return
+        for target, owner in tuple(watched.items()):
+            target_alive, owner_alive = isValid(target), isValid(owner)
+            if target_alive and owner_alive:
+                continue
+            del watched[target]
+            if target_alive:  # A paired label can outlive its control.
+                target.removeEventFilter(self)
+                target.destroyed.disconnect(self._remove_destroyed)
+            if self._active_owner is owner:
+                self.cancel()
+            if not owner_alive:
+                self._entries.pop(owner, None)
+                if self.last_shown_widget is owner:
+                    self.last_shown_widget = None
+                    self.last_shown_text = ""
 
     def resolve_text(self, widget: QWidget) -> str:
         """Resolve live help text: dynamic restriction always precedes static text."""
@@ -127,7 +151,7 @@ class HoverHelpManager(QObject):
 
     def _show_active_help(self) -> None:
         owner = self._active_owner
-        if owner is None or not owner.isVisible():
+        if owner is None or not isValid(owner) or not owner.isVisible():
             self._active_owner = None
             return
         text = self.resolve_text(owner)
@@ -142,7 +166,11 @@ class HoverHelpManager(QObject):
         self.shown_count += 1
 
     def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
-        if isinstance(watched, QWidget) and watched in self._watched_to_owner:
+        # Cyclic GC can clear the Python attributes before Qt destroys the children.
+        owners = getattr(self, "_watched_to_owner", None)
+        if owners is None:
+            return False
+        if isinstance(watched, QWidget) and watched in owners:
             etype = event.type()
             if etype in (QEvent.Type.Enter, QEvent.Type.HoverEnter):
                 self._schedule_for(watched)
@@ -154,7 +182,7 @@ class HoverHelpManager(QObject):
                 QEvent.Type.Hide,
                 QEvent.Type.FocusOut,
             ):
-                if self._active_owner == self._watched_to_owner.get(watched):
+                if self._active_owner is owners[watched]:
                     self.cancel()
             elif etype == QEvent.Type.ToolTip:
                 # Suppress Qt's immediate default tooltip so our 500 ms dynamic policy owns display.
