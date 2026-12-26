@@ -778,6 +778,7 @@ class EmgMainWindow(QMainWindow):
         root.setSpacing(10)
         root.addWidget(self.task_panel.task_bar)
         self.emg_quality = EmgQualityStatus(self.config.emg)
+        self.emg_quality.diagnostics_requested.connect(self.open_emg_diagnostics)
         root.addWidget(self.emg_quality)
         self.filter_warning = QLabel(
             "透传时，无线丢帧会使采样间隔不均，导致频域滤波失真。"
@@ -803,32 +804,30 @@ class EmgMainWindow(QMainWindow):
         self.waveform_pane = QFrame()
         self.waveform_pane.setProperty("role", "monitorPane")
         wf_layout = QVBoxLayout(self.waveform_pane)
-        wf_layout.setContentsMargins(10, 8, 10, 10)
-        wf_layout.setSpacing(6)
-        wf_header = QHBoxLayout()
-        wf_header.addWidget(_label("EMG 波形", "monitorTitle"))
+        wf_layout.setContentsMargins(10, 6, 10, 8)
+        wf_layout.setSpacing(0)
         self.waveform_subtitle = _label("16 通道", "muted")
-        wf_header.addWidget(self.waveform_subtitle)
-        wf_header.addStretch(1)
+        self.waveform_subtitle.setParent(self.waveform_pane)
+        self.waveform_subtitle.hide()
         self.emg_popout_button = QPushButton("放大窗口")
-        self.emg_popout_button.setProperty("role", "ghost")
+        self.emg_popout_button.setProperty("role", "compactGhost")
         self.emg_popout_button.setToolTip("打开独立可最大化 EMG 放大窗口（不遮挡右侧摄像头画面）")
         self.emg_popout_button.clicked.connect(lambda: self.open_emg_zoom_dialog())
-        wf_header.addWidget(self.emg_popout_button)
         self.emg_focus_button = QPushButton("聚焦波形")
-        self.emg_focus_button.setProperty("role", "ghost")
+        self.emg_focus_button.setProperty("role", "compactGhost")
         self.emg_focus_button.setCheckable(True)
         self.emg_focus_button.toggled.connect(
             lambda checked: self._set_focus_mode("emg" if checked else "none")
         )
-        wf_header.addWidget(self.emg_focus_button)
-        wf_layout.addLayout(wf_header)
 
         self.waveform_monitor = EmgWaveformMonitor(
             sample_rate_hz=self.config.emg.effective_sample_rate_hz,
             raw_sample_rate_hz=self.config.emg.sample_rate_hz,
             refresh_hz=self.config.gui.waveform_refresh_hz,
+            header_title="EMG 波形",
         )
+        self.waveform_monitor.add_header_action(self.emg_popout_button)
+        self.waveform_monitor.add_header_action(self.emg_focus_button)
         # Both waveform views share this history for the lifetime of the workbench.
         self.waveform_monitor.model.setParent(self)
         self.waveform_monitor.set_signal_normalized(bool(self.config.emg.enable_normalize))

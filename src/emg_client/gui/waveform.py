@@ -13,6 +13,7 @@ import numpy as np
 from PySide6.QtCore import (
     QByteArray,
     QDataStream,
+    QEvent,
     QPointF,
     QRectF,
     QSignalBlocker,
@@ -29,12 +30,15 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QSizePolicy,
+    QStyle,
+    QStyleOptionComboBox,
     QVBoxLayout,
     QWidget,
 )
 
 from emg_client.emg.contracts import BleConstants, EmgBatch, EmgStandardizedBatch
 from emg_client.emg.reorder import LatencyDistribution
+from emg_client.gui.components.controls import FlowLayout
 from emg_client.gui.theme import get_theme_tokens
 from emg_client.gui.waveform_model import (
     DEFAULT_WAVEFORM_SAMPLE_RATE_HZ,
@@ -249,6 +253,7 @@ class EmgWaveformMonitor(QWidget):
         history_seconds: float = 6.0,
         refresh_hz: int = 30,
         model: EmgRingBufferModel | None = None,
+        header_title: str | None = None,
     ) -> None:
         super().__init__(parent)
         if channels <= 0 or sample_rate_hz <= 0 or history_seconds <= 0:
@@ -316,9 +321,12 @@ class EmgWaveformMonitor(QWidget):
         self.mode_combo.currentIndexChanged.connect(self._mode_changed)
         self.mode_combo.hide()
 
-        self.raw_layer_check = QCheckBox("原始到包", self)
+        self._compact_layer_labels = False
+        self._header_title_text = header_title
+        self.raw_layer_check = QCheckBox("原始信号", self)
         self.raw_layer_check.setAccessibleName("显示原始到包曲线")
         self.raw_layer_check.setToolTip("原始信号（µV）。缺失处留空。")
+        self.raw_layer_check.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.raw_layer_check.setChecked("raw_arrival" in self._visible_layers)
         self.raw_layer_check.toggled.connect(
             lambda checked: self._on_layer_check_toggled("raw_arrival", checked)
@@ -329,15 +337,19 @@ class EmgWaveformMonitor(QWidget):
         self.grid_layer_check.setToolTip(
             "按输出频率排列的未滤波信号（µV），可核对插值和降采效果。"
         )
+        self.grid_layer_check.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.grid_layer_check.setChecked("unfiltered_grid" in self._visible_layers)
         self.grid_layer_check.toggled.connect(
             lambda checked: self._on_layer_check_toggled("unfiltered_grid", checked)
         )
 
-        self.filtered_layer_check = QCheckBox("最终滤波输出", self)
+        self.filtered_layer_check = QCheckBox("滤波输出", self)
         self.filtered_layer_check.setAccessibleName("显示最终滤波输出曲线")
         self.filtered_layer_check.setToolTip(
             "按已启用的预处理设置显示信号。关闭全部预处理后无滤波输出。"
+        )
+        self.filtered_layer_check.setSizePolicy(
+            QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
         )
         self.filtered_layer_check.setChecked("filtered" in self._visible_layers)
         self.filtered_layer_check.toggled.connect(
@@ -351,8 +363,11 @@ class EmgWaveformMonitor(QWidget):
         self._refresh_layer_check_styles()
 
         self.window_combo = QComboBox(self)
+        self.window_combo.setProperty("role", "compactCombo")
         self.window_combo.setAccessibleName("波形时间窗")
         self.window_combo.setToolTip("选择最近显示的时间范围（也可在波形区直接滚动鼠标滚轮缩放）")
+        self.window_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.window_combo.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         for seconds in self._view_steps():
             label = _format_duration_label(seconds)
             data = None if seconds >= self.history_seconds - 1e-6 else seconds
@@ -360,7 +375,13 @@ class EmgWaveformMonitor(QWidget):
         self.window_combo.currentIndexChanged.connect(self._window_changed)
 
         self.scale_combo = QComboBox(self)
+        self.scale_combo.setProperty("role", "compactCombo")
         self.scale_combo.setAccessibleName("波形幅度刻度")
+        self.scale_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.scale_combo.setMinimumContentsLength(6)
+        self.scale_combo.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         for label, value in (
             ("自动幅度", None),
             ("±10 µV", 10.0),
@@ -384,14 +405,14 @@ class EmgWaveformMonitor(QWidget):
 
         self.zoom_out_button = QPushButton("－", self)
         self.zoom_out_button.setProperty("role", "compactGhost")
-        self.zoom_out_button.setFixedWidth(28)
+        self.zoom_out_button.setFixedWidth(26)
         self.zoom_out_button.setAccessibleName("缩小波形幅度")
         self.zoom_out_button.setToolTip("缩小波幅（增大显示量程，支持全通道与单通道；Ctrl+滚轮下）")
         self.zoom_out_button.clicked.connect(self.zoom_scale_out)
 
         self.zoom_in_button = QPushButton("＋", self)
         self.zoom_in_button.setProperty("role", "compactGhost")
-        self.zoom_in_button.setFixedWidth(28)
+        self.zoom_in_button.setFixedWidth(26)
         self.zoom_in_button.setAccessibleName("放大波形幅度")
         self.zoom_in_button.setToolTip("放大波幅（提高显示灵敏度，支持全通道与单通道；Ctrl+滚轮上）")
         self.zoom_in_button.clicked.connect(self.zoom_scale_in)
@@ -403,7 +424,10 @@ class EmgWaveformMonitor(QWidget):
         self.auto_scale_button.clicked.connect(lambda: self.set_fixed_scale(None))
 
         self.channel_combo = QComboBox(self)
+        self.channel_combo.setProperty("role", "compactCombo")
         self.channel_combo.setAccessibleName("波形通道聚焦")
+        self.channel_combo.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
+        self.channel_combo.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
         self.channel_combo.addItem("全部通道", userData=None)
         for ch in range(self.channels):
             self.channel_combo.addItem(f"CH{ch + 1:02d}", userData=ch)
@@ -411,7 +435,7 @@ class EmgWaveformMonitor(QWidget):
 
         self.prev_channel_button = QPushButton("◀", self)
         self.prev_channel_button.setProperty("role", "compactGhost")
-        self.prev_channel_button.setFixedWidth(28)
+        self.prev_channel_button.setFixedWidth(26)
         self.prev_channel_button.setAccessibleName("上一通道")
         self.prev_channel_button.setToolTip("查看上一通道")
         self.prev_channel_button.hide()
@@ -419,80 +443,120 @@ class EmgWaveformMonitor(QWidget):
 
         self.next_channel_button = QPushButton("▶", self)
         self.next_channel_button.setProperty("role", "compactGhost")
-        self.next_channel_button.setFixedWidth(28)
+        self.next_channel_button.setFixedWidth(26)
         self.next_channel_button.setAccessibleName("下一通道")
         self.next_channel_button.setToolTip("查看下一通道")
         self.next_channel_button.hide()
         self.next_channel_button.clicked.connect(lambda: self.step_focused_channel(1))
 
         self.all_channels_button = QPushButton("返回 16 通道", self)
-        self.all_channels_button.setProperty("role", "ghost")
+        self.all_channels_button.setProperty("role", "compactGhost")
         self.all_channels_button.hide()
         self.all_channels_button.clicked.connect(lambda: self.set_focused_channel(None))
 
+        # Kept hidden as a compatibility attribute; canvas tooltip holds full interaction help.
         self.hint_label = QLabel(
             "点 CHxx 放大 · 按住左键拖动看历史并滚轮缩放（松开回最新）", self
         )
         self.hint_label.setProperty("role", "caption")
-        self.hint_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
+        self.hint_label.hide()
 
         self.scale_label = QLabel("单位 µV", self)
         self.scale_label.setProperty("role", "muted")
+        self.scale_label.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.sample_label = QLabel("等待 EMG 数据", self)
         self.sample_label.setProperty("role", "muted")
+        self.sample_label.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
         self.processing_label = QLabel(self)
         self.processing_label.setProperty("role", "caption")
         self.processing_label.setWordWrap(True)
+        self.processing_label.setContentsMargins(2, 1, 2, 2)
+        self.processing_label.hide()
 
-        controls = QHBoxLayout()
-        controls.setContentsMargins(0, 0, 0, 4)
-        controls.setSpacing(6)
-        display_lbl = QLabel("图层", self)
-        display_lbl.setProperty("role", "caption")
-        controls.addWidget(display_lbl)
-        controls.addWidget(self.raw_layer_check)
-        controls.addWidget(self.grid_layer_check)
-        controls.addWidget(self.filtered_layer_check)
-        controls.addWidget(self.window_combo)
-        scale_lbl = QLabel("幅度", self)
-        scale_lbl.setProperty("role", "caption")
-        controls.addWidget(scale_lbl)
-        controls.addWidget(self.scale_combo)
-        controls.addWidget(self.zoom_out_button)
-        controls.addWidget(self.zoom_in_button)
-        controls.addWidget(self.auto_scale_button)
-        controls.addStretch(1)
+        # Row 1: optional title + compact view status + three color-coded layer toggles + actions.
+        self._header_bar = QWidget(self)
+        self._header_bar.setMinimumHeight(28)
+        self._header_layout = QHBoxLayout(self._header_bar)
+        self._header_layout.setContentsMargins(0, 0, 0, 3)
+        self._header_layout.setSpacing(6)
+        self.header_title_label: QLabel | None = None
+        if header_title:
+            self.header_title_label = QLabel(header_title, self._header_bar)
+            self.header_title_label.setProperty("role", "monitorTitle")
+            self.header_title_label.setSizePolicy(
+                QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed
+            )
+            self._header_layout.addWidget(self.header_title_label)
+        self._header_layout.addWidget(self.scale_label)
+        self._header_layout.addWidget(self.raw_layer_check)
+        self._header_layout.addWidget(self.grid_layer_check)
+        self._header_layout.addWidget(self.filtered_layer_check)
+        self._header_layout.addStretch(1)
+        self._header_actions_layout = QHBoxLayout()
+        self._header_actions_layout.setContentsMargins(0, 0, 0, 0)
+        self._header_actions_layout.setSpacing(4)
+        self._header_layout.addLayout(self._header_actions_layout)
 
-        channel_row = QHBoxLayout()
-        channel_row.setContentsMargins(0, 0, 0, 4)
-        channel_row.setSpacing(6)
-        ch_lbl = QLabel("通道", self)
-        ch_lbl.setProperty("role", "caption")
-        channel_row.addWidget(ch_lbl)
-        channel_row.addWidget(self.channel_combo)
-        channel_row.addWidget(self.prev_channel_button)
-        channel_row.addWidget(self.next_channel_button)
-        channel_row.addWidget(self.all_channels_button)
-        channel_row.addWidget(self.hint_label)
-        channel_row.addStretch(1)
+        # Row 2: instrument controls wrapped cleanly by atomic group (no blank/crushed combos).
+        self._channel_group = QWidget(self)
+        ch_group_layout = QHBoxLayout(self._channel_group)
+        ch_group_layout.setContentsMargins(0, 0, 0, 0)
+        ch_group_layout.setSpacing(4)
+        self._channel_caption = QLabel("通道", self._channel_group)
+        self._channel_caption.setProperty("role", "caption")
+        ch_group_layout.addWidget(self._channel_caption)
+        ch_group_layout.addWidget(self.channel_combo)
+        ch_group_layout.addWidget(self.prev_channel_button)
+        ch_group_layout.addWidget(self.next_channel_button)
+        ch_group_layout.addWidget(self.all_channels_button)
 
-        meta_row = QHBoxLayout()
-        meta_row.setContentsMargins(0, 0, 0, 4)
-        meta_row.setSpacing(8)
-        self.scale_label.setSizePolicy(
-            QSizePolicy.Policy.MinimumExpanding, QSizePolicy.Policy.Fixed
+        self._window_group = QWidget(self)
+        win_group_layout = QHBoxLayout(self._window_group)
+        win_group_layout.setContentsMargins(0, 0, 0, 0)
+        win_group_layout.setSpacing(4)
+        self._window_caption = QLabel("时间窗", self._window_group)
+        self._window_caption.setProperty("role", "caption")
+        win_group_layout.addWidget(self._window_caption)
+        win_group_layout.addWidget(self.window_combo)
+
+        self._scale_group = QWidget(self)
+        scale_group_layout = QHBoxLayout(self._scale_group)
+        scale_group_layout.setContentsMargins(0, 0, 0, 0)
+        scale_group_layout.setSpacing(4)
+        self._scale_caption = QLabel("幅度", self._scale_group)
+        self._scale_caption.setProperty("role", "caption")
+        scale_group_layout.addWidget(self._scale_caption)
+        scale_group_layout.addWidget(self.scale_combo)
+        scale_group_layout.addWidget(self.zoom_out_button)
+        scale_group_layout.addWidget(self.zoom_in_button)
+        scale_group_layout.addWidget(self.auto_scale_button)
+
+        # Extension slot for S040 (per-channel scale) & S041 (freeze lock).
+        self._extension_group = QWidget(self)
+        self._extension_layout = QHBoxLayout(self._extension_group)
+        self._extension_layout.setContentsMargins(0, 0, 0, 0)
+        self._extension_layout.setSpacing(4)
+        self._extension_group.hide()
+
+        self._instrument_bar = QWidget(self)
+        self._instrument_bar.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Minimum
         )
-        meta_row.addWidget(self.scale_label, 1)
-        meta_row.addWidget(self.sample_label)
+        self._instrument_layout = FlowLayout(self._instrument_bar, h_spacing=8, v_spacing=4)
+        self._instrument_layout.setContentsMargins(0, 0, 0, 4)
+        self._instrument_layout.addWidget(self._channel_group)
+        self._instrument_layout.addWidget(self._window_group)
+        self._instrument_layout.addWidget(self._scale_group)
+        self._instrument_layout.addWidget(self._extension_group)
+        self._instrument_layout.addWidget(self.sample_label)
 
         self.canvas = _WaveformCanvas(self)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.setSpacing(0)
-        layout.addLayout(controls)
-        layout.addLayout(channel_row)
+        layout.addWidget(self._header_bar)
+        layout.addWidget(self._instrument_bar)
         layout.addWidget(self.processing_label)
-        layout.addLayout(meta_row)
         layout.addWidget(self.canvas, 1)
 
         self._timer = QTimer(self)
@@ -504,8 +568,124 @@ class EmgWaveformMonitor(QWidget):
         self._meta_timer.setSingleShot(True)
         self._meta_timer.setInterval(80)
         self._meta_timer.timeout.connect(self._refresh_meta_if_needed)
+        self._update_combo_min_widths()
         self._refresh_processing_label()
         self._attach_history()
+
+    def add_header_action(self, widget: QWidget) -> None:
+        """Mount a right-aligned action button into Row 1 of the compact waveform header."""
+        widget.setParent(self._header_bar)
+        self._header_actions_layout.addWidget(widget)
+
+    def add_toolbar_widget(self, widget: QWidget) -> None:
+        """Mount an extension instrument control (e.g., per-channel scale / freeze) on Row 2."""
+        widget.setParent(self._extension_group)
+        self._extension_layout.addWidget(widget)
+        self._extension_group.show()
+        self._instrument_layout.invalidate()
+
+    def _combo_chrome_width(self, combo: QComboBox) -> int:
+        opt = QStyleOptionComboBox()
+        combo.initStyleOption(opt)
+        edit = combo.style().subControlRect(
+            QStyle.ComplexControl.CC_ComboBox,
+            opt,
+            QStyle.SubControl.SC_ComboBoxEditField,
+            combo,
+        )
+        if combo.width() > 0 and edit.width() > 0:
+            return max(34, combo.width() - edit.width())
+        return 42
+
+    def _update_combo_min_widths(self) -> None:
+        changed = False
+        win_fm = self.window_combo.fontMetrics()
+        win_text_w = max(
+            (win_fm.horizontalAdvance(self.window_combo.itemText(i))
+             for i in range(self.window_combo.count())),
+            default=44,
+        )
+        win_min = win_text_w + self._combo_chrome_width(self.window_combo) + 6
+        if self.window_combo.minimumWidth() != win_min:
+            self.window_combo.setMinimumWidth(win_min)
+            changed = True
+
+        ch_fm = self.channel_combo.fontMetrics()
+        ch_text_w = max(
+            (ch_fm.horizontalAdvance(self.channel_combo.itemText(i))
+             for i in range(self.channel_combo.count())),
+            default=52,
+        )
+        ch_min = ch_text_w + self._combo_chrome_width(self.channel_combo) + 6
+        if self.channel_combo.minimumWidth() != ch_min:
+            self.channel_combo.setMinimumWidth(ch_min)
+            changed = True
+
+        scale_fm = self.scale_combo.fontMetrics()
+        cur_scale_w = scale_fm.horizontalAdvance(self.scale_combo.currentText() or "自动幅度")
+        base_scale_w = max(
+            scale_fm.horizontalAdvance("自动幅度"),
+            scale_fm.horizontalAdvance("±2000 µV"),
+            cur_scale_w,
+        )
+        scale_min = base_scale_w + self._combo_chrome_width(self.scale_combo) + 6
+        if self.scale_combo.minimumWidth() != scale_min:
+            self.scale_combo.setMinimumWidth(scale_min)
+            changed = True
+        if changed:
+            self._instrument_layout.invalidate()
+
+    def _update_layer_check_texts(self) -> None:
+        compact = self._compact_layer_labels
+        self.raw_layer_check.setText("原始" if compact else "原始信号")
+        self.grid_layer_check.setText("网格" if compact else "未滤波网格")
+        filt_wide = {
+            "none": "滤波输出",
+            "full_wave": "滤波·全波",
+            "rms": "滤波·RMS",
+        }[self._rectify_mode]
+        filt_compact = {
+            "none": "滤波",
+            "full_wave": "全波",
+            "rms": "RMS",
+        }[self._rectify_mode]
+        self.filtered_layer_check.setText(filt_compact if compact else filt_wide)
+
+    def _should_show_processing_notice(self) -> bool:
+        if not self._visible_layers:
+            return True
+        if "filtered" in self._visible_layers and self.is_preprocessing_disabled:
+            return True
+        normalized = self._signal_normalized or self.model.output_unit == "dimensionless"
+        return bool(
+            len(self._visible_layers) > 1
+            and "filtered" in self._visible_layers
+            and not self.is_preprocessing_disabled
+            and normalized
+        )
+
+    def _update_responsive_toolbar(self) -> None:
+        width = self.width()
+        changed = False
+        compact_layers = 0 < width < 640
+        if compact_layers != self._compact_layer_labels:
+            self._compact_layer_labels = compact_layers
+            self._update_layer_check_texts()
+            changed = True
+        show_scale = width == 0 or width >= 560
+        if (not self.scale_label.isHidden()) != show_scale:
+            self.scale_label.setVisible(show_scale)
+            changed = True
+        show_win_cap = width == 0 or width >= 820
+        if (not self._window_caption.isHidden()) != show_win_cap:
+            self._window_caption.setVisible(show_win_cap)
+            changed = True
+        show_sample = width == 0 or width >= 620
+        if (not self.sample_label.isHidden()) != show_sample:
+            self.sample_label.setVisible(show_sample)
+            changed = True
+        if changed:
+            self._instrument_layout.invalidate()
 
     @property
     def channels(self) -> int:
@@ -813,32 +993,38 @@ class EmgWaveformMonitor(QWidget):
             self._rectify_mode
         ]
         self.mode_combo.setItemText(self.mode_combo.findData("filtered"), name)
-        self.filtered_layer_check.setText(name)
+        self._update_layer_check_texts()
         parts: list[str] = []
         if "raw_arrival" in self._visible_layers:
             parts.append(self.raw_layer_check.toolTip())
         if "unfiltered_grid" in self._visible_layers:
             parts.append("未滤波网格（µV）")
-        if "filtered" in self._visible_layers:
-            if self.is_preprocessing_disabled:
-                parts.append("预处理已停用（未生成滤波输出）")
-            else:
-                filt_desc = {
+        filt_tip = (
+            "预处理已停用（未生成滤波输出）"
+            if self.is_preprocessing_disabled
+            else (
+                {
                     "none": "最终滤波输出：保留正负值",
                     "full_wave": "全波整流：取绝对值，负半波翻至零线上方",
                     "rms": "RMS：显示窗口均方根，为非负幅值",
                 }[self._rectify_mode]
-                if self._signal_normalized or self.model.output_unit == "dimensionless":
-                    filt_desc += "（无量纲归一化）"
-                else:
-                    filt_desc += "（µV）"
-                parts.append(filt_desc)
+                + (
+                    "（无量纲归一化）"
+                    if (self._signal_normalized or self.model.output_unit == "dimensionless")
+                    else "（µV）"
+                )
+            )
+        )
+        self.filtered_layer_check.setToolTip(filt_tip)
+        if "filtered" in self._visible_layers:
+            parts.append(filt_tip)
         if not parts:
             text = NO_LAYERS
         else:
             text = " · ".join(parts)
         self._last_reported_preproc_disabled = self.is_preprocessing_disabled
         self.processing_label.setText(text)
+        self.processing_label.setVisible(self._should_show_processing_notice())
         self.mode_combo.setToolTip(text)
 
     @Slot(bool)
@@ -916,12 +1102,19 @@ class EmgWaveformMonitor(QWidget):
 
     def showEvent(self, event) -> None:  # noqa: N802
         super().showEvent(event)
+        self._update_combo_min_widths()
+        self._update_responsive_toolbar()
         self._request_repaint()
 
     def hideEvent(self, event) -> None:  # noqa: N802
         self._timer.stop()
         self._meta_timer.stop()
         super().hideEvent(event)
+
+    def changeEvent(self, event) -> None:  # noqa: N802
+        super().changeEvent(event)
+        if event.type() in (QEvent.Type.FontChange, QEvent.Type.StyleChange):
+            self._update_combo_min_widths()
 
     @Slot()
     def _refresh_meta_if_needed(self) -> None:
@@ -930,10 +1123,11 @@ class EmgWaveformMonitor(QWidget):
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
+        self._update_responsive_toolbar()
         self._refresh_hint_visibility()
 
     def _refresh_hint_visibility(self) -> None:
-        self.hint_label.setVisible(self._focused_channel is None and self.width() >= 520)
+        self.hint_label.setVisible(False)
 
     def _view_steps(self) -> tuple[float, ...]:
         steps = [self.history_seconds]
@@ -1154,6 +1348,7 @@ class EmgWaveformMonitor(QWidget):
                 idx = self.scale_combo.findData(self._fixed_scale)
                 if idx >= 0:
                     self.scale_combo.setCurrentIndex(idx)
+        self._update_combo_min_widths()
         self._refresh_meta_labels()
         self._request_repaint()
 
@@ -1408,9 +1603,7 @@ class EmgWaveformMonitor(QWidget):
             right_s = offset / max(1, rate)
             left_s = right_s + duration_s
             self.sample_label.setText(
-                f"冻结回看 · {rate} Hz · "
-                f"-{left_s:.2f}~-{right_s:.2f} s ({visible:,} / {total_samples:,} 样本)"
-                " · 松开恢复最新"
+                f"冻结 -{left_s:.2f}~-{right_s:.2f} s ({visible:,}/{total_samples:,})"
             )
         else:
             state = (
@@ -1420,12 +1613,11 @@ class EmgWaveformMonitor(QWidget):
             )
             if visible < total_samples:
                 self.sample_label.setText(
-                    f"{state} · {rate} Hz · 最近 {dur_text} "
-                    f"({visible:,} / {total_samples:,} 样本){status_suffix}"
+                    f"{state} · {dur_text} ({visible:,}/{total_samples:,} 样本){status_suffix}"
                 )
             else:
                 self.sample_label.setText(
-                    f"{state} · {rate} Hz · {dur_text} ({total_samples:,} 样本){status_suffix}"
+                    f"{state} · {dur_text} · {total_samples:,} 样本{status_suffix}"
                 )
         channels = self._channels_to_draw()
         if self._focused_channel is not None:
@@ -1456,6 +1648,10 @@ class EmgWaveformMonitor(QWidget):
             )
         else:
             self.scale_label.setText(f"{view_tag}自动 · {self.current_unit}")
+        if self.header_title_label is not None:
+            self.header_title_label.setToolTip(
+                f"{self.scale_label.text()} · {self.sample_label.text()}"
+            )
 
     def _ordered_indices(self) -> np.ndarray:
         return self.model.ordered_indices()
@@ -1486,6 +1682,10 @@ class EmgWaveformMonitor(QWidget):
         plot_y0 = float(_TOP_PAD_PX)
         plot_h = float(max(32, height - _TOP_PAD_PX - _BOTTOM_AXIS_PX))
         return plot_x0, plot_y0, plot_w, plot_h
+
+    @staticmethod
+    def _channel_row_height(inner_h: float, channel_count: int) -> float:
+        return float(inner_h) / max(1, int(channel_count))
 
     def _channel_y_bounds(
         self,
@@ -2134,11 +2334,12 @@ class EmgWaveformMonitor(QWidget):
         muted_color: QColor,
     ) -> None:
         show_bounds = row_count == 1 or (is_compare_multi and row_height >= 56)
-        half_height = max(2.0, row_height * (0.42 if row_count == 1 else 0.39))
+        half_height = max(1.0, row_height * (0.42 if row_count == 1 else 0.39))
         chip_w = min(38.0, max(26.0, plot_x0 - 46.0)) if (show_bounds and plot_x0 >= 76.0) else (
             max(24.0, plot_x0 - 8.0)
         )
-        chip_h = 22.0 if row_count == 1 else min(max(13.0, row_height - 3.0), 20.0)
+        v_pad = 1.0 if row_height < 12.0 else (2.0 if row_height < 15.0 else 3.0)
+        chip_h = 22.0 if row_count == 1 else min(max(6.0, row_height - v_pad), 20.0)
         chip_y = (
             center - chip_h / 2.0
             if (not show_bounds or plot_x0 >= 76.0)
@@ -2156,15 +2357,21 @@ class EmgWaveformMonitor(QWidget):
         )
         if is_compare_multi:
             chip_fill.setAlpha(32)
+        radius = 3.0 if chip_h < 13.0 else 5.0
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
         painter.setPen(_pen(chip_border, 1))
         painter.setBrush(chip_fill)
-        painter.drawRoundedRect(chip_rect, 5, 5)
+        painter.drawRoundedRect(chip_rect, radius, radius)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         painter.setBrush(Qt.BrushStyle.NoBrush)
         chip_pen = trace_color if is_compare_multi else (accent_color if is_active else text_color)
         painter.setPen(chip_pen)
+        saved_font = painter.font()
+        if row_count > 1 and row_height < 15.0:
+            pt = 6 if row_height < 11.0 else (7 if row_height < 13.0 else 8)
+            painter.setFont(self._renderer.text_font(pt))
         painter.drawText(chip_rect, Qt.AlignmentFlag.AlignCenter, f"CH{channel + 1:02d}")
+        painter.setFont(saved_font)
         if show_bounds:
             self._draw_y_ticks(
                 painter,
@@ -2429,10 +2636,11 @@ class _WaveformCanvas(QWidget):
             return in_gutter, channels[0]
         if self.monitor.compare_layout == "overlay" and len(channels) > 1:
             return in_gutter, None
-        row = int((y - inner_y0) / max(1.0, inner_h / len(channels)))
-        if 0 <= row < len(channels):
-            return in_gutter, channels[row]
-        return False, None
+        row_h = self.monitor._channel_row_height(inner_h, len(channels))
+        if row_h <= 0.0:
+            return False, None
+        row = min(len(channels) - 1, max(0, int((y - inner_y0) / row_h)))
+        return in_gutter, channels[row]
 
     def _cursor_frac(self, x: float) -> float:
         plot_x0, _plot_y0, plot_w, _plot_h = self.monitor._plot_geometry(

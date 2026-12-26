@@ -10,7 +10,7 @@ from typing import Any
 
 import numpy as np
 import pytest
-from PySide6.QtCore import QEvent, QTimer
+from PySide6.QtCore import QCoreApplication, QEvent, QTimer
 from PySide6.QtWidgets import QApplication, QMessageBox
 
 from emg_client.cloud.auth_client import AuthClient
@@ -120,6 +120,7 @@ def _make_window(tmp_path: Path, **kwargs: Any) -> EmgMainWindow:
 def _close_window(win: EmgMainWindow) -> None:
     win.close()
     win.deleteLater()
+    QCoreApplication.sendPostedEvents(win, QEvent.Type.DeferredDelete)
     _qapp().processEvents()
 
 

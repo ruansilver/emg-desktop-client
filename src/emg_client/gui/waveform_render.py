@@ -257,6 +257,9 @@ class WaveformRenderer:
         fill = 46 if single_channel else 36
         return color, fill, None, Qt.PenStyle.SolidLine
 
+    def _row_height(self, inner_h: float, channel_count: int) -> float:
+        return self.monitor._channel_row_height(inner_h, channel_count)
+
     def _render(self, target, width, height, view, dpr) -> None:
         m, c = self.monitor, self.colors
         x, y, w, h = m._plot_geometry(width, height)
@@ -320,59 +323,70 @@ class WaveformRenderer:
                     bg.setRenderHint(QPainter.RenderHint.Antialiasing, False)
                     m._draw_y_axis_header(labels, x, y, c["text"], c["muted"])
                 inner_y, inner_h = y + 3, max(24., h - 6)
+                channel_clip = QRectF(0, inner_y, width, inner_h)
                 if compare and m._compare_layout == "overlay":
                     self._overlay(guides, trace, labels, x, w, inner_y, inner_h,
                                   active_envs, channels, bounds, static_dirty)
                 else:
-                    row_h = max(12., inner_h / len(channels))
+                    row_h = self._row_height(inner_h, len(channels))
                     single_ch = len(channels) == 1
-                    for i, ch in enumerate(channels):
-                        top = inner_y + i * row_h
-                        bottom, center = top + row_h, top + row_h/2
-                        half = max(2., row_h * (.42 if single_ch else .39))
-                        lo, hi, mid, sym = bounds[ch]
-                        gutter_color = m._channel_trace_color(ch, compare, c["signal"])
-                        if static_dirty:
-                            if not cached and m._hovered_channel == ch and len(channels) > 1:
-                                hover = QColor(c["accent_soft"])
-                                hover.setAlpha(145)
-                                bg.fillRect(QRectF(x+2, top, max(1., w-4), row_h), hover)
-                            elif not cached and i % 2 == 1 and len(channels) > 1:
-                                bg.fillRect(QRectF(x+2, top, max(1., w-4), row_h), c["surface"])
-                            self._guides(guides, x, w, center, half, lo, hi, mid, sym,
-                                         single_ch or (compare and row_h >= 54),
-                                         single_ch, single_ch or compare)
-                            if i < len(channels)-1:
-                                # The next alternating fill may cover this fractional edge,
-                                # as in the original per-row painter order.
-                                bg.setPen(QPen(c["border_subtle"], 1))
-                                bg.drawLine(QPointF(4, bottom), QPointF(x+w-2, bottom))
-                            if cached:
+                    clipped = list(dict.fromkeys(
+                        p for p in (bg, guides, labels, trace) if p is not None
+                    ))
+                    for p in clipped:
+                        p.save()
+                        p.setClipRect(channel_clip, Qt.ClipOperation.IntersectClip)
+                    try:
+                        for i, ch in enumerate(channels):
+                            top = inner_y + i * row_h
+                            bottom, center = top + row_h, top + row_h/2
+                            half = max(1., row_h * (.42 if single_ch else .39))
+                            lo, hi, mid, sym = bounds[ch]
+                            gutter_color = m._channel_trace_color(ch, compare, c["signal"])
+                            if static_dirty:
+                                if not cached and m._hovered_channel == ch and len(channels) > 1:
+                                    hover = QColor(c["accent_soft"])
+                                    hover.setAlpha(145)
+                                    bg.fillRect(QRectF(x+2, top, max(1., w-4), row_h), hover)
+                                elif not cached and i % 2 == 1 and len(channels) > 1:
+                                    bg.fillRect(QRectF(x+2, top, max(1., w-4), row_h), c["surface"])
+                                self._guides(guides, x, w, center, half, lo, hi, mid, sym,
+                                             single_ch or (compare and row_h >= 54),
+                                             single_ch, single_ch or compare)
+                                if i < len(channels)-1:
+                                    # The next alternating fill may cover this fractional edge,
+                                    # as in the original per-row painter order.
+                                    bg.setPen(QPen(c["border_subtle"], 1))
+                                    bg.drawLine(QPointF(4, bottom), QPointF(x+w-2, bottom))
+                                if cached:
+                                    self._gutter(labels, x, top, bottom, center, len(channels),
+                                                 row_h, ch, False, compare, lo, hi, gutter_color)
+                            smooth = single_ch or (compare and row_h >= 40)
+                            for layer_name, env in active_envs:
+                                m._draw_time_layer_markers(
+                                    trace, x, w, top, bottom, env, c["warning"],
+                                )
+                                color, fill_alpha, pen_w, pen_style = self._layer_style(
+                                    layer_name,
+                                    ch,
+                                    multi_layer=multi_layer,
+                                    compare=compare,
+                                    single_channel=single_ch,
+                                )
+                                m._draw_time_layer_trace(
+                                    trace, x, w, env, ch, center, half, lo, hi, color,
+                                    smooth=smooth,
+                                    fill_alpha=fill_alpha,
+                                    pen_width=pen_w,
+                                    pen_style=pen_style,
+                                )
+                            if not cached:
                                 self._gutter(labels, x, top, bottom, center, len(channels),
-                                             row_h, ch, False, compare, lo, hi, gutter_color)
-                        smooth = single_ch or (compare and row_h >= 40)
-                        for layer_name, env in active_envs:
-                            m._draw_time_layer_markers(
-                                trace, x, w, top, bottom, env, c["warning"],
-                            )
-                            color, fill_alpha, pen_w, pen_style = self._layer_style(
-                                layer_name,
-                                ch,
-                                multi_layer=multi_layer,
-                                compare=compare,
-                                single_channel=single_ch,
-                            )
-                            m._draw_time_layer_trace(
-                                trace, x, w, env, ch, center, half, lo, hi, color,
-                                smooth=smooth,
-                                fill_alpha=fill_alpha,
-                                pen_width=pen_w,
-                                pen_style=pen_style,
-                            )
-                        if not cached:
-                            self._gutter(labels, x, top, bottom, center, len(channels),
-                                         row_h, ch, m._hovered_channel == ch,
-                                         compare, lo, hi, gutter_color)
+                                             row_h, ch, m._hovered_channel == ch,
+                                             compare, lo, hi, gutter_color)
+                    finally:
+                        for p in clipped:
+                            p.restore()
                 if static_dirty:
                     m._draw_time_axis(labels, x, y+h, w, m._visible_count(),
                                       c["muted"], c["text"])
@@ -390,13 +404,17 @@ class WaveformRenderer:
             p = self._painter(frame)
             p.drawPixmap(0, 0, self._layers["background"])
             if len(channels) > 1 and m._compare_layout != "overlay" and finite:
-                row_h = max(12., max(24., h-6) / len(channels))
+                inner_y, inner_h = y + 3, max(24., h - 6)
+                row_h = self._row_height(inner_h, len(channels))
+                p.save()
+                p.setClipRect(QRectF(0, inner_y, width, inner_h), Qt.ClipOperation.IntersectClip)
                 for i in range(1, len(channels), 2):
-                    p.fillRect(QRectF(x+2, y+3+i*row_h, max(1., w-4), row_h), c["surface"])
+                    p.fillRect(QRectF(x+2, inner_y+i*row_h, max(1., w-4), row_h), c["surface"])
                     if i < len(channels)-1:
                         p.setPen(QPen(c["border_subtle"], 1))
-                        bottom = y+3+(i+1)*row_h
+                        bottom = inner_y+(i+1)*row_h
                         p.drawLine(QPointF(4, bottom), QPointF(x+w-2, bottom))
+                p.restore()
             for name in ("guides", "trace", "labels"):
                 p.drawPixmap(0, 0, self._layers[name])
             p.end()
@@ -547,9 +565,13 @@ class WaveformRenderer:
                     del self._layers[name]
             self._hover_key = key
         _, y, _, h = m._plot_geometry(width, height)
-        row_h = max(12., max(24., h-6) / len(channels))
-        top = y + 3 + channels.index(ch)*row_h
-        first, last = math.floor(top*dpr), math.ceil((top+row_h)*dpr)
+        inner_y, inner_h = y + 3, max(24., h - 6)
+        row_h = self._row_height(inner_h, len(channels))
+        top = inner_y + channels.index(ch)*row_h
+        min_px = math.floor(inner_y * dpr)
+        max_px = math.ceil((inner_y + inner_h) * dpr)
+        first = max(min_px, math.floor(top * dpr))
+        last = min(max_px, math.ceil((top + row_h) * dpr))
         if not 0 <= first < last <= self._layers["frame"].height():
             self._draw_hover(p, width, height)
             return
@@ -581,10 +603,12 @@ class WaveformRenderer:
         ch = m._hovered_channel
         p.setFont(self.font)
         if ch in channels and len(channels) > 1 and m._compare_layout != "overlay":
-            row_h = max(12., max(24., h-6) / len(channels))
-            top = y + 3 + channels.index(ch)*row_h
+            inner_y, inner_h = y + 3, max(24., h - 6)
+            row_h = self._row_height(inner_h, len(channels))
+            top = inner_y + channels.index(ch)*row_h
+            clip_rect = QRectF(0, top, width, row_h).intersected(QRectF(0, inner_y, width, inner_h))
             p.save()
-            p.setClipRect(QRectF(0, top, width, row_h))
+            p.setClipRect(clip_rect, Qt.ClipOperation.IntersectClip)
             p.drawPixmap(0, 0, self._layers["background"])
             color = QColor(c["accent_soft"])
             color.setAlpha(145)

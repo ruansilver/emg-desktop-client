@@ -128,6 +128,15 @@ def _stylesheet(tokens: dict[str, str]) -> str:
         color: {tokens['muted']};
         font-size: 12px;
     }}
+    QLabel[role="caption"][tone="warning"] {{
+        color: {tokens['warning']};
+    }}
+    QLabel[role="caption"][tone="danger"] {{
+        color: {tokens['danger']};
+    }}
+    QLabel[role="caption"][tone="positive"] {{
+        color: {tokens['positive']};
+    }}
     QLabel[role="danger"] {{
         color: {tokens['danger']};
     }}
@@ -158,13 +167,32 @@ def _stylesheet(tokens: dict[str, str]) -> str:
         font-weight: 600;
     }}
     QLabel[role="metric"] {{
-        padding: 3px 10px;
-        border-radius: 11px;
+        min-height: 18px;
+        padding: 2px 9px;
+        border-radius: 10px;
         background: {tokens['surface_subtle']};
         border: 1px solid {tokens['border_subtle']};
         color: {tokens['text']};
         font-size: 12px;
         font-weight: 500;
+    }}
+    QFrame[role="metric"] {{
+        min-height: 22px;
+        padding: 0px;
+        border-radius: 10px;
+        background: {tokens['surface_subtle']};
+        border: 1px solid {tokens['border_subtle']};
+    }}
+    QFrame[role="metric"] QLabel {{
+        background: transparent;
+        border: 0;
+        color: {tokens['text']};
+        font-size: 12px;
+        font-weight: 500;
+    }}
+    QLabel[role="metric"][clickable="true"]:hover,
+    QFrame[role="metric"][clickable="true"]:hover {{
+        border-color: {tokens['accent']};
     }}
     QFrame[role="banner"] {{
         background: {tokens['surface']};
@@ -254,6 +282,20 @@ def _stylesheet(tokens: dict[str, str]) -> str:
         border-color: {tokens['accent']};
         color: {tokens['accent']};
     }}
+    QPushButton[role="tinyGhost"] {{
+        background: transparent;
+        border: 1px solid {tokens['border_subtle']};
+        border-radius: 7px;
+        min-height: 20px;
+        padding: 1px 7px;
+        font-size: 11px;
+        color: {tokens['muted']};
+    }}
+    QPushButton[role="tinyGhost"]:hover {{
+        background: {tokens['surface_subtle']};
+        border-color: {tokens['border']};
+        color: {tokens['text']};
+    }}
     QPushButton[role="chipToggle"] {{
         background: transparent;
         border: 1px solid {tokens['border_subtle']};
@@ -326,6 +368,11 @@ def _stylesheet(tokens: dict[str, str]) -> str:
         padding: 3px 9px;
         selection-background-color: {tokens['selected']};
         selection-color: {tokens['text']};
+    }}
+    QComboBox[role="compactCombo"] {{
+        min-height: 24px;
+        padding: 1px 8px;
+        font-size: 12px;
     }}
     QSpinBox, QDoubleSpinBox {{
         padding: 2px 29px 2px 9px;
@@ -480,10 +527,16 @@ def _stylesheet(tokens: dict[str, str]) -> str:
     """
     for tone in ("positive", "warning", "danger", "mock", "accent"):
         bg_key = "accent_soft" if tone == "accent" else f"{tone}_bg"
+        border_key = tone if tone in ("warning", "danger") else bg_key
         rules += (
             f'QLabel[role="metric"][tone="{tone}"] {{'
             f'color: {tokens[tone]}; background: {tokens[bg_key]}; '
-            f'border-color: {tokens[bg_key]}; }}\n'
+            f'border-color: {tokens[border_key]}; }}\n'
+            f'QFrame[role="metric"][tone="{tone}"] {{'
+            f'background: {tokens[bg_key]}; '
+            f'border-color: {tokens[border_key]}; }}\n'
+            f'QFrame[role="metric"][tone="{tone}"] QLabel {{'
+            f'color: {tokens[tone]}; }}\n'
         )
     return rules
 

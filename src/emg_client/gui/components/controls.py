@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 
-from PySide6.QtCore import QSignalBlocker, Qt, Signal
+from PySide6.QtCore import QPoint, QRect, QSignalBlocker, QSize, Qt, Signal
 from PySide6.QtWidgets import (
     QComboBox,
     QDoubleSpinBox,
@@ -12,6 +12,8 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QLayout,
+    QLayoutItem,
     QPushButton,
     QSizePolicy,
     QSlider,
@@ -22,6 +24,108 @@ from PySide6.QtWidgets import (
 )
 
 
+class FlowLayout(QLayout):
+    """Wrap child widgets by complete block without mid-widget splitting."""
+
+    def __init__(
+        self,
+        parent: QWidget | None = None,
+        *,
+        h_spacing: int = 6,
+        v_spacing: int = 4,
+    ) -> None:
+        super().__init__(parent)
+        self._items: list[QLayoutItem] = []
+        self._h_spacing = int(h_spacing)
+        self._v_spacing = int(v_spacing)
+        self.setContentsMargins(0, 0, 0, 0)
+
+    def addItem(self, item: QLayoutItem) -> None:  # noqa: N802
+        self._items.append(item)
+
+    def count(self) -> int:
+        return len(self._items)
+
+    def itemAt(self, index: int) -> QLayoutItem | None:  # noqa: N802
+        if 0 <= index < len(self._items):
+            return self._items[index]
+        return None
+
+    def takeAt(self, index: int) -> QLayoutItem | None:  # noqa: N802
+        if 0 <= index < len(self._items):
+            return self._items.pop(index)
+        return None
+
+    def expandingDirections(self) -> Qt.Orientation:  # noqa: N802
+        return Qt.Orientation(0)
+
+    def hasHeightForWidth(self) -> bool:  # noqa: N802
+        return True
+
+    def heightForWidth(self, width: int) -> int:  # noqa: N802
+        return self._do_layout(QRect(0, 0, width, 0), apply=False)
+
+    def setGeometry(self, rect: QRect) -> None:  # noqa: N802
+        super().setGeometry(rect)
+        self._do_layout(rect, apply=True)
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        return self.minimumSize()
+
+    def minimumSize(self) -> QSize:  # noqa: N802
+        size = QSize(0, 0)
+        for item in self._items:
+            widget = item.widget()
+            if widget is not None and widget.isHidden():
+                continue
+            size = size.expandedTo(item.minimumSize())
+        margins = self.contentsMargins()
+        size += QSize(margins.left() + margins.right(), margins.top() + margins.bottom())
+        return size
+
+    def _do_layout(self, rect: QRect, *, apply: bool) -> int:
+        margins = self.contentsMargins()
+        effective = rect.adjusted(
+            margins.left(), margins.top(), -margins.right(), -margins.bottom()
+        )
+        avail_w = max(1, effective.width())
+        rows: list[list[tuple[QLayoutItem, QSize]]] = []
+        cur_row: list[tuple[QLayoutItem, QSize]] = []
+        cur_x = 0
+
+        for item in self._items:
+            widget = item.widget()
+            if widget is not None and widget.isHidden():
+                continue
+            hint = item.sizeHint()
+            item_w = min(hint.width(), avail_w)
+            item_size = QSize(item_w, hint.height())
+            needed_x = item_w if not cur_row else cur_x + self._h_spacing + item_w
+            if cur_row and needed_x > avail_w:
+                rows.append(cur_row)
+                cur_row = [(item, item_size)]
+                cur_x = item_w
+            else:
+                cur_row.append((item, item_size))
+                cur_x = needed_x
+        if cur_row:
+            rows.append(cur_row)
+
+        y = effective.y()
+        for row_idx, row in enumerate(rows):
+            line_h = max((sz.height() for _, sz in row), default=0)
+            if apply:
+                x = effective.x()
+                for item, sz in row:
+                    y_off = (line_h - sz.height()) // 2
+                    item.setGeometry(QRect(QPoint(x, y + y_off), sz))
+                    x += sz.width() + self._h_spacing
+            y += line_h
+            if row_idx < len(rows) - 1:
+                y += self._v_spacing
+        return (y - rect.y()) + margins.bottom()
+
+
 class StatusPill(QLabel):
     clicked = Signal()
 
@@ -30,6 +134,7 @@ class StatusPill(QLabel):
         self._clickable = False
         self.setProperty("role", "metric")
         self.setProperty("tone", tone)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.setSizePolicy(QSizePolicy.Policy.Maximum, QSizePolicy.Policy.Fixed)
 
     def set_clickable(self, clickable: bool = True, tooltip: str = "") -> None:
@@ -38,6 +143,12 @@ class StatusPill(QLabel):
             self.setCursor(Qt.CursorShape.PointingHandCursor)
         else:
             self.unsetCursor()
+        if self.property("clickable") != self._clickable:
+            self.setProperty("clickable", self._clickable)
+            self.style().unpolish(self)
+            self.style().polish(self)
+            self.ensurePolished()
+            self.updateGeometry()
         if tooltip:
             self.setToolTip(tooltip)
 
@@ -58,7 +169,9 @@ class StatusPill(QLabel):
             self.setProperty("tone", tone)
             self.style().unpolish(self)
             self.style().polish(self)
-            self.update()
+        self.ensurePolished()
+        self.updateGeometry()
+        self.update()
 
 
 class MetricBadge(StatusPill):
@@ -322,6 +435,7 @@ __all__ = [
     "ActionBanner",
     "CollapsibleSectionCard",
     "DeviceSelectorRow",
+    "FlowLayout",
     "KeyValueGrid",
     "LabeledSliderSpin",
     "MetricBadge",
