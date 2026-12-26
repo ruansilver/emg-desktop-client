@@ -581,6 +581,28 @@ def test_controller_freezes_one_capture_configuration_for_all_start_commands(gui
     assert all(message["config"] == stored for _, _, message in sent)
 
 
+def test_stop_hint_requires_current_session_backfill_event(gui_controller):
+    from emg_client.contracts.ipc import StatusEvent
+
+    controller, _ = gui_controller
+    controller.stop_session()
+    label = controller.window.live_phase_label
+
+    def stopping(session_id, state):
+        controller.handle_status(StatusEvent(
+            E.SESSION_STOPPING, R.P3_VISION, 1, correlation_id="2",
+            payload={"session_id": session_id, "stop_state": state},
+        ))
+
+    stopping("current", "draining")
+    assert label.text() == "正在结束采集，请稍候…"
+    stopping("previous", "backfilling")
+    assert label.text() == "正在结束采集，请稍候…"
+    stopping("current", "backfilling")
+    assert "已保存视频的每一帧" in label.text()
+    assert controller._pending["2"] == C.STOP_SESSION
+
+
 def test_controller_keeps_stop_pending_until_identity_checked_producers_and_storage_finish(
     gui_controller,
 ):

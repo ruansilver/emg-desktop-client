@@ -1882,7 +1882,10 @@ class WorkbenchController(QObject):
 
         if event == Event.SESSION_STOPPING and request == Command.STOP_SESSION:
             if payload.get("session_id") == self._session.get("session_id"):
-                self.window.live_phase_label.setText("正在保存录像并补全手部数据…")
+                backfilling = role == Role.P3_VISION and payload.get("stop_state") == "backfilling"
+                self.window.live_phase_label.setText(
+                    "正在重新识别已保存视频的每一帧…" if backfilling else "正在结束采集，请稍候…"
+                )
             return
 
         if role == Role.P2_EMG and event == Event.SCAN_PROGRESS:

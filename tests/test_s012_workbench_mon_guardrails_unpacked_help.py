@@ -1182,16 +1182,17 @@ def test_four_panel_500ms_hover_help_and_dynamic_priority(tmp_path: Path) -> Non
 
     # 4) All four panels cover key parameters with 1.2.1 accurate copy
     notch_help = proc.hover_help.resolve_text(proc.notch)
-    assert "1.0 s" in notch_help and "Hz" in notch_help
+    assert "陷波已关闭" in notch_help and "单频或梳状陷波" in notch_help
+    assert "预热 1 秒（默认）" in notch_help and "短试次" in notch_help
     norm_help = proc.hover_help.resolve_text(proc.normalize)
-    assert "无量纲" in norm_help and "dimensionless" in norm_help
+    assert "没有单位" in norm_help and "原始信号仍以 µV 保存" in norm_help
 
     proc.set_locked(True)
     assert proc.hover_help.resolve_text(proc.bandpass) == proc._dynamic_bandpass_help()
     assert "已锁定" in proc.hover_help.resolve_text(proc.bandpass)
 
     motion_help = motion.hover_help.resolve_text(motion.controls["finger_motion_on"])
-    assert "停稳" in motion_help and "开始" in motion_help and "m/s" in motion_help
+    assert "调低" in motion_help and "轻微抖动" in motion_help and "m/s" in motion_help
     assert "events_timing.csv" not in motion_help and "events.csv" not in motion_help
     motion.controls["finger_motion_off"].setValue(motion.controls["finger_motion_on"].value())
     assert "必须严格小于" in motion.hover_help.resolve_text(motion.controls["finger_motion_on"])

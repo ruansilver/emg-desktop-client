@@ -94,13 +94,13 @@ class MotionTuningPanel(CollapsibleSectionCard):
             self._advanced_form.addRow(title, control)
         self.advanced_section.body_layout.addLayout(self._advanced_form)
 
-        note = QLabel(
-            "采集中点击“应用参数”即时生效并重置未完成窗口（已确认动作保留）；"
-            "若动作开始后到窗口截止仍未停稳，截断记录仅留审计旁表（events_timing.csv），不混入普通训练主表（events.csv）。"
+        self.event_hint = QLabel(
+            "离散试次的完整动作写入 events.csv。events_timing.csv 记录试次时间，"
+            "也保留到时仍未停稳的截断记录。"
         )
-        note.setProperty("role", "caption")
-        note.setWordWrap(True)
-        self.advanced_section.body_layout.addWidget(note)
+        self.event_hint.setProperty("role", "caption")
+        self.event_hint.setWordWrap(True)
+        self.advanced_section.body_layout.addWidget(self.event_hint)
         self.body_layout.addWidget(self.advanced_section)
 
         self.apply_button = QPushButton("应用参数")
@@ -112,7 +112,10 @@ class MotionTuningPanel(CollapsibleSectionCard):
         buttons.addWidget(self.save_button, 1)
         self.body_layout.addLayout(buttons)
 
-        self.status = QLabel("修改后点击应用；保存默认值不影响正在运行的阈值。")
+        self.status = QLabel(
+            "采集中点击“应用参数”会重置未完成的检测，保留已确认动作。"
+            "保存默认值不影响本场设置。"
+        )
         self.status.setProperty("role", "caption")
         self.status.setWordWrap(True)
         self.body_layout.addWidget(self.status)
@@ -126,89 +129,41 @@ class MotionTuningPanel(CollapsibleSectionCard):
         self._sync_mode_rows()
 
     def _register_hover_help(self) -> None:
-        truncation_note = (
-            "若动作开始后至窗口截止仍未停稳，将记为截断试次（timeout_truncated），"
-            "仅保留在审计旁表 events_timing.csv，不会进入普通训练主表 events.csv（DEC-028）。"
-        )
-        primary_help = {
-            "finger_motion_on": (
-                "手指/手腕相对运动开始阈值（m/s）。调低更灵敏但易受抖动误触发，"
-                f"调高可防微动但会推迟起点判定。{truncation_note}",
-                lambda: self._dynamic_threshold_help(
-                    "finger_motion_on", "finger_motion_off", "m/s"
-                ),
-            ),
-            "finger_motion_off": (
-                "手指/手腕运动停稳结束阈值（m/s），须严格低于开始阈值以形成滞回、"
-                f"防止动作中误判结束。{truncation_note}",
-                lambda: self._dynamic_threshold_help(
-                    "finger_motion_on", "finger_motion_off", "m/s"
-                ),
-            ),
-            "image_motion_on": (
-                "整手平移开始阈值（图像/s）。调低提升启动灵敏度，"
-                f"调高抑制小幅晃动误触发。{truncation_note}",
-                lambda: self._dynamic_threshold_help(
-                    "image_motion_on", "image_motion_off", "图像/s"
-                ),
-            ),
-            "image_motion_off": (
-                f"整手平移停稳结束阈值（图像/s），须严格低于整手开始阈值。{truncation_note}",
-                lambda: self._dynamic_threshold_help(
-                    "image_motion_on", "image_motion_off", "图像/s"
-                ),
-            ),
-        }
-        for key, (text, dyn) in primary_help.items():
-            self.hover_help.register(
-                self.controls[key], text, dyn, form=self._primary_form,
-            )
+        for prefix, unit in (("finger", "m/s"), ("image", "图像/s")):
+            for edge, text in (
+                ("on", "调低后更容易检测到动作，也更容易把轻微抖动算作动作。"),
+                ("off", "停稳阈值要低于开始阈值。调得越低，越难判定动作已经停止。"),
+            ):
+                self.hover_help.register(
+                    self.controls[f"{prefix}_motion_{edge}"],
+                    f"{text}单位为 {unit}。",
+                    lambda prefix=prefix: self._threshold_error(prefix),
+                    form=self._primary_form,
+                )
 
         advanced_help = {
             "min_motion_duration_ms": (
-                "速度持续超过开始阈值的最短确认时长（ms）。调大可滤除瞬时毛刺但会增加动作起点检出滞后。",
-                self._dynamic_mode_help,
+                "平滑速度要连续达到开始阈值这么久。期间的净位移除以用时也要达到阈值，"
+                "才确认动作开始。"
             ),
             "min_still_duration_ms": (
-                "速度持续低于停稳阈值的最短确认时长（ms）。调大避免短暂减速误判完成，但过大可能导致窗口截止仍未停稳而被截断仅留审计旁表。",
-                self._dynamic_mode_help,
+                "原始速度和平滑速度都不超过停稳阈值并持续这段时间，才确认动作结束。"
             ),
-            "motion_ema_tau_s": (
-                "速度指数移动平均平滑时间常数（s）。值越大速度曲线越平滑抗噪，但启停边界滞后也越明显。",
-                self._dynamic_mode_help,
-            ),
-            "max_tracking_gap_ms": (
-                "手部短暂遮挡或丢失跟踪的最大容忍间隔（ms）。超过此间隔即判定跟踪中断并重置当前动作检测。",
-                self._dynamic_mode_help,
-            ),
-            "finger_z_weight": (
-                "手指/手腕模式中沿相机深度（Z 轴）位移变化的速度权重。调低可抑制单目深度估计抖动。",
-                self._dynamic_mode_help,
-            ),
-            "image_z_weight": (
-                "整手平移模式中手部画面尺度变化的速度权重。调低可减少前后微移带来的速度波动。",
-                self._dynamic_mode_help,
-            ),
+            "motion_ema_tau_s": "时间越长，速度曲线越平滑，动作开始和结束也可能更晚被识别。",
+            "max_tracking_gap_ms": "跟丢手部超过这段时间后，重新检测动作。",
+            "finger_z_weight": "调低可减小深度抖动的影响。",
+            "image_z_weight": "调低可减小手在画面中变大或变小对测速的影响。",
         }
-        for key, (text, dyn) in advanced_help.items():
-            self.hover_help.register(
-                self.controls[key], text, dyn, form=self._advanced_form,
-            )
+        for key, text in advanced_help.items():
+            self.hover_help.register(self.controls[key], text, form=self._advanced_form)
 
-    def _dynamic_mode_help(self) -> str:
-        is_whole = self.mode.currentData() == "whole_hand"
-        mode = "整手平移（图像/s）" if is_whole else "手指／手腕（m/s）"
-        return f"当前检测方式：{mode}；修改后须点击“应用参数”才会在运行期生效。"
-
-    def _dynamic_threshold_help(self, on_key: str, off_key: str, unit: str) -> str:
-        on_val = self.controls[on_key].value()
-        off_val = self.controls[off_key].value()
-        if off_val >= on_val:
-            return (
-                f"无效滞回：停稳阈值（{off_val:.3f} {unit}）"
-                f"必须严格小于开始阈值（{on_val:.3f} {unit}）。"
-            )
-        return f"当前滞回区间：停稳 {off_val:.3f} < 开始 {on_val:.3f} {unit}。"
+    def _threshold_error(self, prefix: str) -> str:
+        on = self.controls[f"{prefix}_motion_on"]
+        off = self.controls[f"{prefix}_motion_off"]
+        if off.value() < on.value():
+            return ""
+        mode = "整手平移" if prefix == "image" else "手指／手腕动作"
+        return f"{mode}的停稳阈值（{off.text()}）必须严格小于开始阈值（{on.text()}）。"
 
     def _make_spin(
         self,
@@ -253,13 +208,14 @@ class MotionTuningPanel(CollapsibleSectionCard):
         self._edited()
 
     def _edited(self) -> None:
-        self.status.setText("草稿已修改（未应用）；点击“应用参数”即时更新。")
+        self.status.setText("修改尚未应用。点击“应用参数”后，未完成的检测将重置。")
 
     def _submit(self, signal: Signal) -> None:
         try:
             values = self.values()
-        except (ValueError, TypeError) as exc:
-            self.status.setText(f"参数无效：{exc}")
+        except (ValueError, TypeError):
+            reason = self._threshold_error("finger") or self._threshold_error("image")
+            self.status.setText("参数无效。" + (reason or "请检查动作检测设置。"))
             return
         signal.emit(values)
 

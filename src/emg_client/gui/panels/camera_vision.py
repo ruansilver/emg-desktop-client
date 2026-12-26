@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtCore import Qt, Signal
-from PySide6.QtWidgets import QCheckBox, QFormLayout, QPushButton
+from PySide6.QtWidgets import QCheckBox, QFormLayout, QLabel, QPushButton
 
 from emg_client.config.models import (
     MAX_VISION_TARGET_FPS,
@@ -61,12 +61,12 @@ class CameraVisionPanel(CollapsibleSectionCard):
             config.accelerator_preference,
         )
         self.workers = LabeledSliderSpin(
-            "离线补算推理 Worker 数", 1, max(16, config.mediapipe_workers), config.mediapipe_workers
+            "离线补算进程数", 1, max(16, config.mediapipe_workers), config.mediapipe_workers
         )
-        self.record = QCheckBox("保存本地原始视频（开启才分配 192 MiB 缓冲）")
+        self.record = QCheckBox("保存本地原始视频")
         self.record.setChecked(config.record_raw_video)
-        self.backfill = QCheckBox("采集后全帧离线补算（默认关闭）")
-        self.backfill.setChecked(config.offline_full_frame_backfill)
+        self.backfill = QCheckBox("停止采集后离线补算全部帧")
+        self.backfill.setChecked(config.record_raw_video and config.offline_full_frame_backfill)
         self._select_devices()
         self.backfill.setEnabled(self.record.isChecked())
 
@@ -82,6 +82,11 @@ class CameraVisionPanel(CollapsibleSectionCard):
         self.body_layout.addLayout(common_form)
         self.body_layout.addWidget(self.fps)
         self.body_layout.addWidget(self.record)
+        self.record_hint = QLabel()
+        self.record_hint.setProperty("role", "caption")
+        self.record_hint.setWordWrap(True)
+        self.body_layout.addWidget(self.record_hint)
+        self._refresh_record_hint()
 
         self.advanced_section = CollapsibleSectionCard(
             "高级视觉与补算设置", expanded=False, subtle=True
@@ -91,7 +96,7 @@ class CameraVisionPanel(CollapsibleSectionCard):
         self._adv_form.setSpacing(8)
         self._adv_form.addRow("加速策略", self.accelerator)
         self.advanced_section.body_layout.addLayout(self._adv_form)
-        for control in (self.mjpeg, self.workers, self.backfill):
+        for control in (self.mjpeg, self.backfill, self.workers):
             self.advanced_section.body_layout.addWidget(control)
         self.body_layout.addWidget(self.advanced_section)
 
@@ -108,63 +113,77 @@ class CameraVisionPanel(CollapsibleSectionCard):
 
     def _register_hover_help(self) -> None:
         self.hover_help.register(
+            self.fps, "实际帧率请看预览。", self._dynamic_fps_help,
+        )
+        self.hover_help.register(
             self.mjpeg,
-            "在高分辨率摄像头采集时优先请求 MJPEG 压缩流，"
-            "可显著降低 USB 带宽占用并稳住 30 FPS 实时采集。",
+            "优先使用 MJPEG，减少摄像头传输量。实际帧率请看预览。",
             self._dynamic_lock_help,
         )
         self.hover_help.register(
             self.accelerator,
-            "MediaPipe 手部关键点推理加速策略（自动 / 仅 CPU / 优先 GPU）。"
-            "日常 30 FPS 实时推理在主流桌面 CPU 上即可稳定跟上。",
+            "选择实时识别手部动作时优先使用的处理器。",
             self._dynamic_lock_help,
             form=self._adv_form,
         )
         self.hover_help.register(
             self.workers,
-            "仅用于采集结束后的离线全帧补算进程池，不影响日常 30 FPS 实时推理路径。"
-            "未启用离线补算时不会常驻额外推理进程。",
+            "只影响停止采集后的补算。",
             self._dynamic_workers_help,
         )
         self.hover_help.register(
             self.record,
-            "将原始摄像头视频保存至本地 videos/ 目录（不会打入实验 ZIP）。"
-            "日常实时 MediaPipe 解算已足够，默认关闭；"
-            "仅开启本选项时才懒分配 192 MiB 视频帧缓冲（DEC-022）。",
+            "视频单独保存在本机，不包含在实验压缩包中。",
             self._dynamic_record_help,
         )
         self.hover_help.register(
             self.backfill,
-            "仅在实时推理算力不足掉帧且已保存本地原始视频时，停采后离线补算漏检帧。"
-            "日常 30 FPS 实时推理已足够，默认关闭（DEC-022）。",
+            "开启后，停止采集时会重新识别已保存视频的每一帧，保存实验需要更长时间。",
             self._dynamic_backfill_help,
         )
 
     def _dynamic_lock_help(self) -> str:
-        if self._locked:
-            return "采集进行中或正在预加载摄像头，视觉参数已锁定。"
-        return ""
+        return "视觉参数已锁定。请在预览加载完成或采集结束后修改。" if self._locked else ""
+
+    def _dynamic_fps_help(self) -> str:
+        return self._dynamic_lock_help() or (
+            f"目标帧率设为 {self.fps.value()} FPS。实际帧率请看预览。"
+        )
 
     def _dynamic_record_help(self) -> str:
         if self._locked:
-            return "采集进行中已锁定原始视频录制开关。"
-        if self.record.isChecked():
-            return "已开启保存本地原始视频，采集时将按需分配 192 MiB 视频缓冲并写盘。"
-        return "当前关闭，零视频缓冲占用（不分配 192 MiB）。"
+            return self._dynamic_lock_help()
+        budget = self.config.recording_buffer_bytes / (1024 * 1024)
+        prefix = "" if self.record.isChecked() else "未开启视频录制。勾选后，"
+        return (
+            f"{prefix}视频将单独保存在本机，不包含在实验压缩包中。"
+            f"录制缓冲预算为 {budget:g} MiB。"
+        )
 
     def _dynamic_workers_help(self) -> str:
         if self._locked:
-            return "采集进行中已锁定离线补算 Worker 数。"
-        if not (self.record.isChecked() and self.backfill.isChecked()):
-            return "离线全帧补算当前关闭，本参数仅在启用离线补算池时生效。"
-        return f"停采后将使用 {int(self.workers.value())} 个离线补算 Worker 补全漏检帧。"
+            return self._dynamic_lock_help()
+        if not self.backfill.isChecked():
+            return "离线补算未开启。进程数只影响停止采集后的补算。"
+        return f"设为 {self.workers.value()} 个进程，只影响停止采集后的补算。"
 
     def _dynamic_backfill_help(self) -> str:
         if self._locked:
-            return "采集进行中已锁定离线补算开关。"
+            return self._dynamic_lock_help()
         if not self.record.isChecked():
-            return "未勾选“保存本地原始视频”，离线全帧补算当前不可用。"
+            return "先勾选“保存本地原始视频”，才能开启离线补算。"
+        if self.backfill.isChecked():
+            return "停止采集后，重新识别已保存视频的每一帧。保存实验需要更长时间。"
         return ""
+
+    def _refresh_record_hint(self) -> None:
+        if not self.record.isChecked():
+            text = "未开启视频录制，无法离线补算。"
+        elif self.backfill.isChecked():
+            text = "视频单独保存在本机。停采后会补算每一帧，保存实验需要更长时间。"
+        else:
+            text = "视频单独保存在本机，不包含在实验压缩包中。离线补算未开启。"
+        self.record_hint.setText(text)
 
     def set_devices(self, devices: list[CameraDeviceInfo]) -> None:
         self._devices = devices
@@ -250,6 +269,7 @@ class CameraVisionPanel(CollapsibleSectionCard):
             self.backfill.blockSignals(False)
         cfg.offline_full_frame_backfill = cfg.record_raw_video and self.backfill.isChecked()
         self.backfill.setEnabled(cfg.record_raw_video)
+        self._refresh_record_hint()
         self.changed.emit()
 
     def set_locked(self, locked: bool) -> None:

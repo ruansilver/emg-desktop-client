@@ -41,6 +41,8 @@ from emg_client.vision.discrete_gesture import (
     GestureLabelCatalog,
 )
 
+_END_ON_DISCONNECT = "腕带断开后，本场结束并尝试保存已采数据。"
+
 
 def _format_mmss(total_sec: int) -> str:
     mins, secs = divmod(max(0, int(total_sec)), 60)
@@ -84,11 +86,6 @@ class CollectionTaskPanel(CollapsibleSectionCard):
             initial_mode,
         )
         self.emg_only_auto_resume = QCheckBox("断连后自动续录")
-        self.emg_only_auto_resume.setToolTip(
-            "仅在“仅采集肌电”模式可用（默认关闭，录制中锁定）。"
-            "勾选后若蓝牙断连将持久警示“数据存在断联”，重连校验同设备与同配置后留白切段续写；"
-            "连续/离散模式固定断连即安全结束并存盘。"
-        )
         self.emg_only_auto_resume.setChecked(
             bool(emg_only_auto_resume and initial_mode == "emg_only")
         )
@@ -205,8 +202,6 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         self.plan_status.setProperty("role", "caption")
         self.plan_status.setWordWrap(True)
         discrete_layout.addWidget(self.plan_status)
-        for section in (self.timing_section, self.catalog_section):
-            discrete_layout.addWidget(section)
 
         self.error = QLabel()
         self.error.setWordWrap(True)
@@ -214,18 +209,17 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         self.error.hide()
 
         self.continuous_hint = QLabel(
-            "连续采集模式持续记录 16 通道 EMG 与 21 点手部关节点，不限时手动停止；"
-            "蓝牙彻底断连时自动安全结束本场并存盘。"
+            "连续采集没有定时上限。单场超过 1 小时只能保存在本机。" + _END_ON_DISCONNECT
         )
-        self.continuous_hint.setProperty("role", "caption")
-        self.continuous_hint.setWordWrap(True)
-
-        self.emg_only_hint = QLabel(
-            "仅肌电模式不启动摄像头与视觉进程，无摄像头设备也可直接采集；"
-            "数据仅本地保存（不上传平台），容量覆盖 6 小时以内，可选勾选“断连后自动续录”。"
+        self.emg_only_hint = QLabel()
+        self.discrete_hint = QLabel(
+            "动作已开始但到时仍未停稳，只保留时间记录，不计入完整试次。" + _END_ON_DISCONNECT
         )
-        self.emg_only_hint.setProperty("role", "caption")
-        self.emg_only_hint.setWordWrap(True)
+        for hint in (self.continuous_hint, self.emg_only_hint, self.discrete_hint):
+            hint.setProperty("role", "caption")
+            hint.setWordWrap(True)
+        for section in (self.discrete_hint, self.timing_section, self.catalog_section):
+            discrete_layout.addWidget(section)
 
         self.body_layout.addWidget(self.error)
         self.body_layout.addWidget(self.continuous_hint)
@@ -552,7 +546,23 @@ class CollectionTaskPanel(CollapsibleSectionCard):
             feedback += f"。{error}"
         self.plan_status.setText(feedback)
 
+    def _sync_resume_control(self) -> None:
+        editable = self.task_fields.isEnabled()
+        self.emg_only_auto_resume.setEnabled(editable and self.current_mode == "emg_only")
+        resume = self.emg_only_auto_resume.isChecked()
+        behavior = (
+            "腕带断开后会尝试重连。确认是同一腕带且设置一致后继续本场，断开期间的波形留空。"
+            if resume else _END_ON_DISCONNECT
+        )
+        self.emg_only_hint.setText(
+            "无需摄像头。此模式不记录动作标签，数据只保存在本机。" + behavior
+        )
+        self.emg_only_auto_resume.setToolTip(
+            behavior if editable else "采集任务已锁定，暂时无法更改续录设置。"
+        )
+
     def _auto_resume_toggled(self, _checked: bool) -> None:
+        self._sync_resume_control()
         self.changed.emit()
 
     def _mode_changed(self) -> None:
@@ -567,6 +577,7 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         if not is_emg_only and self.emg_only_auto_resume.isChecked():
             with QSignalBlocker(self.emg_only_auto_resume):
                 self.emg_only_auto_resume.setChecked(False)
+        self._sync_resume_control()
         self.error.hide()
         self._show_plan_status()
         self.mode_changed.emit(mode)
@@ -600,7 +611,7 @@ class CollectionTaskPanel(CollapsibleSectionCard):
     def set_active(self, active: bool, *, pending: bool = False) -> None:
         editable = not active and not pending
         self.task_fields.setEnabled(editable)
-        self.emg_only_auto_resume.setEnabled(editable and self.current_mode == "emg_only")
+        self._sync_resume_control()
         self.discrete_section.setEnabled(editable)
         self.motion_section.setEnabled(not pending and self.current_mode != "emg_only")
         self._update_start_button()

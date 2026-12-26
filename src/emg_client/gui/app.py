@@ -662,19 +662,6 @@ class EmgMainWindow(QMainWindow):
         """Show or clear the persistent disconnect warning banner (DEC-024/026)."""
         self.disconnect_banner.set_message(text, tone="danger")
 
-    def _has_active_emg_preprocessing(self) -> bool:
-        emg = self.config.emg
-        notch_on = (emg.notch_strategy or ("comb" if emg.enable_notch else "none")) != "none"
-        rectify_on = bool(
-            emg.enable_rectify or (emg.rectify_mode and emg.rectify_mode != "none")
-        )
-        return bool(
-            emg.enable_bandpass
-            or notch_on
-            or rectify_on
-            or emg.enable_normalize
-        )
-
     def _on_sampling_changed(self) -> None:
         emg = self.config.emg
         self.processing_panel.refresh_sampling()
@@ -689,6 +676,8 @@ class EmgMainWindow(QMainWindow):
             # Only output grid changed: keep raw-arrival history intact.
             self.waveform_monitor.model.clear_std()
             self.waveform_monitor.set_sample_rate(std_rate)
+        # Lowering the grid may have disabled the last active notch.
+        self.waveform_monitor.set_preprocessing_enabled(self.processing_panel.preprocessing_enabled)
         self.emg_quality.set_config(emg)
         self._refresh_filter_warning()
 
@@ -696,7 +685,7 @@ class EmgMainWindow(QMainWindow):
         self._refresh_filter_warning()
         self.waveform_monitor.set_rectify_mode(payload["pipeline_config"]["rectify_mode"])
         self.waveform_monitor.set_signal_normalized(bool(self.config.emg.enable_normalize))
-        self.waveform_monitor.set_preprocessing_enabled(self._has_active_emg_preprocessing())
+        self.waveform_monitor.set_preprocessing_enabled(self.processing_panel.preprocessing_enabled)
         self.changed.emit()
 
     def set_waveform_refresh_hz(self, refresh_hz: int) -> None:
@@ -847,7 +836,7 @@ class EmgMainWindow(QMainWindow):
             self.config.emg.rectify_mode
             or ("full_wave" if self.config.emg.enable_rectify else "none")
         )
-        self.waveform_monitor.set_preprocessing_enabled(self._has_active_emg_preprocessing())
+        self.waveform_monitor.set_preprocessing_enabled(self.processing_panel.preprocessing_enabled)
         self.waveform_monitor.channel_focus_changed.connect(
             lambda ch: self.waveform_subtitle.setText(
                 "16 通道" if ch is None else f"CH{ch + 1:02d} · 单通道"

@@ -404,3 +404,172 @@ def test_gesture_catalog_asset_and_edits_update_scheduled_trials(
     assert task.catalog.get_label(code) is None
     assert task.trial_list.plan is not None
     assert all(item.gesture_code != code for item in task.trial_list.plan.items)
+
+
+def test_processing_summary_follows_stages_and_output_unit(window: EmgMainWindow) -> None:
+    panel = window.processing_panel
+    help_for = panel.hover_help.resolve_text
+    assert panel.summary.text() == "带通 · µV"
+    assert "0.15 秒" in panel.processing_hint.text()
+    assert "20～450 Hz" in help_for(panel.bandpass)
+    assert "阶数越高" in help_for(panel.order.spinbox)
+    assert "绝对值" in help_for(panel.rectify) and "均方根" in help_for(panel.rectify)
+    panel.bandpass.click()
+    assert panel.summary.text() == "未启用预处理 · µV"
+    assert "无需预热" in panel.processing_hint.text()
+    assert "先勾选" in help_for(panel.order)
+    for mode, title in (("full_wave", "全波整流"), ("rms", "RMS")):
+        panel.rectify.setCurrentIndex(panel.rectify.findData(mode))
+        assert panel.summary.text() == f"{title} · µV"
+        assert "无需预热" in panel.processing_hint.text()
+    panel.normalize.click()
+    assert panel.summary.text() == "归一化 · 无量纲"
+    assert "RMS → 归一化" in panel.processing_hint.text()
+    panel.rectify.setCurrentIndex(panel.rectify.findData("none"))
+    assert "RMS" not in panel.processing_hint.text()
+    assert panel.summary.text() == "归一化 · 无量纲"
+    panel.normalize.click()
+    assert panel.summary.text() == "未启用预处理 · µV"
+
+
+@pytest.mark.parametrize("strategy", ["single", "comb"])
+def test_filter_help_uses_segmented_grid_and_override(window: EmgMainWindow, strategy: str) -> None:
+    panel = window.processing_panel
+    help_for = panel.hover_help.resolve_text
+    panel.notch.setCurrentIndex(panel.notch.findData(strategy))
+    panel.notch_freq.setCurrentIndex(panel.notch_freq.findData(60.0))
+    assert "60 Hz" in help_for(panel.notch)
+    assert "带内谐波" in help_for(panel.notch_freq)
+    assert "预热 1 秒（默认）" in help_for(panel.notch)
+    panel.config.warmup_seconds = 0.35
+    panel.refresh_sampling()
+    for text in (help_for(panel.notch), panel.processing_hint.text()):
+        assert "0.35 秒" in text and "默认" not in text and "1 秒" not in text
+    grid = window.ble_panel.target_sample_rate.spinbox
+    grid.setValue(615)
+    assert "615 Hz" in help_for(panel.highcut) and "302.5 Hz" in help_for(panel.highcut)
+    # 215 samples on this grid, not the requested 350 ms or 350 hardware samples.
+    assert "0.3496 秒" in help_for(panel.notch) and "0.3496 秒" in panel.processing_hint.text()
+    panel.config.warmup_seconds = 0.0
+    panel.refresh_sampling()
+    assert "无需预热" in help_for(panel.notch)
+    assert "短试次" not in help_for(panel.notch)
+    panel.bandpass.click()
+    assert not window.waveform_monitor.is_preprocessing_disabled
+    grid.setValue(100)
+    assert "预处理已停用" in window.waveform_monitor.processing_label.text()
+    assert "45 Hz" in help_for(panel.notch)
+    assert panel.notch.currentData() == "none" and "陷波" not in panel.summary.text()
+    panel.set_locked(True)
+    assert all("锁定" in help_for(w) for w in panel.hover_help.registered_widgets)
+
+
+def test_unavailable_comb_does_not_hide_single_notch_warmup(window: EmgMainWindow) -> None:
+    panel = window.processing_panel
+    window.ble_panel.target_sample_rate.spinbox.setValue(110)
+    help_for = panel.hover_help.resolve_text
+    assert "可改用单频陷波" in help_for(panel.notch)
+    panel.notch.setCurrentIndex(panel.notch.findData("single"))
+    assert "预热 1 秒" in help_for(panel.notch)
+
+
+def test_invalid_saved_comb_does_not_claim_active_processing(window: EmgMainWindow) -> None:
+    panel = window.processing_panel
+    panel.config.notch_strategy = "comb"
+    panel.config.bandpass_high_hz = panel.config.notch_freq_hz
+    panel.refresh_sampling()
+    assert panel.summary.text() == "设置无效"
+    assert "请检查" in panel.hover_help.resolve_text(panel.notch)
+    assert panel.config.bandpass_high_hz == panel.config.notch_freq_hz
+    panel.notch.setCurrentIndex(panel.notch.findData("none"))
+    assert panel.summary.text() == "带通 · µV"
+
+
+def test_motion_help_direction_and_invalid_pair_priority(window: EmgMainWindow) -> None:
+    panel = window.task_panel.motion_section
+    help_for = panel.hover_help.resolve_text
+    for mode, prefix, weight in (
+        ("finger_wrist", "finger", "深度抖动"),
+        ("whole_hand", "image", "变大或变小"),
+    ):
+        panel.mode.setCurrentIndex(panel.mode.findData(mode))
+        on = panel.controls[f"{prefix}_motion_on"]
+        off = panel.controls[f"{prefix}_motion_off"]
+        assert "更容易" in help_for(on) and on.suffix().strip() in help_for(on)
+        assert "越难判定" in help_for(off) and "低于开始阈值" in help_for(off)
+        assert weight in help_for(panel.controls[f"{prefix}_z_weight"])
+        old = off.value()
+        off.setValue(on.value())
+        assert "必须严格小于" in help_for(off)
+        assert help_for(off) == help_for(on)
+        panel.apply_button.click()
+        assert help_for(off) in panel.status.text()
+        off.setValue(old)
+        assert "越难判定" in help_for(off)
+    for name, expected in (
+        ("min_motion_duration_ms", "净位移"),
+        ("min_still_duration_ms", "原始速度和平滑速度"),
+        ("motion_ema_tau_s", "更晚"),
+        ("max_tracking_gap_ms", "重新检测"),
+    ):
+        assert expected in help_for(panel.controls[name])
+    assert all(".csv" not in help_for(w) for w in panel.controls.values())
+    assert "events_timing.csv" in panel.event_hint.text() and "截断" in panel.event_hint.text()
+    assert "完整动作写入 events.csv" in panel.event_hint.text()
+
+
+def test_recording_and_backfill_help_follows_actual_options(window: EmgMainWindow) -> None:
+    panel = window.camera_panel
+    help_for = panel.hover_help.resolve_text
+    panel.config.recording_buffer_bytes = 96 * 1024**2
+    panel.fps.spinbox.setValue(60)
+    panel.update_status({"is_streaming": True, "preview_enabled": True,
+                         "diagnostics": {"capture_fps": 23.5}})
+    assert "目标帧率设为 60 FPS" in help_for(panel.fps.spinbox)
+    assert "23.5 FPS" in panel.summary.text()
+    assert "实际帧率请看预览" in help_for(panel.mjpeg)
+    assert "优先使用的处理器" in help_for(panel.accelerator)
+    assert "缓冲预算为 96 MiB" in help_for(panel.record)
+    assert "先勾选" in help_for(panel.backfill) and not panel.backfill.isEnabled()
+    panel.record.click()
+    assert "不包含在实验压缩包中" in help_for(panel.record)
+    assert "补算未开启" in panel.record_hint.text() and "未开启" in help_for(panel.workers)
+    assert "开启后" in help_for(panel.backfill)
+    panel.backfill.click()
+    panel.workers.spinbox.setValue(3)
+    assert "每一帧" in help_for(panel.backfill) and "更长时间" in panel.record_hint.text()
+    assert "3 个进程" in help_for(panel.workers) and "只影响停止采集后" in help_for(panel.workers)
+    assert all("漏检" not in help_for(w) for w in panel.hover_help.registered_widgets)
+    panel.set_locked(True)
+    assert all("锁定" in help_for(w) for w in panel.hover_help.registered_widgets)
+    panel.set_locked(False)
+    panel.record.click()
+    assert not panel.backfill.isChecked() and not panel.config.offline_full_frame_backfill
+    assert "先勾选" in help_for(panel.backfill) and "未开启" in help_for(panel.workers)
+
+
+def test_mode_hints_do_not_promise_saving_or_resume_in_other_modes(window: EmgMainWindow) -> None:
+    task = window.task_panel
+    window.open_drawer_section("task")
+    assert "没有定时上限" in task.continuous_hint.text()
+    assert "超过 1 小时只能保存在本机" in task.continuous_hint.text()
+    assert "尝试保存" in task.continuous_hint.text() and not task.discrete_hint.isVisible()
+    resume = task.emg_only_auto_resume
+    task.mode.setCurrentIndex(task.mode.findData("emg_only"))
+    assert not task.continuous_hint.isVisible() and not task.discrete_hint.isVisible()
+    assert "无需摄像头" in task.emg_only_hint.text()
+    assert "不记录动作标签" in task.emg_only_hint.text()
+    assert "只保存在本机" in task.emg_only_hint.text()
+    assert "6 小时" not in task.emg_only_hint.text()
+    assert "尝试保存" in resume.toolTip() and not resume.isChecked()
+    resume.click()
+    assert "尝试重连" in resume.toolTip() and "波形留空" in task.emg_only_hint.text()
+    task.set_active(True)
+    assert "锁定" in resume.toolTip() and not resume.isEnabled()
+    task.set_active(False)
+    task.mode.setCurrentIndex(task.mode.findData("discrete"))
+    assert not resume.isChecked() and not resume.isVisible() and not task.emg_only_hint.isVisible()
+    assert task.discrete_hint.isVisible() and "不计入完整试次" in task.discrete_hint.text()
+    assert "尝试保存" in task.discrete_hint.text()
+    task.mode.setCurrentIndex(task.mode.findData("emg_only"))
+    assert "尝试重连" not in task.emg_only_hint.text() and "尝试保存" in resume.toolTip()
