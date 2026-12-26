@@ -22,11 +22,28 @@ import numpy as np
 from PySide6.QtCore import QObject, QThread, Signal
 
 from emg_client.emg.contracts import BleConstants, EmgBatch, EmgStandardizedBatch
-from emg_client.emg.quality_status import BIT_AFTER_EPOCH_BREAK, BIT_DROPOUT_FILL, BIT_FILTER_WARMUP
+from emg_client.emg.quality_status import (
+    BIT_AFTER_EPOCH_BREAK,
+    BIT_DIRECT_INTERPOLATED,
+    BIT_DROPOUT_FILL,
+    BIT_FILTER_WARMUP,
+)
 
 Envelope = tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]
 DEFAULT_WAVEFORM_SAMPLE_RATE_HZ = BleConstants.DEFAULT_SAMPLE_RATE_HZ
 WAVEFORM_LAYERS: tuple[str, ...] = ("raw_arrival", "unfiltered_grid", "filtered")
+
+
+@dataclass(frozen=True, slots=True)
+class LayerCursorSample:
+    """Anti-gap point query result for one waveform layer at an exact timestamp."""
+
+    layer: str
+    state: str  # "valid" | "interpolated" | "warmup" | "gap" | "disabled"
+    value: float | None
+    unit: str
+    sample_time_s: float | None
+    status_label: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -108,6 +125,8 @@ class EmgRingBufferModel(QObject):
         self.next_seq: int | None = None
         self._last_clock_epoch: int | None = None
         self._last_time_s: float | None = None
+        self._std_written_total = 0
+        self._std_monotonic_origin = 0
         self.output_unit: str = "uV"
         self.last_std_has_filtered: bool | None = None
         self._has_dedicated_std = False
@@ -118,6 +137,8 @@ class EmgRingBufferModel(QObject):
         self._raw_last_slot: int | None = None
         self._raw_last_epoch: int | None = None
         self._raw_last_time_s: float | None = None
+        self._raw_written_total = 0
+        self._raw_monotonic_origin = 0
         self._has_dedicated_raw = False
 
         self.generation = 0
@@ -247,9 +268,18 @@ class EmgRingBufferModel(QObject):
         if size > 1:
             dt = np.diff(times)
             breaks[1:] |= (dt <= 0.0) | (dt > 1.5 * period_s + 1e-9)
+            reg_inner = np.flatnonzero(dt <= 0.0)
+        else:
+            reg_inner = np.empty(0, dtype=np.intp)
+        reg_at_start = False
         if not trim and self._raw_last_time_s is not None:
             dt0 = float(times[0]) - self._raw_last_time_s
-            breaks[0] |= (dt0 <= 0.0) | (dt0 > 1.5 * period_s + 1e-9)
+            reg_at_start = dt0 <= 0.0
+            breaks[0] |= reg_at_start | (dt0 > 1.5 * period_s + 1e-9)
+        if reg_inner.size:
+            self._raw_monotonic_origin = self._raw_written_total + int(reg_inner[-1]) + 1
+        elif reg_at_start:
+            self._raw_monotonic_origin = self._raw_written_total
         if not trim and self._raw_last_epoch is not None:
             breaks[0] |= int(batch.clock_epoch_id) != self._raw_last_epoch
 
@@ -284,6 +314,7 @@ class EmgRingBufferModel(QObject):
 
         self.raw_arrival_head = (self.raw_arrival_head + size) % self.raw_arrival_capacity
         self.raw_arrival_count = min(self.raw_arrival_capacity, self.raw_arrival_count + size)
+        self._raw_written_total += size
         self._has_dedicated_raw = True
         self.write_batches += 1
         self._changed()
@@ -334,6 +365,20 @@ class EmgRingBufferModel(QObject):
         )
         period_s = 1.0 / max(1, self.sample_rate_hz)
 
+        if size > 1:
+            dt_all = np.diff(times)
+            reg_std_inner = np.flatnonzero(dt_all <= 0.0)
+        else:
+            dt_all = np.empty(0, dtype=np.float64)
+            reg_std_inner = np.empty(0, dtype=np.intp)
+        reg_std_start = (
+            not trim and self._last_time_s is not None and float(times[0]) <= self._last_time_s
+        )
+        if reg_std_inner.size:
+            self._std_monotonic_origin = self._std_written_total + int(reg_std_inner[-1]) + 1
+        elif reg_std_start:
+            self._std_monotonic_origin = self._std_written_total
+
         if isinstance(batch, EmgStandardizedBatch):
             status = batch.sample_status[trim:]
             dropout = (status & BIT_DROPOUT_FILL) != 0
@@ -348,8 +393,7 @@ class EmgRingBufferModel(QObject):
                 and batch.clock_epoch_id != self._last_clock_epoch
             )
             if size > 1:
-                dt = np.diff(times)
-                breaks[1:] |= (dt <= 0.0) | (dt > 1.5 * period_s + 1e-6)
+                breaks[1:] |= (dt_all <= 0.0) | (dt_all > 1.5 * period_s + 1e-6)
             if not trim and self._last_time_s is not None:
                 dt0 = float(times[0]) - self._last_time_s
                 breaks[0] |= (dt0 <= 0.0) | (dt0 > 1.5 * period_s + 1e-6)
@@ -393,6 +437,7 @@ class EmgRingBufferModel(QObject):
         self.break_before[self.head] |= gap
         self.head = (self.head + size) % self.capacity
         self.count = min(self.capacity, self.count + size)
+        self._std_written_total += size
         self.write_batches += 1
         self._changed()
         self.appended.emit(batch, int(warmup_samples))
@@ -404,6 +449,8 @@ class EmgRingBufferModel(QObject):
         self.next_seq = None
         self._last_clock_epoch = None
         self._last_time_s = None
+        self._std_written_total = 0
+        self._std_monotonic_origin = 0
         self.last_std_has_filtered = None
         self._has_dedicated_std = False
         self._changed()
@@ -415,6 +462,8 @@ class EmgRingBufferModel(QObject):
         self.next_seq = None
         self._last_clock_epoch = None
         self._last_time_s = None
+        self._std_written_total = 0
+        self._std_monotonic_origin = 0
         self.output_unit = "uV"
         self.last_std_has_filtered = None
         self._has_dedicated_std = False
@@ -424,6 +473,8 @@ class EmgRingBufferModel(QObject):
         self._raw_last_slot = None
         self._raw_last_epoch = None
         self._raw_last_time_s = None
+        self._raw_written_total = 0
+        self._raw_monotonic_origin = 0
         self._has_dedicated_raw = False
 
         self._changed()
@@ -570,6 +621,212 @@ class EmgRingBufferModel(QObject):
         if not bounds:
             return None
         return (min(b[0] for b in bounds), max(b[1] for b in bounds))
+
+    def _find_bracket_in_spans(
+        self,
+        times_arr: np.ndarray,
+        span_list: list[tuple[slice, int]],
+        t_query: float,
+    ) -> tuple[int | None, int | None]:
+        """O(log N) zero-copy bracket lookup across at most two monotonic ring slices.
+
+        Returns physical ring indices `(left_phys, right_phys)` such that
+        `times[left_phys] <= t_query <= times[right_phys]` (with either endpoint
+        `None` if `t_query` lies strictly outside the retained suffix).
+        """
+        if not span_list:
+            return (None, None)
+        s0 = span_list[0][0]
+        t_first = float(times_arr[s0.start])
+        if t_query < t_first:
+            return (None, s0.start)
+        s_last = span_list[-1][0]
+        t_last = float(times_arr[s_last.stop - 1])
+        if t_query > t_last:
+            return (s_last.stop - 1, None)
+
+        if len(span_list) == 2:
+            s1 = span_list[1][0]
+            t_s0_end = float(times_arr[s0.stop - 1])
+            t_s1_start = float(times_arr[s1.start])
+            if t_s0_end < t_query < t_s1_start:
+                return (s0.stop - 1, s1.start)
+            target_span = s0 if t_query <= t_s0_end else s1
+        else:
+            target_span = s0
+
+        sub = times_arr[target_span]
+        pos = int(np.searchsorted(sub, t_query, side="left"))
+        if pos <= 0:
+            return (target_span.start, target_span.start)
+        if pos >= sub.size:
+            last_idx = target_span.stop - 1
+            return (last_idx, last_idx)
+        phys_right = target_span.start + pos
+        if float(times_arr[phys_right]) == t_query:
+            return (phys_right, phys_right)
+        return (phys_right - 1, phys_right)
+
+    def sample_layer_at_time(
+        self,
+        layer: str,
+        t_query: float,
+        channel: int,
+        *,
+        filtered_unit: str = "µV",
+    ) -> LayerCursorSample:
+        """Query one layer at `t_query` without ever snapping across real gaps or dropout holes."""
+        if layer not in WAVEFORM_LAYERS:
+            raise ValueError(f"Unknown waveform layer {layer!r}; expected one of {WAVEFORM_LAYERS}")
+        if not 0 <= channel < self.channels:
+            raise ValueError(f"channel must be in 0..{self.channels - 1}")
+        unit = filtered_unit if layer == "filtered" else "µV"
+
+        def _gap() -> LayerCursorSample:
+            return LayerCursorSample(
+                layer=layer,
+                state="gap",
+                value=None,
+                unit=unit,
+                sample_time_s=None,
+                status_label="缺口（无数据）",
+            )
+
+        if not math.isfinite(t_query):
+            return _gap()
+
+        # Resolve source arrays and monotonic spans without copying ring data.
+        use_raw_ring = layer == "raw_arrival" and self._has_dedicated_raw
+        if use_raw_ring:
+            if self.raw_arrival_count <= 0:
+                return _gap()
+            start_log = max(
+                0,
+                self.raw_arrival_count - (self._raw_written_total - self._raw_monotonic_origin),
+            )
+            span_list = list(self.raw_arrival_spans(start_log, self.raw_arrival_count))
+            times_arr = self.raw_arrival_times
+            values_arr = self.raw_arrival_values
+            breaks_arr = self.raw_arrival_break_before
+            slots_arr: np.ndarray | None = self.raw_arrival_slots
+            status_arr: np.ndarray | None = None
+            warmup_arr: np.ndarray | None = None
+            fs = max(1, self.raw_sample_rate_hz)
+        else:
+            if layer == "raw_arrival" and self._has_dedicated_std:
+                return _gap()
+            if self.count <= 0:
+                return _gap()
+            start_log = max(
+                0,
+                self.count - (self._std_written_total - self._std_monotonic_origin),
+            )
+            span_list = list(self.spans(start_log, self.count))
+            times_arr = self.times
+            values_arr = self.filtered if layer == "filtered" else self.raw
+            breaks_arr = self.break_before
+            slots_arr = None
+            status_arr = self.sample_status
+            warmup_arr = self.warmup if layer == "filtered" else None
+            fs = max(1, self.sample_rate_hz)
+
+        dt_nom = 1.0 / fs
+        edge_tol = 0.55 * dt_nom + 1e-6
+        cont_max_dt = 1.5 * dt_nom + 1e-6
+
+        left_idx, right_idx = self._find_bracket_in_spans(times_arr, span_list, float(t_query))
+        if left_idx is None and right_idx is None:
+            return _gap()
+
+        picked: int | None = None
+        if left_idx is not None and right_idx is not None:
+            if left_idx == right_idx:
+                picked = left_idx
+            else:
+                t_l = float(times_arr[left_idx])
+                t_r = float(times_arr[right_idx])
+                dt = t_r - t_l
+                slot_gap = (
+                    slots_arr is not None
+                    and int(slots_arr[left_idx]) >= 0
+                    and int(slots_arr[right_idx]) >= 0
+                    and int(slots_arr[right_idx]) != int(slots_arr[left_idx]) + 1
+                )
+                is_continuous = (
+                    not bool(breaks_arr[right_idx])
+                    and not slot_gap
+                    and 0.0 < dt <= cont_max_dt
+                )
+                d_l = abs(t_query - t_l)
+                d_r = abs(t_r - t_query)
+                if is_continuous:
+                    picked = left_idx if d_l <= d_r else right_idx
+                else:
+                    # Strictly refuse to snap across a gap/break: only accept if directly on
+                    # a valid boundary sample within half a sample period.
+                    if d_l <= d_r and d_l <= edge_tol:
+                        picked = left_idx
+                    elif d_r < d_l and d_r <= edge_tol:
+                        picked = right_idx
+                    else:
+                        return _gap()
+        elif left_idx is not None:
+            if abs(t_query - float(times_arr[left_idx])) <= edge_tol:
+                picked = left_idx
+            else:
+                return _gap()
+        elif right_idx is not None:
+            if abs(float(times_arr[right_idx]) - t_query) <= edge_tol:
+                picked = right_idx
+            else:
+                return _gap()
+
+        if picked is None:
+            return _gap()
+
+        t_sample = float(times_arr[picked])
+        if not math.isfinite(t_sample):
+            return _gap()
+
+        status_val = int(status_arr[picked]) if status_arr is not None else 0
+        if status_val & BIT_DROPOUT_FILL:
+            return _gap()
+
+        if layer == "filtered" and (
+            (warmup_arr is not None and bool(warmup_arr[picked]))
+            or (status_val & BIT_FILTER_WARMUP)
+        ):
+            return LayerCursorSample(
+                layer=layer,
+                state="warmup",
+                value=None,
+                unit=unit,
+                sample_time_s=t_sample,
+                status_label="预热",
+            )
+
+        val = float(values_arr[picked, channel])
+        if not math.isfinite(val):
+            return _gap()
+
+        if status_val & BIT_DIRECT_INTERPOLATED:
+            return LayerCursorSample(
+                layer=layer,
+                state="interpolated",
+                value=val,
+                unit=unit,
+                sample_time_s=t_sample,
+                status_label="插值",
+            )
+
+        return LayerCursorSample(
+            layer=layer,
+            state="valid",
+            value=val,
+            unit=unit,
+            sample_time_s=t_sample,
+            status_label="",
+        )
 
 
 class WaveformDecimator:
@@ -965,6 +1222,7 @@ __all__ = [
     "WAVEFORM_LAYERS",
     "EmgRingBufferModel",
     "Envelope",
+    "LayerCursorSample",
     "TimeAxisLayerEnvelope",
     "WaveformDecimator",
 ]

@@ -22,7 +22,17 @@ from PySide6.QtCore import (
     Signal,
     Slot,
 )
-from PySide6.QtGui import QColor, QMouseEvent, QPainter, QPen, QPolygonF, QRegion, QWheelEvent
+from PySide6.QtGui import (
+    QColor,
+    QFontMetrics,
+    QKeyEvent,
+    QMouseEvent,
+    QPainter,
+    QPen,
+    QPolygonF,
+    QRegion,
+    QWheelEvent,
+)
 from PySide6.QtWidgets import (
     QCheckBox,
     QComboBox,
@@ -228,6 +238,26 @@ def _format_compact_lane_scale(y_low: float, y_high: float, is_sym: bool, unit: 
     return f"{sign}{_format_compact_mag(mid, unit)}±{_format_compact_mag(half, unit)}"
 
 
+def _format_cursor_value(value: float, unit: str) -> str:
+    if not math.isfinite(value):
+        return "—"
+    if abs(value) < 1e-6:
+        return f"0 {unit}"
+    sign = "+" if value > 0 else "-"
+    mag = abs(value)
+    if unit == "µV":
+        if mag >= 100.0:
+            return f"{sign}{mag:.0f} {unit}"
+        if mag >= 10.0:
+            return f"{sign}{mag:.1f} {unit}"
+        return f"{sign}{mag:.2f} {unit}"
+    if mag >= 100.0:
+        return f"{sign}{mag:.0f} {unit}"
+    if mag >= 10.0:
+        return f"{sign}{mag:.1f} {unit}"
+    return f"{sign}{mag:.2f} {unit}"
+
+
 def _time_axis_tick_count(plot_w: float) -> int:
     return 4 if plot_w >= 260 else 2
 
@@ -292,6 +322,7 @@ class EmgWaveformMonitor(QWidget):
     compare_layout_changed = Signal(str)
     per_channel_scale_changed = Signal(bool)
     scrub_state_changed = Signal(bool)
+    freeze_locked_changed = Signal(bool)
     view_seconds_changed = Signal(object)
     batch_appended = Signal(object, int)
     cleared = Signal()
@@ -346,7 +377,12 @@ class EmgWaveformMonitor(QWidget):
         self._compare_layout: str = "stacked"
         self._per_channel_scale: bool = False
         self._show_per_channel_scale_control: bool = True
+        self._show_channel_control: bool = True
+        self._compact_toolbar_mode: bool = False
         self._hovered_channel: int | None = None
+        self._hover_cursor_frac: float | None = None
+        self._hover_cursor_channel: int | None = None
+        self._last_readout_rect: QRectF | None = None
         self._signal_normalized = False
         self._rectify_mode = "none"
         self._acquisition_active = False
@@ -367,6 +403,7 @@ class EmgWaveformMonitor(QWidget):
         self._last_secondary_bounds_symmetric: bool = True
         self._channel_anomalies: dict[int, dict[str, str]] = {}
         self._scrub_active = False
+        self._freeze_locked = False
         self._pan_offset_samples = 0
         self._scrub_window_samples: int | None = None
         self._scrub_cursor_frac: float | None = None
@@ -458,6 +495,13 @@ class EmgWaveformMonitor(QWidget):
         self.per_channel_scale_button.setAccessibleName("各通道独立幅度刻度")
         self.per_channel_scale_button.toggled.connect(self.set_per_channel_scale)
 
+        self.freeze_button = QPushButton("冻结", self)
+        self.freeze_button.setProperty("role", "compactGhost")
+        self.freeze_button.setCheckable(True)
+        self.freeze_button.setEnabled(self.sample_count > 0)
+        self.freeze_button.setAccessibleName("冻结或恢复实时波形")
+        self.freeze_button.toggled.connect(self._on_freeze_button_toggled)
+
         self.zoom_out_button = QPushButton("－", self)
         self.zoom_out_button.setProperty("role", "compactGhost")
         self.zoom_out_button.setFixedWidth(26)
@@ -547,6 +591,7 @@ class EmgWaveformMonitor(QWidget):
         self._header_layout.addWidget(self.grid_layer_check)
         self._header_layout.addWidget(self.filtered_layer_check)
         self._header_layout.addStretch(1)
+        self._compact_layers_group: QWidget | None = None
         self._header_actions_layout = QHBoxLayout()
         self._header_actions_layout.setContentsMargins(0, 0, 0, 0)
         self._header_actions_layout.setSpacing(4)
@@ -624,8 +669,10 @@ class EmgWaveformMonitor(QWidget):
         self._meta_timer.setInterval(80)
         self._meta_timer.timeout.connect(self._refresh_meta_if_needed)
         self.add_toolbar_widget(self.per_channel_scale_button)
+        self.add_toolbar_widget(self.freeze_button)
         self._sync_scale_combo_unit(preserve_scale=False)
         self._refresh_per_channel_scale_button()
+        self._refresh_freeze_button()
         self._update_combo_min_widths()
         self._refresh_processing_label()
         self._attach_history()
@@ -655,6 +702,82 @@ class EmgWaveformMonitor(QWidget):
         self._show_per_channel_scale_control = bool(visible)
         self.per_channel_scale_button.setVisible(self._show_per_channel_scale_control)
         self._sync_extension_group_visibility()
+        self._instrument_layout.invalidate()
+
+    def set_channel_control_visible(self, visible: bool) -> None:
+        """Show or hide embedded Row-2 channel selector group (attributes stay accessible)."""
+        self._show_channel_control = bool(visible)
+        self._channel_group.setVisible(self._show_channel_control)
+        self._update_responsive_toolbar()
+        self._instrument_layout.invalidate()
+
+    def set_compact_toolbar_mode(self, compact: bool) -> None:
+        """Merge layer toggles and scale status into the instrument bar (for EmgZoomDialog)."""
+        compact = bool(compact)
+        if compact == self._compact_toolbar_mode:
+            return
+        self._compact_toolbar_mode = compact
+        if compact:
+            self._header_layout.removeWidget(self.scale_label)
+            for cb in (self.raw_layer_check, self.grid_layer_check, self.filtered_layer_check):
+                self._header_layout.removeWidget(cb)
+            if self._compact_layers_group is None:
+                grp = QWidget(self._instrument_bar)
+                lay = QHBoxLayout(grp)
+                lay.setContentsMargins(0, 0, 0, 0)
+                lay.setSpacing(6)
+                self._compact_layers_group = grp
+            grp_lay = self._compact_layers_group.layout()
+            for cb in (self.raw_layer_check, self.grid_layer_check, self.filtered_layer_check):
+                cb.setParent(self._compact_layers_group)
+                grp_lay.addWidget(cb)
+            self._compact_layers_group.show()
+            self.scale_label.setParent(self._instrument_bar)
+            # Order: layers -> channel -> window -> scale -> extension -> scale_label -> sample
+            while self._instrument_layout.count():
+                self._instrument_layout.takeAt(0)
+            for widget in (
+                self._compact_layers_group,
+                self._channel_group,
+                self._window_group,
+                self._scale_group,
+                self._extension_group,
+                self.scale_label,
+                self.sample_label,
+            ):
+                self._instrument_layout.addWidget(widget)
+            self._header_bar.hide()
+        else:
+            while self._instrument_layout.count():
+                self._instrument_layout.takeAt(0)
+            if self._compact_layers_group is not None:
+                grp_lay = self._compact_layers_group.layout()
+                for cb in (
+                    self.raw_layer_check,
+                    self.grid_layer_check,
+                    self.filtered_layer_check,
+                ):
+                    grp_lay.removeWidget(cb)
+                self._compact_layers_group.hide()
+            self.scale_label.setParent(self._header_bar)
+            insert_idx = 1 if self.header_title_label is not None else 0
+            self._header_layout.insertWidget(insert_idx, self.scale_label)
+            for offset, cb in enumerate(
+                (self.raw_layer_check, self.grid_layer_check, self.filtered_layer_check),
+                start=1,
+            ):
+                cb.setParent(self._header_bar)
+                self._header_layout.insertWidget(insert_idx + offset, cb)
+            for widget in (
+                self._channel_group,
+                self._window_group,
+                self._scale_group,
+                self._extension_group,
+                self.sample_label,
+            ):
+                self._instrument_layout.addWidget(widget)
+            self._header_bar.show()
+        self._update_responsive_toolbar()
         self._instrument_layout.invalidate()
 
     def _combo_chrome_width(self, combo: QComboBox) -> int:
@@ -707,6 +830,20 @@ class EmgWaveformMonitor(QWidget):
         if self.scale_combo.minimumWidth() != scale_min:
             self.scale_combo.setMinimumWidth(scale_min)
             changed = True
+
+        freeze_fm = self.freeze_button.fontMetrics()
+        freeze_w = (
+            max(
+                freeze_fm.horizontalAdvance("冻结"),
+                freeze_fm.horizontalAdvance("恢复实时"),
+            )
+            + 18
+        )
+        if self.freeze_button.minimumWidth() != freeze_w or (
+            self.freeze_button.maximumWidth() != freeze_w
+        ):
+            self.freeze_button.setFixedWidth(freeze_w)
+            changed = True
         if changed:
             self._instrument_layout.invalidate()
 
@@ -745,11 +882,24 @@ class EmgWaveformMonitor(QWidget):
         if (not self.scale_label.isHidden()) != show_scale:
             self.scale_label.setVisible(show_scale)
             changed = True
-        show_win_cap = width == 0 or width >= 820
+        show_win_cap = width == 0 or width >= (
+            1060 if self._compact_toolbar_mode else (960 if self._show_channel_control else 760)
+        )
         if (not self._window_caption.isHidden()) != show_win_cap:
             self._window_caption.setVisible(show_win_cap)
             changed = True
-        show_sample = width == 0 or width >= 620
+        show_compact_caps = width == 0 or width >= (
+            1020 if self._compact_toolbar_mode else (900 if self._show_channel_control else 700)
+        )
+        if (not self._channel_caption.isHidden()) != show_compact_caps:
+            self._channel_caption.setVisible(show_compact_caps)
+            changed = True
+        if (not self._scale_caption.isHidden()) != show_compact_caps:
+            self._scale_caption.setVisible(show_compact_caps)
+            changed = True
+        show_sample = width == 0 or width >= (
+            960 if self._compact_toolbar_mode else (750 if self._show_channel_control else 560)
+        )
         if (not self.sample_label.isHidden()) != show_sample:
             self.sample_label.setVisible(show_sample)
             changed = True
@@ -881,6 +1031,14 @@ class EmgWaveformMonitor(QWidget):
         return self._scrub_active
 
     @property
+    def is_freeze_locked(self) -> bool:
+        return self._freeze_locked
+
+    @property
+    def is_frozen(self) -> bool:
+        return self._scrub_active or self._freeze_locked
+
+    @property
     def pan_offset_samples(self) -> int:
         return self._clamped_pan_offset()
 
@@ -963,6 +1121,58 @@ class EmgWaveformMonitor(QWidget):
         else:
             tip = "当前为同刻度（便于跨通道比较强弱）；点击切为各道独立，防止单道大偏置压平其余通道"
         self.per_channel_scale_button.setToolTip(tip)
+
+    def _refresh_freeze_button(self) -> None:
+        has_data = self.sample_count > 0 or self._freeze_locked
+        self.freeze_button.setEnabled(has_data)
+        with QSignalBlocker(self.freeze_button):
+            self.freeze_button.setChecked(self._freeze_locked)
+        if self._freeze_locked:
+            self.freeze_button.setText("恢复实时")
+            self.freeze_button.setToolTip(
+                "已锁定冻结当前波形（后台采集持续不中断）；"
+                "点击或按 Space / Esc 立即恢复最新实时画面"
+            )
+        else:
+            self.freeze_button.setText("冻结")
+            self.freeze_button.setToolTip(
+                "锁定冻结当前波形视窗（松开鼠标后仍保持冻结，可自由切三层、调幅、拖动与滚轮缩放；"
+                "快捷键 Space，后台采集不受影响）"
+            )
+
+    def _on_freeze_button_toggled(self, checked: bool) -> None:
+        self.set_freeze_locked(checked)
+
+    def set_freeze_locked(self, locked: bool, *, emit_signal: bool = True) -> bool:
+        """Lock or release persistent viewport freeze without affecting background acquisition."""
+        target = bool(locked)
+        if target:
+            if self.sample_count <= 0:
+                self._refresh_freeze_button()
+                return False
+            was_locked = self._freeze_locked
+            self._freeze_locked = True
+            if not self._scrub_active:
+                self.begin_scrub(cursor_frac=self._hover_cursor_frac)
+            else:
+                self._refresh_meta_labels()
+                self._request_repaint()
+            self._refresh_freeze_button()
+            if emit_signal and not was_locked:
+                self.freeze_locked_changed.emit(True)
+            return True
+
+        was_locked = self._freeze_locked
+        self._freeze_locked = False
+        self.end_scrub(emit_signal=emit_signal)
+        self._refresh_freeze_button()
+        if emit_signal and was_locked:
+            self.freeze_locked_changed.emit(False)
+        return False
+
+    def toggle_freeze_locked(self) -> bool:
+        """Toggle persistent freeze mode (bound to toolbar button and Space key)."""
+        return self.set_freeze_locked(not self._freeze_locked)
 
     def _layer_color(self, layer: str) -> QColor:
         palette = _LAYER_COLORS_DARK if self._theme == "dark" else _LAYER_COLORS_LIGHT
@@ -1371,6 +1581,305 @@ class EmgWaveformMonitor(QWidget):
             else:
                 self._request_repaint()
 
+    def set_hover_cursor(
+        self,
+        cursor_frac: float | None,
+        channel: int | None = None,
+    ) -> None:
+        """Track hover inspection crosshair & channel in the interaction layer only."""
+        new_frac = None if cursor_frac is None else min(1.0, max(0.0, float(cursor_frac)))
+        new_ch = None if new_frac is None else channel
+        if new_frac == self._hover_cursor_frac and new_ch == self._hover_cursor_channel:
+            return
+        prev_frac = self._active_cursor_frac()
+        had_readout = self._last_readout_rect is not None
+        self._hover_cursor_frac = new_frac
+        self._hover_cursor_channel = new_ch
+        if not (self._cursor_readout_eligible() or had_readout):
+            return
+        curr_frac = self._active_cursor_frac()
+        canvas = self.canvas
+        if (
+            self._render_enabled
+            and self.isVisible()
+            and (not self._dirty or self._dirty_region is not None)
+            and self._renderer.has_cached_view(
+                canvas.width(), canvas.height(), canvas.devicePixelRatioF(),
+            )
+        ):
+            self._request_repaint(canvas.scrub_cursor_damage(prev_frac, curr_frac))
+        else:
+            self._request_repaint()
+
+    def _active_cursor_frac(self) -> float | None:
+        if self._scrub_active and self._scrub_cursor_frac is not None:
+            return self._scrub_cursor_frac
+        return self._hover_cursor_frac
+
+    def _active_cursor_channel(self) -> int | None:
+        channels = self._channels_to_draw()
+        if not channels:
+            return None
+        if len(channels) == 1:
+            return channels[0]
+        if self._compare_layout == "overlay":
+            return None
+        if self._hover_cursor_channel in channels:
+            return self._hover_cursor_channel
+        if self._hovered_channel in channels:
+            return self._hovered_channel
+        return None
+
+    def _cursor_readout_eligible(self) -> bool:
+        if self.sample_count <= 0 or not self._effective_layers():
+            return False
+        channels = self._channels_to_draw()
+        if not channels:
+            return False
+        if len(channels) == 1:
+            return True
+        if len(channels) <= 4:
+            if self._compare_layout == "overlay":
+                return True
+            return self._active_cursor_channel() is not None
+        if self._freeze_locked or self._scrub_active:
+            return self._active_cursor_channel() is not None
+        return False
+
+    def inspect_cursor_readout(
+        self,
+        cursor_frac: float,
+        *,
+        channel: int | None = None,
+    ) -> dict[str, object] | None:
+        """Query anti-gap per-layer values and quality states at `cursor_frac` in `[0, 1]`."""
+        eff_layers = self._effective_layers()
+        if not eff_layers or self.sample_count <= 0:
+            return None
+        vis_bounds = self.visible_time_bounds()
+        full_bounds = self.model.time_bounds(eff_layers)
+        if vis_bounds is None or full_bounds is None:
+            return None
+        t0, t1 = vis_bounds
+        span_s = max(1e-6, t1 - t0)
+        frac = min(1.0, max(0.0, float(cursor_frac)))
+        t_query = t0 + frac * span_s
+        t_latest = full_bounds[1]
+        rel_s = t_query - t_latest
+        if abs(rel_s) < 1e-6:
+            rel_s = 0.0
+        elif rel_s > 0.0:
+            rel_s = 0.0
+        if span_s < 1.0 - 1e-6 and abs(rel_s) < 1.0:
+            rel_ms = rel_s * 1000.0
+            rel_text = "0.0 ms" if abs(rel_ms) < 0.05 else f"{rel_ms:.1f} ms"
+        else:
+            rel_text = "0.000 s" if abs(rel_s) < 5e-4 else f"{rel_s:.3f} s"
+
+        filtered_unit = "无量纲" if self._is_filtered_normalized() else "µV"
+        short_names = {
+            "raw_arrival": "原始",
+            "unfiltered_grid": "网格",
+            "filtered": "滤波",
+        }
+
+        target_ch = channel if channel is not None else self._active_cursor_channel()
+        if target_ch is not None:
+            ch = int(target_ch)
+            layer_results: dict[str, dict[str, object]] = {}
+            fragments: list[str] = []
+            for layer in eff_layers:
+                short = short_names[layer]
+                if layer == "filtered" and self.is_preprocessing_disabled:
+                    item: dict[str, object] = {
+                        "state": "disabled",
+                        "value": None,
+                        "unit": filtered_unit,
+                        "sample_time_s": None,
+                        "status_label": "预处理已停用",
+                        "text": f"{short} 预处理已停用",
+                    }
+                else:
+                    sample = self.model.sample_layer_at_time(
+                        layer, t_query, ch, filtered_unit=filtered_unit,
+                    )
+                    if sample.state == "gap":
+                        frag = f"{short} 缺口（无数据）"
+                    elif sample.state == "warmup":
+                        frag = f"{short} 预热"
+                    elif sample.state == "interpolated" and sample.value is not None:
+                        frag = f"{short} {_format_cursor_value(sample.value, sample.unit)}（插值）"
+                    elif sample.value is not None:
+                        frag = f"{short} {_format_cursor_value(sample.value, sample.unit)}"
+                    else:
+                        frag = f"{short} 缺口（无数据）"
+                    item = {
+                        "state": sample.state,
+                        "value": sample.value,
+                        "unit": sample.unit,
+                        "sample_time_s": sample.sample_time_s,
+                        "status_label": sample.status_label,
+                        "text": frag,
+                    }
+                layer_results[layer] = item
+                fragments.append(str(item["text"]))
+
+            all_gap = bool(layer_results) and all(
+                item["state"] == "gap" for item in layer_results.values()
+            )
+            ch_label = f"CH{ch + 1:02d}"
+            display_text = (
+                f"{ch_label} {rel_text} · 缺口（无数据）"
+                if all_gap
+                else f"{ch_label} {rel_text} · {' · '.join(fragments)}"
+            )
+            return {
+                "cursor_frac": frac,
+                "t_query_s": t_query,
+                "rel_time_s": rel_s,
+                "rel_time_text": rel_text,
+                "channel": ch,
+                "channel_label": ch_label,
+                "all_gap": all_gap,
+                "layers": layer_results,
+                "display_text": display_text,
+            }
+
+        # Overlay multi-channel (2..4 channels) readout across visible channels on primary layer.
+        channels = self._channels_to_draw()
+        if self._compare_layout == "overlay" and 1 < len(channels) <= 4:
+            primary_layer = (
+                "filtered"
+                if ("filtered" in eff_layers and not self.is_preprocessing_disabled)
+                else eff_layers[0]
+            )
+            ch_results: dict[int, dict[str, object]] = {}
+            fragments = []
+            for ch in channels:
+                sample = self.model.sample_layer_at_time(
+                    primary_layer, t_query, ch, filtered_unit=filtered_unit,
+                )
+                ch_label = f"CH{ch + 1:02d}"
+                if sample.state == "gap":
+                    frag = f"{ch_label} 缺口"
+                elif sample.state == "warmup":
+                    frag = f"{ch_label} 预热"
+                elif sample.state == "interpolated" and sample.value is not None:
+                    frag = f"{ch_label} {_format_cursor_value(sample.value, sample.unit)}(插值)"
+                elif sample.value is not None:
+                    frag = f"{ch_label} {_format_cursor_value(sample.value, sample.unit)}"
+                else:
+                    frag = f"{ch_label} 缺口"
+                ch_results[ch] = {
+                    "state": sample.state,
+                    "value": sample.value,
+                    "unit": sample.unit,
+                    "sample_time_s": sample.sample_time_s,
+                    "status_label": sample.status_label,
+                    "text": frag,
+                }
+                fragments.append(frag)
+            all_gap = bool(ch_results) and all(
+                item["state"] == "gap" for item in ch_results.values()
+            )
+            display_text = (
+                f"{rel_text} · 缺口（无数据）"
+                if all_gap
+                else f"{rel_text} · {' · '.join(fragments)}"
+            )
+            return {
+                "cursor_frac": frac,
+                "t_query_s": t_query,
+                "rel_time_s": rel_s,
+                "rel_time_text": rel_text,
+                "channel": None,
+                "channel_label": f"同轴{len(channels)}",
+                "layer": primary_layer,
+                "all_gap": all_gap,
+                "channels": ch_results,
+                "display_text": display_text,
+            }
+        return None
+
+    def _cursor_readout_rect(
+        self,
+        plot_x0: float,
+        plot_y0: float,
+        plot_w: float,
+        plot_h: float,
+        text: str,
+    ) -> QRectF | None:
+        if not text or plot_h < 56.0 or plot_w < 140.0:
+            return None
+        fm = QFontMetrics(self._renderer.text_font(9))
+        pill_w = min(plot_w - 16.0, float(fm.horizontalAdvance(text) + 18))
+        return QRectF(plot_x0 + 8.0, plot_y0 + plot_h - 24.0, pill_w, 20.0)
+
+    def _draw_cursor_readout(
+        self,
+        painter: QPainter,
+        plot_x0: float,
+        plot_y0: float,
+        plot_w: float,
+        plot_h: float,
+        *,
+        accent_color: QColor,
+        border_color: QColor,
+        surface: QColor,
+        text_color: QColor,
+        warning_color: QColor,
+        warning_bg: QColor,
+        draw_hover_line: bool,
+    ) -> QRectF | None:
+        if not self._cursor_readout_eligible():
+            self._last_readout_rect = None
+            return None
+        frac = self._active_cursor_frac()
+        if frac is None:
+            self._last_readout_rect = None
+            return None
+        if draw_hover_line:
+            cx = plot_x0 + frac * plot_w
+            guide = QColor(accent_color)
+            guide.setAlpha(130)
+            painter.setPen(_pen(guide, 1.0, Qt.PenStyle.DashLine))
+            painter.drawLine(QPointF(cx, plot_y0 + 3), QPointF(cx, plot_y0 + plot_h - 3))
+        info = self.inspect_cursor_readout(frac)
+        if info is None:
+            self._last_readout_rect = None
+            return None
+        text = str(info["display_text"])
+        rect = self._cursor_readout_rect(plot_x0, plot_y0, plot_w, plot_h, text)
+        if rect is None:
+            self._last_readout_rect = None
+            return None
+        all_gap = bool(info["all_gap"])
+        bg = QColor(warning_bg if all_gap else surface)
+        bg.setAlpha(240)
+        border = (
+            warning_color
+            if all_gap
+            else (accent_color if self._freeze_locked else border_color)
+        )
+        fg = warning_color if all_gap else text_color
+        painter.save()
+        painter.setFont(self._renderer.text_font(9))
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        painter.setPen(_pen(border, 1.0))
+        painter.setBrush(bg)
+        painter.drawRoundedRect(rect, 5, 5)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
+        painter.setPen(fg)
+        painter.setClipRect(rect.adjusted(4.0, 0.0, -4.0, 0.0), Qt.ClipOperation.IntersectClip)
+        painter.drawText(
+            rect.adjusted(6.0, 0.0, -6.0, 0.0),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            text,
+        )
+        painter.restore()
+        self._last_readout_rect = QRectF(rect)
+        return rect
+
     def set_pan_offset(self, offset_samples: int) -> int:
         """Shift the displayed history window backward by `offset_samples` from latest."""
         clamped = min(max(0, int(offset_samples)), self._max_pan_offset())
@@ -1381,22 +1890,28 @@ class EmgWaveformMonitor(QWidget):
         return self._pan_offset_samples
 
     def end_scrub(self, *, emit_signal: bool = True) -> None:
-        """Release scrub freeze and immediately snap back to live trailing data."""
+        """Release scrub/locked freeze and immediately snap back to live trailing data."""
         was_active = self._scrub_active
+        was_locked = self._freeze_locked
         changed = (
             was_active
+            or was_locked
             or self._pan_offset_samples != 0
             or self._scrub_window_samples is not None
         )
         self._scrub_active = False
+        self._freeze_locked = False
         self._pan_offset_samples = 0
         self._scrub_window_samples = None
         self._scrub_cursor_frac = None
+        self._refresh_freeze_button()
         if changed:
             self._refresh_meta_labels()
             self._request_repaint()
         if emit_signal and was_active:
             self.scrub_state_changed.emit(False)
+        if emit_signal and was_locked:
+            self.freeze_locked_changed.emit(False)
 
     def _scale_steps(self) -> tuple[float, ...]:
         return _NORM_SCALE_STEPS if self.primary_unit == "无量纲" else _UV_SCALE_STEPS
@@ -1742,22 +2257,31 @@ class EmgWaveformMonitor(QWidget):
         self._last_secondary_bounds_symmetric = True
         self._channel_anomalies.clear()
         was_scrubbing = self._scrub_active
+        was_locked = self._freeze_locked
         self._scrub_active = False
+        self._freeze_locked = False
         self._pan_offset_samples = 0
         self._scrub_window_samples = None
         self._scrub_cursor_frac = None
+        self._hover_cursor_frac = None
+        self._hover_cursor_channel = None
+        self._last_readout_rect = None
+        self._refresh_freeze_button()
         self._sync_scale_combo_unit()
         self._refresh_processing_label()
         self._request_repaint()
         self._refresh_meta_labels()
         if was_scrubbing:
             self.scrub_state_changed.emit(False)
+        if was_locked:
+            self.freeze_locked_changed.emit(False)
         self.cleared.emit()
 
     def _refresh_meta_labels(self) -> None:
         # Never called from paint: explicit controls refresh immediately, batches at 12.5Hz.
         self._meta_dirty = False
         self._refresh_processing_label()
+        self._refresh_freeze_button()
         total_samples = self.sample_count
         if total_samples:
             self.display_y_bounds()
@@ -3130,19 +3654,32 @@ class EmgWaveformMonitor(QWidget):
     ):
         offset = self._clamped_pan_offset(visible_samples)
         offset_s = offset / max(1, self.sample_rate_hz)
-        hud_text = (
-            f"冻结回看 ({-offset_s:.2f} s) · 拖动/滚轮缩放 · 松开恢复最新"
-            if offset > 0
-            else "已冻结当前时刻 · 左右拖动/滚轮缩放 · 松开恢复最新"
-        )
-        bg = QColor(surface)
-        bg.setAlpha(232)
+        if self._freeze_locked:
+            hud_text = (
+                f"已冻结 {-offset_s:.2f} s（点击或按 Space 恢复实时）"
+                if offset > 0
+                else "已冻结（点击或按 Space 恢复实时）"
+            )
+            bg = QColor(self._renderer.colors.get("accent_soft", surface))
+            bg.setAlpha(242)
+            border_w = 1.4
+            fg = accent_color
+        else:
+            hud_text = (
+                f"冻结回看 ({-offset_s:.2f} s) · 拖动/滚轮缩放 · 松开恢复最新"
+                if offset > 0
+                else "已冻结当前时刻 · 左右拖动/滚轮缩放 · 松开恢复最新"
+            )
+            bg = QColor(surface)
+            bg.setAlpha(232)
+            border_w = 1.0
+            fg = text_color
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(_pen(accent_color, 1))
+        painter.setPen(_pen(accent_color, border_w))
         painter.setBrush(bg)
         painter.drawRoundedRect(hud_rect, 6, 6)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-        painter.setPen(text_color)
+        painter.setPen(fg)
         self._renderer.draw_hud_text(painter, hud_rect, hud_text)
 
     def _draw_time_axis(
@@ -3243,9 +3780,11 @@ class _WaveformCanvas(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self.setMinimumHeight(200)
         self.setMouseTracking(True)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setAccessibleName("EMG 波形画布")
         self._default_tooltip = (
-            "点左侧 CHxx 或双击放大单道 · 按住左键拖动回顾历史，滚轮缩放，松开回最新"
-            " · Ctrl+滚轮调幅"
+            "点左侧 CHxx 或双击放大单道 · 按住左键快看或点“冻结”/Space 锁定回看"
+            " · 滚轮缩放时间 · Ctrl+滚轮调幅 · Esc 恢复"
         )
         self._active_tooltip = self._default_tooltip
         self.setToolTip(self._default_tooltip)
@@ -3314,6 +3853,14 @@ class _WaveformCanvas(QWidget):
                 if hud is not None and m._scrub_cursor_crosses_hud(hud, cursor_x):
                     # Restore both label rendering paths, including the padded readback tile.
                     damage |= QRegion(hud.adjusted(-3, -3, 3, 3).toAlignedRect())
+        if m._last_readout_rect is not None:
+            damage |= QRegion(m._last_readout_rect.adjusted(-3, -3, 3, 3).toAlignedRect())
+        if current is not None and m._cursor_readout_eligible():
+            info = m.inspect_cursor_readout(current)
+            if info is not None:
+                new_rect = m._cursor_readout_rect(x, y, w, h, str(info["display_text"]))
+                if new_rect is not None:
+                    damage |= QRegion(new_rect.adjusted(-3, -3, 3, 3).toAlignedRect())
         return damage
 
     def resizeEvent(self, event) -> None:  # noqa: N802
@@ -3327,6 +3874,9 @@ class _WaveformCanvas(QWidget):
             _plot_x0, _plot_y0, plot_w, _plot_h = self.monitor._plot_geometry(
                 self.width(), self.height()
             )
+            _in_gutter, drag_row = self._hit_test(x, y)
+            if drag_row is not None:
+                self.monitor._hover_cursor_channel = drag_row
             self.monitor.set_scrub_cursor_frac(self._cursor_frac(x))
             dx = x - self._drag_start_x
             vis = max(1, self.monitor._visible_count())
@@ -3347,10 +3897,40 @@ class _WaveformCanvas(QWidget):
             if new_hover != self.monitor._hovered_channel:
                 self.monitor._hovered_channel = new_hover
                 self.monitor._request_repaint()
+            plot_x0, plot_y0, plot_w, plot_h = self.monitor._plot_geometry(
+                self.width(), self.height()
+            )
+            in_plot = (
+                not in_gutter
+                and plot_x0 < x <= plot_x0 + plot_w
+                and plot_y0 <= y <= plot_y0 + plot_h
+            )
+            if in_plot:
+                frac = self._cursor_frac(x)
+                if self.monitor.is_freeze_locked:
+                    self.monitor._hover_cursor_channel = row
+                    self.monitor._hover_cursor_frac = frac
+                    self.monitor.set_scrub_cursor_frac(frac)
+                else:
+                    self.monitor.set_hover_cursor(frac, row)
+            else:
+                if self.monitor.is_freeze_locked:
+                    self.monitor._hover_cursor_frac = None
+                    self.monitor._hover_cursor_channel = None
+                    self.monitor.set_scrub_cursor_frac(None)
+                else:
+                    self.monitor.set_hover_cursor(None, None)
             self._update_hover_tooltip(row)
-            if in_gutter and row is not None:
+            hud_rect = (
+                self.monitor._scrub_hud_rect(plot_x0, plot_y0, plot_w)
+                if self.monitor.is_freeze_locked
+                else None
+            )
+            if hud_rect is not None and hud_rect.contains(QPointF(x, y)):
                 self.setCursor(Qt.CursorShape.PointingHandCursor)
-            elif not in_gutter and y >= _TOP_PAD_PX and y <= self.height() - _BOTTOM_AXIS_PX:
+            elif in_gutter and row is not None:
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+            elif in_plot:
                 self.setCursor(Qt.CursorShape.OpenHandCursor)
             else:
                 self.unsetCursor()
@@ -3360,6 +3940,12 @@ class _WaveformCanvas(QWidget):
         if self.monitor._hovered_channel is not None:
             self.monitor._hovered_channel = None
             self.monitor._request_repaint()
+        if self.monitor.is_freeze_locked and not self._scrub_drag_active:
+            self.monitor._hover_cursor_frac = None
+            self.monitor._hover_cursor_channel = None
+            self.monitor.set_scrub_cursor_frac(None)
+        elif not self._scrub_drag_active:
+            self.monitor.set_hover_cursor(None, None)
         self._update_hover_tooltip(None)
         if not self._scrub_drag_active:
             self.unsetCursor()
@@ -3378,13 +3964,21 @@ class _WaveformCanvas(QWidget):
                         self.monitor.set_focused_channel(row)
                     event.accept()
                     return
-            plot_x0, plot_y0, _plot_w, plot_h = self.monitor._plot_geometry(
+            plot_x0, plot_y0, plot_w, plot_h = self.monitor._plot_geometry(
                 self.width(), self.height()
             )
+            if self.monitor.is_freeze_locked:
+                hud_rect = self.monitor._scrub_hud_rect(plot_x0, plot_y0, plot_w)
+                if hud_rect is not None and hud_rect.contains(QPointF(x, y)):
+                    self.monitor.set_freeze_locked(False)
+                    event.accept()
+                    return
             if x > plot_x0 and plot_y0 <= y <= plot_y0 + plot_h:
                 self._scrub_drag_active = True
                 self._drag_start_x = x
                 self._drag_start_offset = self.monitor.pan_offset_samples
+                if row is not None:
+                    self.monitor._hover_cursor_channel = row
                 self.monitor.begin_scrub(self._cursor_frac(x))
                 self.setCursor(Qt.CursorShape.ClosedHandCursor)
                 event.accept()
@@ -3394,7 +3988,8 @@ class _WaveformCanvas(QWidget):
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton and self._scrub_drag_active:
             self._scrub_drag_active = False
-            self.monitor.end_scrub()
+            if not self.monitor.is_freeze_locked:
+                self.monitor.end_scrub()
             x = event.position().x()
             y = event.position().y()
             in_gutter, row = self._hit_test(x, y)
@@ -3408,24 +4003,61 @@ class _WaveformCanvas(QWidget):
             return
         super().mouseReleaseEvent(event)
 
+    def focusInEvent(self, event) -> None:  # noqa: N802
+        self.monitor._request_repaint()
+        super().focusInEvent(event)
+
     def focusOutEvent(self, event) -> None:  # noqa: N802
         if self._scrub_drag_active:
             self._scrub_drag_active = False
-            self.monitor.end_scrub()
+            if not self.monitor.is_freeze_locked:
+                self.monitor.end_scrub()
             self.unsetCursor()
+        self.monitor._request_repaint()
         super().focusOutEvent(event)
 
     def hideEvent(self, event) -> None:  # noqa: N802
         if self._scrub_drag_active:
             self._scrub_drag_active = False
-            self.monitor.end_scrub(emit_signal=False)
+            if not self.monitor.is_freeze_locked:
+                self.monitor.end_scrub(emit_signal=False)
             self.unsetCursor()
         super().hideEvent(event)
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:  # noqa: N802
+        key = event.key()
+        if key == Qt.Key.Key_Space:
+            if self.monitor.sample_count > 0 or self.monitor.is_freeze_locked:
+                self.monitor.toggle_freeze_locked()
+                event.accept()
+                return
+        elif key == Qt.Key.Key_Escape:
+            if self.monitor.is_freeze_locked or self.monitor.is_scrubbing:
+                self._scrub_drag_active = False
+                self.monitor.set_freeze_locked(False)
+                event.accept()
+                return
+            if self.monitor.focused_channel is not None:
+                self.monitor.set_focused_channel(None)
+                event.accept()
+                return
+        elif key in (Qt.Key.Key_Up, Qt.Key.Key_Left):
+            if self.monitor.focused_channel is not None:
+                self.monitor.step_focused_channel(-1)
+                event.accept()
+                return
+        elif key in (Qt.Key.Key_Down, Qt.Key.Key_Right):
+            if self.monitor.focused_channel is not None:
+                self.monitor.step_focused_channel(1)
+                event.accept()
+                return
+        super().keyPressEvent(event)
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:  # noqa: N802
         if event.button() == Qt.MouseButton.LeftButton and self.monitor.sample_count > 0:
             self._scrub_drag_active = False
-            self.monitor.end_scrub()
+            if not self.monitor.is_freeze_locked:
+                self.monitor.end_scrub()
             _in_gutter, row = self._hit_test(event.position().x(), event.position().y())
             if row is not None:
                 if self.monitor.focused_channel is not None:

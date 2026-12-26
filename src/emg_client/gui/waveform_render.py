@@ -622,17 +622,54 @@ class WaveformRenderer:
     def _interaction(self, p, width, height, *, layered):
         m, c = self.monitor, self.colors
         if not self._bounds:
+            m._last_readout_rect = None
+            if m.canvas.hasFocus():
+                self._draw_focus_ring(
+                    p,
+                    QRectF(5.0, 5.0, max(18.0, width - 10.0), max(18.0, height - 10.0)),
+                    11.0,
+                )
             return
         if layered and m._hovered_channel is not None:
             self._hover(p, width, height)
+        x, y, w, h = m._plot_geometry(width, height)
         if m.is_scrubbing:
-            x, y, w, h = m._plot_geometry(width, height)
             if layered:
                 self._scrub(p, width, height, x, y, w, h)
             else:
                 p.setFont(self.font)
                 m._draw_scrub_hud(p, x, y, w, h, m._visible_count(),
                                   c["accent"], c["surface"], c["text"])
+        m._draw_cursor_readout(
+            p,
+            x,
+            y,
+            w,
+            h,
+            accent_color=c["accent"],
+            border_color=c["border"],
+            surface=c["surface"],
+            text_color=c["text"],
+            warning_color=c["warning"],
+            warning_bg=c["warning_bg"],
+            draw_hover_line=not (m.is_scrubbing and m._scrub_cursor_frac is not None),
+        )
+        if m.canvas.hasFocus():
+            self._draw_focus_ring(
+                p,
+                QRectF(x + 1.0, y + 1.0, max(2.0, w - 2.0), max(2.0, h - 2.0)),
+                9.0,
+            )
+
+    def _draw_focus_ring(self, p: QPainter, rect: QRectF, radius: float) -> None:
+        focus_col = QColor(self.colors["focus"])
+        focus_col.setAlpha(215)
+        p.save()
+        p.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+        p.setPen(QPen(focus_col, 1.5))
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawRoundedRect(rect, radius, radius)
+        p.restore()
 
     def _hover(self, p, width, height):
         m = self.monitor
@@ -768,7 +805,7 @@ class WaveformRenderer:
         if different_dpi or crosses:
             m._draw_scrub_label(p, rect, m._visible_count(), c["accent"], c["surface"], c["text"])
             return
-        key = (self._frame_key, m._hovered_channel)
+        key = (self._frame_key, m._hovered_channel, m.is_freeze_locked)
         if key != self._hud_key:
             self._layers.pop("hud", None)
             pixels = frame.copy(tile_rect)
@@ -821,7 +858,8 @@ class WaveformRenderer:
         source = tile.translated(int(transform.dx()), int(transform.dy()))
         if not self._source_covered(raster, engine, source):
             return False
-        key = (self._frame_key, m._hovered_channel, raster.format(), device.devType(),
+        key = (self._frame_key, m._hovered_channel, m.is_freeze_locked,
+               raster.format(), device.devType(),
                device.logicalDpiX(), device.logicalDpiY(), p.font(),
                p.layoutDirection(), p.renderHints())
         if key != self._cross_hud_key:

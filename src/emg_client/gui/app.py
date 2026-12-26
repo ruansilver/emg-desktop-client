@@ -139,43 +139,81 @@ class EmgZoomDialog(QDialog):
         self.setMinimumSize(860, 520)
 
         root = QVBoxLayout(self)
-        root.setContentsMargins(14, 12, 14, 12)
-        root.setSpacing(10)
+        root.setContentsMargins(10, 6, 10, 6)
+        root.setSpacing(6)
 
         card = QFrame(self)
         card.setProperty("role", "monitorPane")
         card_layout = QVBoxLayout(card)
-        card_layout.setContentsMargins(12, 10, 12, 12)
-        card_layout.setSpacing(8)
+        card_layout.setContentsMargins(10, 6, 10, 6)
+        card_layout.setSpacing(4)
 
         hdr = QHBoxLayout()
-        hdr.setSpacing(8)
+        hdr.setContentsMargins(0, 0, 0, 0)
+        hdr.setSpacing(6)
         hdr.addWidget(_label("EMG 波形放大视图", "monitorTitle"))
         self.view_pill = StatusPill("16 通道总览")
+        self.view_pill.setToolTip(
+            "点选下方 2~16 个通道即可对比 · 按住左键快看或点“冻结”/Space 锁定回看"
+        )
         hdr.addWidget(self.view_pill)
+
+        self.stacked_mode_btn = QPushButton("分行对比", card)
+        self.stacked_mode_btn.setProperty("role", "compactGhost")
+        self.stacked_mode_btn.setCheckable(True)
+        self.stacked_mode_btn.setChecked(True)
+        self.stacked_mode_btn.setToolTip("每个对比通道占一行，时间轴严格对齐")
+
+        self.overlay_mode_btn = QPushButton("同轴叠加", card)
+        self.overlay_mode_btn.setProperty("role", "compactGhost")
+        self.overlay_mode_btn.setCheckable(True)
+        self.overlay_mode_btn.setToolTip("同一坐标系彩色叠加多通道波形，直接观察同步与幅值差异")
+
+        self.per_ch_scale_btn = QPushButton("各道独立", card)
+        self.per_ch_scale_btn.setProperty("role", "compactGhost")
+        self.per_ch_scale_btn.setCheckable(True)
+        self.per_ch_scale_btn.setToolTip(
+            "各道独立刻度：分行对比时各通道独立自适应居中；关闭则共用同一幅度刻度便于比较强弱"
+        )
+
+        self.preset_4ch_btn = QPushButton("前 4 道", card)
+        self.preset_4ch_btn.setProperty("role", "compactGhost")
+        self.preset_4ch_btn.setToolTip("快速对比 CH01~CH04")
+
+        hdr.addWidget(self.stacked_mode_btn)
+        hdr.addWidget(self.overlay_mode_btn)
+        hdr.addWidget(self.per_ch_scale_btn)
+        hdr.addWidget(self.preset_4ch_btn)
         hdr.addStretch(1)
 
-        self.all_btn = QPushButton("全 16 通道")
-        self.all_btn.setProperty("role", "ghost")
-        self.focus_ch_btn = QPushButton("放大当前通道")
-        self.focus_ch_btn.setProperty("role", "ghost")
-        close_btn = QPushButton("关闭")
-        close_btn.setProperty("role", "ghost")
+        self.all_btn = QPushButton("全 16 通道", card)
+        self.all_btn.setProperty("role", "compactGhost")
+        self.prev_ch_btn = QPushButton("◀", card)
+        self.prev_ch_btn.setProperty("role", "compactGhost")
+        self.prev_ch_btn.setFixedWidth(26)
+        self.prev_ch_btn.setAccessibleName("上一通道")
+        self.prev_ch_btn.setToolTip("查看上一通道（单通道下也可用 ↑/← 切换）")
+        self.prev_ch_btn.hide()
+        self.focus_ch_btn = QPushButton("放大当前通道", card)
+        self.focus_ch_btn.setProperty("role", "compactGhost")
+        close_btn = QPushButton("关闭", card)
+        close_btn.setProperty("role", "compactGhost")
         close_btn.clicked.connect(self.close)
         hdr.addWidget(self.all_btn)
+        hdr.addWidget(self.prev_ch_btn)
         hdr.addWidget(self.focus_ch_btn)
         hdr.addWidget(close_btn)
         card_layout.addLayout(hdr)
 
         compare_frame = QFrame(card)
         compare_frame.setProperty("role", "subtleCard")
-        cmp_box = QVBoxLayout(compare_frame)
-        cmp_box.setContentsMargins(10, 6, 10, 6)
-        cmp_box.setSpacing(6)
-
-        chips_row = QHBoxLayout()
+        chips_row = QHBoxLayout(compare_frame)
+        chips_row.setContentsMargins(8, 3, 8, 3)
         chips_row.setSpacing(4)
-        chips_lbl = _label("多通道对比", "caption")
+        chips_lbl = _label("通道对比", "caption")
+        chips_lbl.setToolTip(
+            "点选 2~16 个通道即可对比 · 左键按住波形快看，或点“冻结”/Space 锁定回看（Esc 退出）"
+        )
         chips_row.addWidget(chips_lbl)
         self.channel_chips: list[QPushButton] = []
         for ch in range(source.channels):
@@ -183,49 +221,12 @@ class EmgZoomDialog(QDialog):
             chip.setProperty("role", "chipToggle")
             chip.setCheckable(True)
             chip.setFixedWidth(28)
+            chip.setFixedHeight(22)
             chip.setAccessibleName(f"对比通道 CH{ch + 1:02d}")
             chip.setToolTip(f"勾选或取消 CH{ch + 1:02d}（选中多个通道时自动开启多通道对比）")
             self.channel_chips.append(chip)
             chips_row.addWidget(chip)
         chips_row.addStretch(1)
-        cmp_box.addLayout(chips_row)
-
-        mode_row = QHBoxLayout()
-        mode_row.setSpacing(6)
-        self.preset_4ch_btn = QPushButton("前 4 道对比", compare_frame)
-        self.preset_4ch_btn.setProperty("role", "compactGhost")
-        self.preset_4ch_btn.setToolTip("快速对比 CH01~CH04")
-
-        self.stacked_mode_btn = QPushButton("分行对比", compare_frame)
-        self.stacked_mode_btn.setProperty("role", "compactGhost")
-        self.stacked_mode_btn.setCheckable(True)
-        self.stacked_mode_btn.setChecked(True)
-        self.stacked_mode_btn.setToolTip("每个对比通道占一行，时间轴严格对齐")
-
-        self.overlay_mode_btn = QPushButton("同轴叠加", compare_frame)
-        self.overlay_mode_btn.setProperty("role", "compactGhost")
-        self.overlay_mode_btn.setCheckable(True)
-        self.overlay_mode_btn.setToolTip("同一坐标系彩色叠加多通道波形，直接观察同步与幅值差异")
-
-        self.per_ch_scale_btn = QPushButton("各道独立刻度", compare_frame)
-        self.per_ch_scale_btn.setProperty("role", "compactGhost")
-        self.per_ch_scale_btn.setCheckable(True)
-        self.per_ch_scale_btn.setToolTip(
-            "分行对比时各通道独立自适应居中；关闭则共用同一幅度刻度便于比较强弱"
-        )
-
-        cmp_hint = _label(
-            "提示：点选 2~16 个通道即可对比 · 左键按住波形可冻结并拖动回看历史",
-            "caption",
-        )
-        mode_row.addWidget(_label("对比布局", "caption"))
-        mode_row.addWidget(self.stacked_mode_btn)
-        mode_row.addWidget(self.overlay_mode_btn)
-        mode_row.addWidget(self.per_ch_scale_btn)
-        mode_row.addWidget(self.preset_4ch_btn)
-        mode_row.addStretch(1)
-        mode_row.addWidget(cmp_hint)
-        cmp_box.addLayout(mode_row)
         card_layout.addWidget(compare_frame)
 
         self.monitor = EmgWaveformMonitor(
@@ -237,6 +238,8 @@ class EmgZoomDialog(QDialog):
             model=source.model,
         )
         self.monitor.set_per_channel_scale_control_visible(False)
+        self.monitor.set_channel_control_visible(False)
+        self.monitor.set_compact_toolbar_mode(True)
         self.monitor.sync_from(source)
         card_layout.addWidget(self.monitor, 1)
         root.addWidget(card, 1)
@@ -249,6 +252,7 @@ class EmgZoomDialog(QDialog):
         self.per_ch_scale_btn.toggled.connect(self.monitor.set_per_channel_scale)
 
         self.all_btn.clicked.connect(self._reset_all_channels)
+        self.prev_ch_btn.clicked.connect(self._step_prev_channel)
         self.focus_ch_btn.clicked.connect(self._step_next_channel)
         self.monitor.channel_focus_changed.connect(self._sync_compare_controls)
         self.monitor.visible_channels_changed.connect(self._sync_compare_controls)
@@ -273,6 +277,9 @@ class EmgZoomDialog(QDialog):
 
     def _select_overlay_layout(self) -> None:
         self.monitor.set_compare_layout("overlay")
+
+    def _step_prev_channel(self) -> None:
+        self.monitor.step_focused_channel(-1)
 
     def _step_next_channel(self) -> None:
         self.monitor.step_focused_channel(1)
@@ -333,6 +340,7 @@ class EmgZoomDialog(QDialog):
         self.overlay_mode_btn.setEnabled(multi_active)
         self.per_ch_scale_btn.setEnabled(multi_active and layout == "stacked")
 
+        self.prev_ch_btn.setVisible(ch is not None)
         if ch is not None:
             self.view_pill.set_status(f"单通道放大 · CH{ch + 1:02d}", "accent")
             self.all_btn.setEnabled(True)
