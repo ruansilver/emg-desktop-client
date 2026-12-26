@@ -14,18 +14,24 @@
 
 ## 下载
 
-当前版本 **v1.2.2**。应用包已包含运行环境和手部模型，解压后即可启动，无需单独安装 Python。
+当前版本 **v1.2.3**。应用包已包含运行环境和手部模型，解压后即可启动，无需单独安装 Python。
 
-> **重要兼容性提示**：`v1.2.2`（基于 `1.2.1` 纯 V5 协议基线，修复旧版 `settings.json` 升级启动迁移）为**纯 V5 协议**版本（`0xFADE`：`FAD0～FAD3`），已移除旧版 `0x02/0x03/0x04` 与 JSON 通道，须与 **1.2.1 固件**及 **1.2.1 配套平台**配合使用。尚未升级固件的存量旧版腕带请继续使用 [v1.1.4](https://github.com/ruansilver/emg-desktop-client/releases/tag/v1.1.4)。
+> **兼容性提示**　v1.2.3 仅支持 V5 协议，须配合 **1.2.1 固件**和 **1.2.1 平台**使用。尚未升级固件的旧版腕带请继续使用 [v1.1.4](https://github.com/ruansilver/emg-desktop-client/releases/tag/v1.1.4)。
 
 | 平台 | 应用包 | 启动方式 |
 | --- | --- | --- |
-| **Windows · x64** | [下载 Windows ZIP](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.2.2/emg-desktop-client-1.2.2-windows-x64.zip) | 解压完整目录，运行 `EMGDesktop/EMGDesktop.exe` |
-| **macOS · Apple Silicon** | [下载 Mac ARM64 ZIP](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.2.2/emg-desktop-client-1.2.2-darwin-arm64.zip) | 解压后打开 `EMGDesktop.app` |
+| **Windows · x64** | [下载 Windows ZIP](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.2.3/emg-desktop-client-1.2.3-windows-x64.zip) | 解压完整目录，运行 `EMGDesktop/EMGDesktop.exe` |
+| **macOS · Apple Silicon** | [下载 Mac ARM64 ZIP](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.2.3/emg-desktop-client-1.2.3-darwin-arm64.zip) | 解压后打开 `EMGDesktop.app` |
 
 Mac 面向 M4 等 Apple Silicon 设备，需要 macOS 13 或更高版本。Linux 当前使用源码运行。
 
 应用包的 SHA-256 校验文件与版本说明随每次发布提供。[查看全部发布文件](https://github.com/ruansilver/emg-desktop-client/releases/latest)
+
+### v1.2.3 更新
+
+- 连接腕带后，工作台会核对采样配置和当前数据流的首个有效包。降低采样率时，可以先查看输出频率和滤波参数的变化，再决定是否应用。
+- 波形支持冻结、光标读数和双纵轴。聚焦波形后按空格键可冻结或恢复实时显示，后台继续采集。光标会区分缺口、插值和预热状态。
+- 停采摘要按本场实验包核对原始数据行数，分别显示设备缺槽和写队列丢样，并说明保存位置及上传限制。[完整更新说明](packaging/RELEASE-1.2.3.md)
 
 ## 功能一览
 
@@ -47,7 +53,7 @@ Mac 面向 M4 等 Apple Silicon 设备，需要 macOS 13 或更高版本。Linux
 连接真实设备时，准备已刷入 **1.2.1 固件** 的兼容 BLE 腕带和摄像头（纯肌电模式无需摄像头），并允许应用访问蓝牙与相机。
 
 1. 在 **EMG 设备** 中将数据源切换为 **蓝牙腕带**，点击 **扫描设备**。
-2. 选择腕带并点击 **连接**，核对 V5 协议能力协商并等待工作台显示实时波形。
+2. 选择腕带并点击 **连接**。硬件采样率可选 250、500、1000、1200 或 2000 Hz。等待配置回读和首个有效数据包，确认实时波形和到达率。
 3. 在 **摄像头与 MediaPipe** 中选择实体摄像头，确认 **预览就绪**（若使用 **纯肌电模式** 可跳过本步）。
 4. 选择采集模式（连续 / 离散 / 纯肌电）。使用离散模式时，先配置动作标签并点击 **生成列表**。
 5. 点击 **开始采集**（默认主力配置 `1000 Hz` / `20–450 Hz` 带通 / 关陷波 / `720p @ 30 FPS`），结束后点击 **停止采集**，等待排空与封包完成。
@@ -67,9 +73,9 @@ Mac 面向 M4 等 Apple Silicon 设备，需要 macOS 13 或更高版本。Linux
 
 ## 版本状态
 
-- **Linux（Ubuntu 24.04.5 × BlueZ `hci0`）**：已在 1.2.1 绿色测试板（固件 `ff00832a`）完成 `500 Hz` 与 `1000 Hz` 的 `30 s → 5 min → 30 min` 四进程真机稳态落盘验收（全程 `S == U == W` 零意外缺样、零断连、零溢出、零时序告警），并通过真实三模式包 × 平台 1.2.1 端到端闭环。
-- **Windows x64 / macOS ARM64**：原生应用包在 GitHub Actions 原生环境通过启动自检、真实手部模型 CPU 推理、四进程 smoke 与摄像头枚举检查；**目标机实体蓝牙腕带、多摄像头与 30 分钟稳态采集仍待现场验收**，暂不列入已验证支持矩阵。
-- Windows 应用尚未签名，Mac 采用 ad-hoc 签名且尚未完成 Apple 公证，首次打开时可能出现系统安全提示。每个版本的验证范围随发布记录提供。[查看 v1.2.2 说明](https://github.com/ruansilver/emg-desktop-client/releases/tag/v1.2.2)
+- **Linux** 的真机记录来自 1.2.1 基线。在 Ubuntu 24.04.5、BlueZ `hci0` 和绿色测试板（固件 `ff00832a`）组合上，500 Hz 与 1000 Hz 分别通过 30 秒、5 分钟和 30 分钟落盘验收。本次仅做离线回归。
+- **Windows x64 / macOS ARM64** 应用包通过 GitHub Actions 原生环境进行启动自检、手部模型 CPU 推理、四进程启动退出与摄像头枚举检查。目标机实体蓝牙腕带、多摄像头与 30 分钟稳态采集仍待现场验收。
+- Windows 应用尚未签名，Mac 采用 ad-hoc 签名且尚未完成 Apple 公证，首次打开时可能出现系统安全提示。每个版本的验证范围随发布记录提供。[查看 v1.2.3 说明](https://github.com/ruansilver/emg-desktop-client/releases/tag/v1.2.3)
 
 升级前请先确认配套平台已升级至 1.2.1，停止采集并保留原应用目录、配置与实验数据，再将新版本解压到独立目录。尚未升级固件的存量旧版腕带请保留并使用 [v1.1.4](https://github.com/ruansilver/emg-desktop-client/releases/tag/v1.1.4)。
 

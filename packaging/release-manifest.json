@@ -1,11 +1,15 @@
 {
   "application": "emg-desktop-client",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "delivery_kind": "native_windows_x64_and_macos_arm64",
   "acceptance_as_of": "2026-12-26",
   "acceptance_status": "see_per_artifact_validation",
   "changes": [
-    "Fix startup crash when upgrading from legacy v1.0.x/v1.1.x settings.json (auto-migrate/clamp reorder_window_seconds > 0.5 s, allow_static_upsampling=true, upsampling target_sample_rate_hz > sample_rate_hz with Nyquist adjustment, tick_unit=ms, waveform_refresh_hz > 60, discrete max_actions_per_session, and UTF-8 BOM files)",
+    "Restrict BLE hardware rates to 250, 500, 1000, 1200 and 2000 Hz, confirm dependent changes before downgrading, and require configuration readback and a valid first packet on the current stream before recording",
+    "Track each gap deadline, preserve stream origins and MARK boundaries, and check raw coverage against the current bundle while separating device gaps from writer drops",
+    "Offer interactive repair with a backup for legacy bandpass and trial timing conflicts, and keep the selected discrete plan consistent through recording start",
+    "Show per-session save and upload feedback, preserve unpacked paths, and include sessions missing both quality states in the unknown filter",
+    "Add waveform freeze, gap-aware cursor readings, separate voltage and normalized axes, keyboard controls and a mode-aware parameter drawer",
     "Pure V5 binary BLE protocol (0xFADE: FAD0 capability check, FAD1/FAD2 idempotent serial control transactions, FAD3 20-byte header data stream); legacy 0x02/0x03/0x04 and JSON paths removed",
     "Gap-only bounded reorder window (default 150 ms, configurable 0.0-0.5 s) with immediate pass-through for continuous packets and decoupled MARK stop draining",
     "V5 slot-direct 1:1 grid mapping and slot-aligned Kaiser-FIR downsampling with bounded gap handling, explicit uV/dimensionless output units, and 200 ms raw-slot quality verification",
@@ -26,7 +30,7 @@
   "platforms": {
     "ubuntu": {
       "adapter": "v4l2/bluez",
-      "validation": "Verified on Ubuntu 24.04.5 x86_64 with BlueZ hci0 and 1.2.1 firmware test board (ff00832a): 500 Hz and 1000 Hz 30 s -> 5 min -> 30 min steady-state zero-drop (S == U == W), EXP-06 720p vs 1080p load comparison, and real 3-mode platform 1.2.1 end-to-end verification; full offline check.py green"
+      "validation": "Offline regression for 1.2.3. Historical 1.2.1 hardware baseline on Ubuntu 24.04.5 x86_64 with BlueZ hci0 and test board ff00832a passed 500 Hz and 1000 Hz steady-state runs of 30 s, 5 min and 30 min (S == U == W), the 720p vs 1080p load comparison and three-mode platform verification."
     },
     "windows": {
       "adapter": "msmf/winrt",
