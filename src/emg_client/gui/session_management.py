@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSpinBox,
     QSplitter,
     QTextEdit,
@@ -44,9 +45,13 @@ from emg_client.cloud.upload_worker import (
 )
 from emg_client.config.models import AppConfig
 from emg_client.gui.account_dialogs import AccountController
-from emg_client.gui.components import CollapsibleSectionCard, StatusPill
+from emg_client.gui.components import CollapsibleSectionCard, FlowLayout, StatusPill
 from emg_client.gui.session_inspector import SessionInspector
-from emg_client.gui.session_model import SessionTableModel, SessionTableView
+from emg_client.gui.session_model import (
+    QUALITY_FILTER_OPTIONS,
+    SessionTableModel,
+    SessionTableView,
+)
 from emg_client.gui.session_model import format_bytes as _format_bytes
 from emg_client.gui.session_tasks import SessionBackend
 from emg_client.gui.task_coordinator import TaskMailbox, TaskSignals
@@ -160,9 +165,8 @@ class SessionManagementPanel(QWidget):
         self.upload_filter.addItem("已上传", True)
         self.upload_filter.setAccessibleName("上传状态筛选")
         self.quality_filter = QComboBox()
-        self.quality_filter.addItem("全部质量", "all")
-        for state in ("TRACKED", "WEAK", "NO_HAND", "unknown"):
-            self.quality_filter.addItem(state, state)
+        for label, value in QUALITY_FILTER_OPTIONS:
+            self.quality_filter.addItem(label, value)
         self.quality_filter.setAccessibleName("质量筛选")
         self.refresh_button = QPushButton("刷新台账")
         self.refresh_button.clicked.connect(self.refresh)
@@ -289,8 +293,8 @@ class SessionManagementPanel(QWidget):
             SessionTableModel.NAME_COLUMN, QHeaderView.ResizeMode.Stretch,
         )
         for col, width in (
-            (SessionTableModel.MODE_COLUMN, 54), (SessionTableModel.SUBJECT_COLUMN, 79),
-            (SessionTableModel.QUALITY_COLUMN, 92), (SessionTableModel.SIZE_COLUMN, 92),
+            (SessionTableModel.MODE_COLUMN, 62), (SessionTableModel.SUBJECT_COLUMN, 79),
+            (SessionTableModel.QUALITY_COLUMN, 114), (SessionTableModel.SIZE_COLUMN, 92),
             (SessionTableModel.UPLOAD_COLUMN, 96),
         ):
             tbl_header.setSectionResizeMode(col, QHeaderView.ResizeMode.Fixed)
@@ -439,13 +443,13 @@ class SessionManagementPanel(QWidget):
         loc_box.addLayout(tag_row)
 
         self.tags_container = QWidget()
-        self.tags_chip_row = QHBoxLayout(self.tags_container)
-        self.tags_chip_row.setContentsMargins(0, 0, 0, 0)
-        self.tags_chip_row.setSpacing(6)
+        self.tags_container.setSizePolicy(
+            QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred
+        )
+        self.tags_chip_row = FlowLayout(self.tags_container, h_spacing=6, v_spacing=4)
         self.empty_tags_label = QLabel("暂无标签")
         self.empty_tags_label.setProperty("role", "caption")
         self.tags_chip_row.addWidget(self.empty_tags_label)
-        self.tags_chip_row.addStretch(1)
         loc_box.addWidget(self.tags_container)
 
         file_buttons = QHBoxLayout()
@@ -1664,7 +1668,8 @@ class SessionManagementPanel(QWidget):
         if record is None or not record.tags:
             self.empty_tags_label.show()
             self.tags_chip_row.addWidget(self.empty_tags_label)
-            self.tags_chip_row.addStretch(1)
+            self.tags_chip_row.invalidate()
+            self.tags_container.updateGeometry()
             return
         self.empty_tags_label.hide()
         for name, value in sorted(record.tags.items()):
@@ -1675,7 +1680,8 @@ class SessionManagementPanel(QWidget):
             chip.setToolTip(f"点击移除标签「{name}」")
             chip.clicked.connect(self._on_tag_chip_clicked)
             self.tags_chip_row.addWidget(chip)
-        self.tags_chip_row.addStretch(1)
+        self.tags_chip_row.invalidate()
+        self.tags_container.updateGeometry()
 
     def _on_tag_chip_clicked(self) -> None:
         btn = self.sender()

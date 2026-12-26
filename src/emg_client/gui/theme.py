@@ -100,6 +100,12 @@ def _stylesheet(tokens: dict[str, str]) -> str:
         border: 1px solid {tokens['border']};
         border-radius: 14px;
     }}
+    QFrame#parameterDrawer[overlay="true"] {{
+        border: 1px solid {tokens['border']};
+        border-left: 3px solid {tokens['accent']};
+        border-top-right-radius: 0px;
+        border-bottom-right-radius: 0px;
+    }}
     QFrame[role="monitorPane"] {{
         background: {tokens['surface']};
         border: 1px solid {tokens['border']};
@@ -189,10 +195,6 @@ def _stylesheet(tokens: dict[str, str]) -> str:
         color: {tokens['text']};
         font-size: 12px;
         font-weight: 500;
-    }}
-    QLabel[role="metric"][clickable="true"]:hover,
-    QFrame[role="metric"][clickable="true"]:hover {{
-        border-color: {tokens['accent']};
     }}
     QFrame[role="banner"] {{
         background: {tokens['surface']};
@@ -538,6 +540,15 @@ def _stylesheet(tokens: dict[str, str]) -> str:
             f'QFrame[role="metric"][tone="{tone}"] QLabel {{'
             f'color: {tokens[tone]}; }}\n'
         )
+    rules += (
+        f'QLabel[role="metric"][clickable="true"]:hover, '
+        f'QFrame[role="metric"][clickable="true"]:hover {{'
+        f'border-color: {tokens["accent"]}; }}\n'
+        f'QLabel[role="metric"][clickable="true"]:focus {{'
+        f'border: 2px solid {tokens["focus"]}; padding: 1px 8px; outline: none; }}\n'
+        f'QFrame[role="metric"][clickable="true"]:focus {{'
+        f'border: 2px solid {tokens["focus"]}; outline: none; }}\n'
+    )
     return rules
 
 

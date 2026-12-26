@@ -23,6 +23,38 @@ from emg_client.storage.upload_eligibility import UploadEligibility, evaluate_le
 _UPLOAD_LABELS = {"queued": "排队中", "ingesting": "入库中", "completed": "已上传",
                   "failed": "失败", "unuploaded": "未上传", "local_only": "仅本地"}
 _MODE_LABELS = {"continuous": "连续", "discrete": "离散", "emg_only": "仅肌电"}
+_QUALITY_LABELS = {
+    "TRACKED": "已追踪",
+    "WEAK": "追踪较弱",
+    "NO_HAND": "未检出手部",
+    "unknown": "未知",
+}
+_QUALITY_TONES = {
+    "TRACKED": "positive",
+    "WEAK": "warning",
+    "NO_HAND": "danger",
+}
+QUALITY_FILTER_OPTIONS: tuple[tuple[str, str], ...] = (
+    ("全部质量", "all"),
+    ("已追踪", "TRACKED"),
+    ("追踪较弱", "WEAK"),
+    ("未检出手部", "NO_HAND"),
+    ("无视觉/未知", "unknown"),
+)
+
+
+def format_session_quality(mode: str, quality_state: str) -> tuple[str, str, str]:
+    """Return (display_label, pill_tone, tooltip_with_raw_code) for session quality."""
+    raw = (quality_state or "unknown").strip() or "unknown"
+    if mode == "emg_only":
+        return (
+            "无视觉（仅肌电）",
+            "neutral",
+            f"仅采集肌电模式无视觉链路（原始状态码：{raw}）",
+        )
+    label = _QUALITY_LABELS.get(raw, raw)
+    tone = _QUALITY_TONES.get(raw, "neutral")
+    return label, tone, f"{label}（原始状态码：{raw}）"
 
 
 def _paint_checkbox(painter, area, widget, state, *, enabled=True, selected=False) -> None:
@@ -355,7 +387,10 @@ class SessionTableModel(QAbstractTableModel):
             if column == self.SUBJECT_COLUMN:
                 return record.subject_id or "—"
             if column == self.QUALITY_COLUMN:
-                return record.quality_state
+                label, _tone, tooltip = format_session_quality(
+                    record.mode, record.quality_state
+                )
+                return tooltip if role == Qt.ItemDataRole.ToolTipRole else label
             if column == self.SIZE_COLUMN:
                 return format_bytes(record.size_bytes)
         if role == Qt.ItemDataRole.TextAlignmentRole and column == self.SIZE_COLUMN:

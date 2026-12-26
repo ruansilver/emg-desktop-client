@@ -141,8 +141,10 @@ class StatusPill(QLabel):
         self._clickable = bool(clickable)
         if self._clickable:
             self.setCursor(Qt.CursorShape.PointingHandCursor)
+            self.setFocusPolicy(Qt.FocusPolicy.TabFocus)
         else:
             self.unsetCursor()
+            self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         if self.property("clickable") != self._clickable:
             self.setProperty("clickable", self._clickable)
             self.style().unpolish(self)
@@ -151,6 +153,17 @@ class StatusPill(QLabel):
             self.updateGeometry()
         if tooltip:
             self.setToolTip(tooltip)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if self._clickable and event.key() in (
+            Qt.Key.Key_Return,
+            Qt.Key.Key_Enter,
+            Qt.Key.Key_Space,
+        ):
+            self.clicked.emit()
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:  # noqa: N802
         if (

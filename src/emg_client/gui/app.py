@@ -11,12 +11,13 @@ from PySide6.QtCore import (
     QEvent,
     QObject,
     QSignalBlocker,
+    QSize,
     Qt,
     QTimer,
     Signal,
     Slot,
 )
-from PySide6.QtGui import QCloseEvent, QFont, QKeySequence, QShortcut
+from PySide6.QtGui import QCloseEvent, QFont, QKeySequence, QPainter, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QButtonGroup,
@@ -28,6 +29,7 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
+    QSizePolicy,
     QSplitter,
     QStackedWidget,
     QVBoxLayout,
@@ -50,7 +52,9 @@ from emg_client.gui.theme import APP_FONT_FAMILIES, apply_application_theme
 from emg_client.gui.waveform import EmgWaveformMonitor
 from emg_client.storage.sqlite_repo import SessionLedger
 
-_DOCK_BREAKPOINT_PX = 1180
+_DUAL_MONITOR_DOCK_BREAKPOINT_PX = 1360
+_SINGLE_MONITOR_DOCK_BREAKPOINT_PX = 1060
+_DOCK_BREAKPOINT_PX = _DUAL_MONITOR_DOCK_BREAKPOINT_PX
 _DRAWER_WIDTH_PX = 360
 _LOG = logging.getLogger(__name__)
 
@@ -65,6 +69,32 @@ def _label(text: str, role: str) -> QLabel:
     return label
 
 
+class _ElidingLabel(QLabel):
+    """QLabel that elides visually when constrained while preserving full text()."""
+
+    def __init__(self, text: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(text, parent)
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(0)
+
+    def paintEvent(self, _event) -> None:  # noqa: N802
+        painter = QPainter(self)
+        rect = self.contentsRect()
+        elided = self.fontMetrics().elidedText(
+            self.text(), Qt.TextElideMode.ElideRight, max(0, rect.width())
+        )
+        self.style().drawItemText(
+            painter,
+            rect,
+            int(self.alignment()),
+            self.palette(),
+            self.isEnabled(),
+            elided,
+            self.foregroundRole(),
+        )
+        painter.end()
+
+
 class _CameraMonitorPane(QFrame):
     """Right-hand monitor container that sizes the video stage to the frame aspect ratio."""
 
@@ -77,6 +107,7 @@ class _CameraMonitorPane(QFrame):
     ) -> None:
         super().__init__(parent)
         self.setProperty("role", "monitorPane")
+        self.setMinimumWidth(300)
         self.stage = stage
         self.header_widget = header_widget
         self.feedback_widget = feedback_widget
@@ -91,6 +122,10 @@ class _CameraMonitorPane(QFrame):
         self._layout.addStretch(1)
 
         self.stage.monitor.aspect_changed.connect(lambda _ratio: self._update_stage_geometry())
+
+    def sizeHint(self) -> QSize:  # noqa: N802
+        hint = super().sizeHint()
+        return QSize(max(410, hint.width()), hint.height())
 
     def set_focus_mode(self, focused: bool) -> None:
         self._focus_mode = focused
@@ -410,6 +445,7 @@ class EmgMainWindow(QMainWindow):
         self.close_deferred = False
         self._focus_target = "none"
         self._drawer_overlay = False
+        self._syncing_drawer_tabs = False
         self._emg_zoom_dialog: EmgZoomDialog | None = None
         self._session_panel: SessionManagementPanel | None = None
         self._session_page_layout: QVBoxLayout | None = None
@@ -488,7 +524,7 @@ class EmgMainWindow(QMainWindow):
         self.setCentralWidget(central)
 
         self._drawer_shortcut = QShortcut(QKeySequence("Ctrl+Shift+D"), self)
-        self._drawer_shortcut.activated.connect(self.drawer_button.click)
+        self._drawer_shortcut.activated.connect(self._on_drawer_shortcut)
         self._tab1_shortcut = QShortcut(QKeySequence("Ctrl+1"), self)
         self._tab1_shortcut.activated.connect(lambda: self._select_page(0))
         self._tab2_shortcut = QShortcut(QKeySequence("Ctrl+2"), self)
@@ -618,8 +654,15 @@ class EmgMainWindow(QMainWindow):
             button.setChecked(True)
         self.pages.setCurrentIndex(index)
 
+    def _on_drawer_shortcut(self) -> None:
+        if self.pages.currentIndex() == 0 and self.drawer_button.isVisible():
+            self.drawer_button.click()
+
     def _on_page_changed(self, index: int) -> None:
-        self.drawer_button.setEnabled(index == 0)
+        on_workbench = index == 0
+        self.drawer_button.setVisible(on_workbench)
+        self.drawer_button.setEnabled(on_workbench)
+        self._drawer_shortcut.setEnabled(on_workbench)
         if index == 1:
             if self._session_panel is None:
                 self.ensure_session_panel()
@@ -665,6 +708,20 @@ class EmgMainWindow(QMainWindow):
                 self._drawer_tabs[key].setVisible(not is_emg_only)
             if key in self._drawer_sections:
                 self._drawer_sections[key].setVisible(not is_emg_only)
+        if is_emg_only:
+            hidden_checked = any(
+                self._drawer_tabs[k].isChecked()
+                for k in ("camera", "motion")
+                if k in self._drawer_tabs
+            )
+            visible_expanded = any(
+                self._drawer_sections[k].expanded
+                for k in ("ble", "processing", "task")
+                if k in self._drawer_sections
+            )
+            if hidden_checked or not visible_expanded:
+                self._select_drawer_section("ble", reveal_drawer=False)
+        self._layout_drawer()
         self.camera_display_visibility_changed.emit(self.camera_display_visible)
 
     def set_disconnect_warning(self, text: str) -> None:
@@ -801,6 +858,7 @@ class EmgMainWindow(QMainWindow):
         self._refresh_filter_warning()
 
         self._workbench_body = QWidget()
+        self._workbench_body.installEventFilter(self)
         self._body_layout = QHBoxLayout(self._workbench_body)
         self._body_layout.setContentsMargins(0, 0, 0, 0)
         self._body_layout.setSpacing(12)
@@ -859,18 +917,15 @@ class EmgMainWindow(QMainWindow):
         cam_hdr_layout.setContentsMargins(0, 0, 0, 0)
         cam_hdr_layout.setSpacing(8)
         cam_hdr_layout.addWidget(_label("摄像头监视", "monitorTitle"))
-        self.camera_res_label = _label(
-            f"采集 {self.config.vision.width}×{self.config.vision.height} · 预览 待首帧 · 预览",
-            "muted",
-        )
-        cam_hdr_layout.addWidget(self.camera_res_label)
-        cam_hdr_layout.addStretch(1)
+        self.camera_res_label = _ElidingLabel("")
+        self.camera_res_label.setProperty("role", "muted")
+        cam_hdr_layout.addWidget(self.camera_res_label, 1)
         self.camera_diag_toggle = QPushButton("诊断")
-        self.camera_diag_toggle.setProperty("role", "ghost")
+        self.camera_diag_toggle.setProperty("role", "compactGhost")
         self.camera_diag_toggle.setCheckable(True)
         cam_hdr_layout.addWidget(self.camera_diag_toggle)
         self.camera_focus_button = QPushButton("聚焦画面")
-        self.camera_focus_button.setProperty("role", "ghost")
+        self.camera_focus_button.setProperty("role", "compactGhost")
         self.camera_focus_button.setCheckable(True)
         self.camera_focus_button.toggled.connect(
             lambda checked: self._set_focus_mode("camera" if checked else "none")
@@ -882,6 +937,7 @@ class EmgMainWindow(QMainWindow):
             self.config.vision.width, self.config.vision.height
         )
         self.camera_monitor.frame_dimensions_changed.connect(self._update_camera_res_label)
+        self._update_camera_res_label()
         self.camera_stage = CameraViewportStage(self.camera_monitor)
 
         self.live_feedback_card = self._build_live_feedback_card()
@@ -991,18 +1047,57 @@ class EmgMainWindow(QMainWindow):
         self.camera_panel.set_expanded(False)
         self.task_panel.set_expanded(False)
         self.task_panel.motion_section.set_expanded(False)
-        for panel in (
-            self.ble_panel,
-            self.processing_panel,
-            self.camera_panel,
-            self.task_panel,
-            self.task_panel.motion_section,
-        ):
+        for key, panel in self._drawer_sections.items():
+            panel.toggled.connect(
+                lambda expanded, k=key: self._on_drawer_section_toggled(k, expanded)
+            )
             cards.addWidget(panel)
         cards.addStretch(1)
         self._drawer_scroll.setWidget(stack)
         outer.addWidget(self._drawer_scroll, 1)
         return drawer
+
+    def _on_drawer_section_toggled(self, key: str, expanded: bool) -> None:
+        if self._syncing_drawer_tabs:
+            return
+        if expanded:
+            if not self._drawer_tabs[key].isHidden():
+                for tab_key, tab in self._drawer_tabs.items():
+                    tab.setChecked(tab_key == key)
+            return
+        if self._drawer_tabs[key].isChecked():
+            fallback = next(
+                (
+                    k
+                    for k, sec in self._drawer_sections.items()
+                    if sec.expanded and not self._drawer_tabs[k].isHidden()
+                ),
+                None,
+            )
+            for tab_key, tab in self._drawer_tabs.items():
+                tab.setChecked(tab_key == fallback)
+
+    def _select_drawer_section(self, key: str, *, reveal_drawer: bool) -> None:
+        if self.config.collection_mode == "emg_only" and key in ("camera", "motion"):
+            key = "ble"
+        if reveal_drawer:
+            if self.pages.currentIndex() != 0:
+                self._select_page(0)
+            if not self.drawer_button.isChecked():
+                self.drawer_button.setChecked(True)
+        for tab_key, tab in self._drawer_tabs.items():
+            tab.setChecked(tab_key == key)
+        target = self._drawer_sections.get(key)
+        if target is None:
+            return
+        self._syncing_drawer_tabs = True
+        try:
+            for sec_key, sec in self._drawer_sections.items():
+                sec.set_expanded(sec_key == key)
+        finally:
+            self._syncing_drawer_tabs = False
+        if reveal_drawer or self.drawer.isVisible():
+            self._drawer_scroll.ensureWidgetVisible(target)
 
     def open_emg_diagnostics(self) -> None:
         """MON-12: Clicking EMG arrival badge navigates to device & link diagnostics."""
@@ -1011,18 +1106,7 @@ class EmgMainWindow(QMainWindow):
         self._drawer_scroll.ensureWidgetVisible(self.ble_panel.diagnostics_section)
 
     def open_drawer_section(self, key: str) -> None:
-        if self.pages.currentIndex() != 0:
-            self._select_page(0)
-        if not self.drawer_button.isChecked():
-            self.drawer_button.setChecked(True)
-        for tab_key, tab in self._drawer_tabs.items():
-            tab.setChecked(tab_key == key)
-        target = self._drawer_sections.get(key)
-        if target is None:
-            return
-        for sec_key, sec in self._drawer_sections.items():
-            sec.set_expanded(sec_key == key)
-        self._drawer_scroll.ensureWidgetVisible(target)
+        self._select_drawer_section(key, reveal_drawer=True)
 
     def _set_focus_mode(self, mode: str) -> None:
         self._focus_target = mode
@@ -1054,22 +1138,63 @@ class EmgMainWindow(QMainWindow):
                 self.camera_focus_button.setText("聚焦画面")
                 self.emg_focus_button.setChecked(False)
                 self.camera_focus_button.setChecked(False)
+        self._layout_drawer()
         self.camera_display_visibility_changed.emit(self.camera_display_visible)
+
+    def _effective_dock_breakpoint(self) -> int:
+        single_monitor = (
+            self.config.collection_mode == "emg_only" or self._focus_target != "none"
+        )
+        return (
+            _SINGLE_MONITOR_DOCK_BREAKPOINT_PX
+            if single_monitor
+            else _DUAL_MONITOR_DOCK_BREAKPOINT_PX
+        )
+
+    def eventFilter(self, watched: QObject, event: QEvent) -> bool:  # noqa: N802
+        if watched is self._workbench_body and event.type() == QEvent.Type.Resize:
+            self._layout_drawer()
+        return super().eventFilter(watched, event)
+
+    def keyPressEvent(self, event) -> None:  # noqa: N802
+        if (
+            event.key() == Qt.Key.Key_Escape
+            and self._drawer_overlay
+            and self.drawer.isVisible()
+        ):
+            self.drawer_button.setChecked(False)
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def resizeEvent(self, event) -> None:  # noqa: N802
         super().resizeEvent(event)
         self._layout_drawer()
 
     def _layout_drawer(self) -> None:
-        narrow = self.width() < _DOCK_BREAKPOINT_PX
+        narrow = self.width() < self._effective_dock_breakpoint()
+        visible = self.drawer_button.isChecked()
+        mode_changed = False
         if narrow and not self._drawer_overlay:
             self._drawer_overlay = True
             self._body_layout.removeWidget(self.drawer)
-            self.drawer.setParent(self._workbench_body)
+            if self.drawer.parentWidget() is not self._workbench_body:
+                self.drawer.setParent(self._workbench_body)
+            self._body_layout.activate()
+            mode_changed = True
         elif not narrow and self._drawer_overlay:
             self._drawer_overlay = False
-            self.drawer.setParent(self._workbench_body)
+            if self.drawer.parentWidget() is not self._workbench_body:
+                self.drawer.setParent(self._workbench_body)
             self._body_layout.addWidget(self.drawer)
+            self._body_layout.activate()
+            mode_changed = True
+        if self.drawer.property("overlay") != self._drawer_overlay:
+            self.drawer.setProperty("overlay", self._drawer_overlay)
+            self.drawer.style().unpolish(self.drawer)
+            self.drawer.style().polish(self.drawer)
+        if mode_changed or self.drawer.isVisible() != visible:
+            self.drawer.setVisible(visible)
         if self._drawer_overlay:
             drawer_w = min(_DRAWER_WIDTH_PX, max(280, self._workbench_body.width() - 48))
             self.drawer.setFixedWidth(drawer_w)
@@ -1119,7 +1244,6 @@ class EmgMainWindow(QMainWindow):
             if width and height
             else self.camera_monitor.preview_resolution
         )
-        prev_text = f"{prev_dims[0]}×{prev_dims[1]}" if prev_dims else "待首帧"
         state_lbl = {
             "streaming": "采集中",
             "ready": "预览中",
@@ -1127,8 +1251,21 @@ class EmgMainWindow(QMainWindow):
             "waiting_frame": "等待首帧",
             "unavailable": "不可用",
             "error": "预览失败",
-        }.get(self.camera_monitor.camera_state, "预览")
-        self.camera_res_label.setText(f"采集 {cap_w}×{cap_h} · 预览 {prev_text} · {state_lbl}")
+        }.get(self.camera_monitor.camera_state, "等待首帧")
+        if prev_dims is None:
+            text = f"采集 {cap_w}×{cap_h} · {state_lbl}"
+            tooltip = f"采集分辨率 {cap_w}×{cap_h} · 预览待首帧 · 状态：{state_lbl}"
+        elif prev_dims == (cap_w, cap_h):
+            text = f"采集 {cap_w}×{cap_h} · {state_lbl}"
+            tooltip = f"采集与预览分辨率 {cap_w}×{cap_h}（未缩放）· 状态：{state_lbl}"
+        else:
+            prev_w, prev_h = prev_dims
+            text = f"采集 {cap_w}×{cap_h}（预览 {prev_w}×{prev_h}）· {state_lbl}"
+            tooltip = (
+                f"采集分辨率 {cap_w}×{cap_h} · 预览分辨率 {prev_w}×{prev_h} · 状态：{state_lbl}"
+            )
+        self.camera_res_label.setText(text)
+        self.camera_res_label.setToolTip(tooltip)
 
     def open_emg_zoom_dialog(self, channel: int | None = None) -> EmgZoomDialog:
         """Open or focus the standalone maximizable EMG monitor window."""

@@ -20,8 +20,59 @@ from PySide6.QtWidgets import (
 )
 
 from emg_client.gui.components import StatusPill
-from emg_client.gui.session_model import format_bytes
+from emg_client.gui.session_model import format_bytes, format_session_quality
 from emg_client.storage.sqlite_repo import LocalSessionRecord
+
+_INSPECTOR_MODE_LABELS = {
+    "continuous": "连续采集",
+    "discrete": "离散手势",
+    "emg_only": "仅采集肌电（仅本地）",
+}
+_EMG_SOURCE_LABELS = {
+    "ble": "蓝牙腕带",
+    "mock": "Mock 模拟",
+    "unknown": "未知来源",
+}
+
+
+def _format_source_summary(record: LocalSessionRecord) -> str:
+    quality = record.quality if isinstance(record.quality, dict) else {}
+    emg_kind = str(
+        quality.get("emg_source_kind") or record.source_kind or "unknown"
+    ).strip().lower()
+    vision_diag = quality.get("vision_diagnostics")
+    vis_kind = str(
+        quality.get("vision_source_kind")
+        or (vision_diag.get("source_kind") if isinstance(vision_diag, dict) else "")
+        or ""
+    ).strip().lower()
+    is_simulated = bool(
+        quality.get("is_simulated_session") is True
+        or quality.get("is_mock_emg") is True
+        or emg_kind == "mock"
+        or vis_kind == "synthetic"
+    )
+    emg_label = _EMG_SOURCE_LABELS.get(emg_kind, str(record.source_kind or "未知来源"))
+    if record.mode == "emg_only":
+        source_label = (
+            f"{emg_label}（含模拟源）"
+            if is_simulated and emg_kind != "mock"
+            else emg_label
+        )
+        return f"{source_label} · EMG {record.sample_rate_hz} Hz · 无视觉链路"
+    if vis_kind == "synthetic" and emg_kind == "ble":
+        source_label = "蓝牙腕带 + 模拟视觉"
+    elif vis_kind == "synthetic" and emg_kind == "mock":
+        source_label = "Mock 模拟 + 模拟视觉"
+    elif vis_kind == "opencv" and emg_kind == "mock":
+        source_label = "Mock 模拟 + 实体摄像头"
+    elif is_simulated and emg_kind != "mock":
+        source_label = f"{emg_label}（含模拟源）"
+    else:
+        source_label = emg_label
+    return (
+        f"{source_label} · EMG {record.sample_rate_hz} Hz · 视觉 {record.rate_hint_fps} FPS"
+    )
 
 
 class _AutoSavePlainTextEdit(QPlainTextEdit):
@@ -256,18 +307,20 @@ class SessionInspector(QFrame):
                 self.summary_source_label.setText("—")
                 self.summary_size_label.setText("—")
                 self.selected_quality_pill.set_status("未选择", "neutral")
+                self.selected_quality_pill.setToolTip("")
                 self.meta_status_label.setText("请在左侧列表选择一条实验记录。")
                 return
             self.summary_session_label.setText(record.session_id)
-            self.summary_mode_label.setText("离散手势" if record.mode == "discrete" else "连续采集")
-            source = "Mock 模拟" if record.source_kind == "mock" else record.source_kind
-            self.summary_source_label.setText(
-                f"{source} · EMG {record.sample_rate_hz} Hz · 视觉 {record.rate_hint_fps} FPS",
+            self.summary_mode_label.setText(
+                _INSPECTOR_MODE_LABELS.get(record.mode, record.mode)
             )
+            self.summary_source_label.setText(_format_source_summary(record))
             self.summary_size_label.setText(format_bytes(record.size_bytes))
-            self.selected_quality_pill.set_status(record.quality_state, {
-                "TRACKED": "positive", "WEAK": "warning", "NO_HAND": "danger",
-            }.get(record.quality_state, "neutral"))
+            q_label, q_tone, q_tip = format_session_quality(
+                record.mode, record.quality_state
+            )
+            self.selected_quality_pill.set_status(q_label, q_tone)
+            self.selected_quality_pill.setToolTip(q_tip)
             if draft:
                 message = (f"自动保存失败，输入已保留：{draft.error}" if draft.error else
                            "正在保存本地编辑…" if draft.submitted == draft.generation else
