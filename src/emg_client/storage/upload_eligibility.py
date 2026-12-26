@@ -28,6 +28,13 @@ class UploadEligibility:
     code: str
     reason: str
 
+    @property
+    def user_message(self) -> str:
+        """Keep unreadable ZIP paths, schema fields and exception details in diagnostics."""
+        if self.code == "bundle_corrupted":
+            return "无法读取或校验实验包，不能上传。请检查本地文件。"
+        return self.reason
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "eligible": self.eligible,
@@ -117,44 +124,23 @@ def _evaluate_metadata(
         return UploadEligibility(
             eligible=False,
             code="local_only_emg_only",
-            reason="仅肌电（emg_only）模式仅保留本地，当前平台不支持无标签包转换与上传",
+            reason="仅采集肌电的实验没有动作标签，无法上传。",
         )
     if mode not in ("continuous", "discrete"):
         return UploadEligibility(
             eligible=False,
             code="local_only_unsupported_mode",
-            reason=f"不支持上传的采集模式（{mode!r}），仅允许本地保存",
+            reason="此采集模式不支持上传。",
         )
 
     q = quality or {}
 
     # 2. Simulated source gate (DEC-027)
-    if manifest.get("is_simulated_session") is True or q.get("is_simulated_session") is True:
-        return UploadEligibility(
-            eligible=False,
-            code="local_only_simulated",
-            reason="本场包含模拟数据来源（is_simulated_session=true），仅作本地测试保存，禁止上传",
-        )
-    if q.get("is_mock_emg") is True:
-        return UploadEligibility(
-            eligible=False,
-            code="local_only_simulated",
-            reason="本场肌电来源为模拟源（mock），仅作本地测试保存，禁止上传",
-        )
     emg_kind = (
         _norm_token(manifest.get("emg_source_kind"))
         or _norm_token(q.get("emg_source_kind"))
         or _norm_token(q.get("source_kind"))
     )
-    if (emg_kind and emg_kind != "ble") or (is_v12 and not emg_kind):
-        return UploadEligibility(
-            eligible=False,
-            code="local_only_simulated",
-            reason=(
-                "本场肌电来源非真实 BLE 腕带"
-                f"（emg_source_kind={emg_kind or 'missing'}），禁止上传"
-            ),
-        )
     vision_diag = (
         q.get("vision_diagnostics") if isinstance(q.get("vision_diagnostics"), dict) else {}
     )
@@ -163,13 +149,24 @@ def _evaluate_metadata(
         or _norm_token(q.get("vision_source_kind"))
         or _norm_token(vision_diag.get("source_kind"))
     )
-    if (vis_kind and vis_kind != "opencv") or (is_v12 and not vis_kind):
+    # The existing rejection code also covers missing or unrecognized sources.
+    simulated = (
+        manifest.get("is_simulated_session") is True
+        or q.get("is_simulated_session") is True
+        or q.get("is_mock_emg") is True
+        or emg_kind == "mock"
+        or vis_kind == "synthetic"
+    )
+    if simulated or (
+        (emg_kind and emg_kind != "ble") or (vis_kind and vis_kind != "opencv")
+        or (is_v12 and (not emg_kind or not vis_kind))
+    ):
         return UploadEligibility(
             eligible=False,
             code="local_only_simulated",
             reason=(
-                "本场视觉来源非真实摄像头"
-                f"（vision_source_kind={vis_kind or 'missing'}），禁止上传"
+                "这场实验含模拟数据，无法上传。" if simulated
+                else "无法确认数据来源，不能上传。"
             ),
         )
 
@@ -181,17 +178,14 @@ def _evaluate_metadata(
         return UploadEligibility(
             eligible=False,
             code="local_only_integrity_unknown",
-            reason=(
-                f"本场尾部完整性为 {tail_integrity or 'missing'}（可能因断连或异常中断未能核实），"
-                "按 DEC-011 仅保留本地、禁止上传"
-            ),
+            reason="无法确认末尾数据是否完整，不能上传。",
         )
     closure = q.get("discrete_event_closure")
     if isinstance(closure, dict) and closure.get("complete") is False:
         return UploadEligibility(
             eligible=False,
             code="local_only_integrity_unknown",
-            reason="离散事件终值闭环校验未通过（存在队列溢出丢事件），仅保留本地、禁止上传",
+            reason="离散事件记录不完整，不能上传。",
         )
 
     # 4. Recording duration gate (DEC-023: <= 3600.0 s by recording boundary)
@@ -216,10 +210,7 @@ def _evaluate_metadata(
             return UploadEligibility(
                 eligible=False,
                 code="local_only_duration_exceeded",
-                reason=(
-                    f"本场录制时长 {dur:.1f} s 超过平台单场上限 "
-                    f"{int(MAX_UPLOAD_DURATION_SEC)} s，仅保留本地保存"
-                ),
+                reason="单场超过 1 小时，无法上传。",
             )
 
     # 5. Archive size gate (<= 2 GiB)
@@ -234,13 +225,10 @@ def _evaluate_metadata(
             return UploadEligibility(
                 eligible=False,
                 code="local_only_size_exceeded",
-                reason=(
-                    f"压缩包体积 {file_size} B 超过平台 2 GiB "
-                    f"（{MAX_UPLOAD_SIZE_BYTES} B）上限，仅保留本地保存"
-                ),
+                reason="实验包超过 2 GiB，无法上传。",
             )
 
-    return UploadEligibility(eligible=True, code="eligible", reason="符合平台上传准入条件")
+    return UploadEligibility(eligible=True, code="eligible", reason="可在“实验数据”页上传。")
 
 
 def evaluate_zip_upload_eligibility(
@@ -282,10 +270,7 @@ def evaluate_zip_upload_eligibility(
             UploadEligibility(
                 eligible=False,
                 code="local_only_size_exceeded",
-                reason=(
-                    f"压缩包体积 {resolved_size} B 超过平台 2 GiB "
-                    f"（{MAX_UPLOAD_SIZE_BYTES} B）上限，仅保留本地保存"
-                ),
+                reason="实验包超过 2 GiB，无法上传。",
             ),
             None,
             None,

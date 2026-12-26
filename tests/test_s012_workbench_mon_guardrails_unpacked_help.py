@@ -1083,7 +1083,7 @@ def test_unpacked_session_manual_management_and_upload_gating(tmp_path: Path) ->
         assert not panel.upload_button.isEnabled(), f"{sid} must disable upload button"
         assert "仅本地" in panel.upload_button.text()
         assert panel.upload_button.toolTip().strip() != ""
-        assert "不可上传" in panel.upload_status.text()
+        assert panel.upload_status.text() == panel.upload_button.toolTip()
 
     # Eligible session enables upload button
     ok_row = panel.table_model.row_for_session("sess_ok")

@@ -403,7 +403,7 @@ def test_s030_overflow_then_two_saves_keep_cumulative_p4_barrier(tmp_path):
         source.disconnect()
 
 
-def test_s030_terminal_evidence_and_loss_partition():
+def test_s030_terminal_evidence_and_loss_partition(tmp_path):
     session = {"session_id": "current"}
     ledger = {
         "planned_slots_s": 100, "mark_start_slot": 200, "mark_end_slot": 300,
@@ -442,10 +442,12 @@ def test_s030_terminal_evidence_and_loss_partition():
         assert unverified["written_raw_samples"] is unverified["effective_raw_sec"] is None
         assert unverified["raw_gap_ratio"] is None and unverified["write_status"] == "未知"
 
-    failure = summarize({**saved, "partial_dir": "current.partial"}, failed=True)
+    partial = tmp_path / "current.partial"
+    partial.mkdir()
+    failure = summarize({**saved, "partial_dir": str(partial)}, failed=True)
     assert failure["written_raw_samples"] is None and not failure["upload_eligible"]
     assert failure["should_popup"] and "current.partial" in failure["detail_text"]
-    assert "disk full" in failure["detail_text"]
+    assert failure["save_error"] == "disk full" and "disk full" not in failure["detail_text"]
     stop["session_write_accounting"].update(raw_write_drops=0, std_write_drops=1)
     assert summarize(None)["should_popup"]  # standard rows alone, without a save failure
     stop["session_write_accounting"].update(raw_write_drops=4, std_write_drops=0)

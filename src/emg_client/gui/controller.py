@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import queue
 import time
 import uuid
@@ -13,7 +14,7 @@ from dataclasses import asdict
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QIODevice, QObject, QSaveFile, QTimer, Signal
+from PySide6.QtCore import QIODevice, QObject, QSaveFile, Qt, QTimer, Signal
 from PySide6.QtWidgets import QMessageBox
 
 from emg_client.config.models import EmgConfig
@@ -101,6 +102,19 @@ def _device_losses(
     return (*losses, remainder if not remainder or None not in losses else None)
 
 
+def _retained_directory(storage: dict[str, Any]) -> str:
+    # A failed rename or recovery write can leave P4 with a path that no longer exists.
+    for key in ("recovery_path", "partial_dir", "preserved_path"):
+        candidate = storage.get(key)
+        if candidate:
+            try:
+                if Path(candidate).is_dir():
+                    return str(candidate)
+            except (OSError, ValueError, TypeError):
+                _LOG.warning("Could not confirm retained directory %r", candidate, exc_info=True)
+    return ""
+
+
 def build_session_stop_summary(
     *,
     session: dict[str, Any],
@@ -114,6 +128,8 @@ def build_session_stop_summary(
     sid = session.get("session_id") or emg_stop.get("session_id")
     if sid and emg_stop.get("session_id", sid) != sid:
         emg_stop = {}
+    if sid and vision_stop.get("session_id", sid) != sid:
+        vision_stop = {}
     mode = str(session.get("collection_mode") or emg_stop.get("collection_mode") or "continuous")
     hw_hz = max(1, int(emg_stop.get("sample_rate_hz") or session.get("sample_rate_hz") or 1000))
     resampling = emg_stop.get("resampling_quality") or {}
@@ -136,31 +152,53 @@ def build_session_stop_summary(
     if (
         save_failed or storage.get("session_active")
         or (sid and bundle_summary.get("session_id", storage.get("session_id")) != sid)
+        or (sid and any(
+            (bundle_summary.get(key) or {}).get("session_id", sid) != sid
+            for key in ("manifest", "quality")
+        ))
     ):
         bundle_summary = {}
     written_raw = _count(bundle_summary.get("emg_raw_rows"))
     effective_raw_sec = written_raw / hw_hz if written_raw is not None else None
-    wall_duration_sec = float(
-        emg_stop.get("recording_duration_sec") or storage.get("recording_duration_sec") or 0.0
+    zip_path = str(bundle_summary.get("zip_path") or "")
+    local_path = zip_path or (_retained_directory(storage) if save_failed else "")
+
+    # Use the published metadata, including the event closure and the actual ZIP size.
+    # Older stop receipts without metadata can only attest to observed producer sources.
+    manifest = {"schema_version": "1.2", "mode": mode, **(bundle_summary.get("manifest") or {})}
+    quality = bundle_summary.get("quality") or {}
+    if "manifest" not in bundle_summary and "quality" not in bundle_summary:
+        manifest.update(
+            emg_source_kind=emg_stop.get("source_kind"),
+            vision_source_kind=vision_stop.get("source_kind"),
+            tail_integrity=emg_stop.get("tail_integrity") or storage.get("tail_integrity"),
+            recording_duration_sec=emg_stop.get(
+                "recording_duration_sec", storage.get("recording_duration_sec"),
+            ),
+        )
+    duration = manifest.get("recording_duration_sec")
+    if duration is None:
+        duration = quality.get("recording_duration_sec", storage.get("recording_duration_sec"))
+    wall_duration_sec = (
+        float(duration) if type(duration) in (int, float) and math.isfinite(duration)
+        and duration >= 0 else None
     )
-    local_path = str(
-        bundle_summary.get("zip_path") or storage.get("recovery_path")
-        or storage.get("partial_dir") or storage.get("preserved_path") or ""
-    )
+    duration_text = f"{wall_duration_sec} s" if wall_duration_sec is not None else "未知"
     stable_usable_sec = float(resampling.get("stable_usable_seconds", 0.0) or 0.0)
     repeated_warmup_no_stable = bool(resampling.get("repeated_warmup_no_stable", False))
     disconnect_count = int(emg_stop.get("disconnect_count", 0) or 0)
     disconnect_duration_sec = float(resampling.get("dropout_total_duration_s", 0.0) or 0.0)
-    tail_integrity = str(
-        emg_stop.get("tail_integrity") or storage.get("tail_integrity") or "verified"
-    )
+    tail_evidence = manifest.get("tail_integrity") or quality.get("tail_integrity")
+    # A published 1.2 ZIP must attest to its tail. Before publication the stop
+    # counters can still be shown while the storage verdict is pending.
+    tail_integrity = str(tail_evidence or ("unknown" if zip_path else "pending")).strip().lower()
     tail_reason = str(emg_stop.get("tail_integrity_reason") or "")
 
     planned_slots = _count(stop.get("planned_slots_s"))
     start = _count(stop.get("mark_start_slot", 0))
     end = _count(stop.get("mark_end_slot", stop.get("end_slot")))
     if (
-        disconnect_count or tail_integrity != "verified"
+        disconnect_count or tail_integrity not in ("verified", "pending")
         or (end is not None and (start is None or end - start != planned_slots))
         or (planned_slots is not None and max(received_raw or 0, written_raw or 0) > planned_slots)
     ):
@@ -182,45 +220,25 @@ def build_session_stop_summary(
         stop, upstream_gap,
     )
 
-    # Evaluate unified upload eligibility from terminal metadata
-    cfg_dict = session.get("config") if isinstance(session.get("config"), dict) else {}
-    emg_src = str(
-        emg_stop.get("source_kind")
-        or (cfg_dict.get("emg") or {}).get("source_kind")
-        or "ble"
-    )
-    vis_src = (
-        "disabled"
-        if mode == "emg_only"
-        else str(
-            vision_stop.get("source_kind")
-            or (cfg_dict.get("vision") or {}).get("source_kind")
-            or "opencv"
-        )
-    )
-    is_sim = (emg_src != "ble") or (mode != "emg_only" and vis_src != "opencv")
-    manifest_hint = {
-        "schema_version": "1.2",
-        "mode": mode,
-        "emg_source_kind": emg_src,
-        "vision_source_kind": vis_src,
-        "is_simulated_session": is_sim,
-        "tail_integrity": tail_integrity,
-        "recording_duration_sec": wall_duration_sec,
-    }
+    eligibility_ok = False
     if save_failed:
-        eligibility_ok = False
-        disposition = "保存失败，无法上传"
-        eligibility_reason = save_error or storage.get("error") or "封包异常"
-    elif not bundle_summary:
-        eligibility_ok = False
-        disposition = "暂不可上传"
-        eligibility_reason = "尚未确认本场封包结果"
+        save_error = save_error or str(storage.get("error") or "")
+        if local_path:
+            save_message = "实验包未生成，无法上传。"
+            eligibility_reason = "实验包未生成。"
+        else:
+            save_message = "保存失败。尚未确认文件是否保留。"
+            eligibility_reason = "保存失败，无法上传。"
+        if storage.get("error_code") == "insufficient_disk_space":
+            save_message += "磁盘空间不足，请检查可用空间。"
+    elif not zip_path:
+        save_message = "尚未确认本场保存结果，暂时无法上传。"
+        eligibility_reason = save_message
     else:
-        elig = evaluate_upload_eligibility(manifest_hint)
+        elig = evaluate_upload_eligibility(manifest, quality, bundle_summary.get("zip_size_bytes"))
         eligibility_ok = elig.eligible
-        disposition = "可上传" if eligibility_ok else "仅本地保存"
-        eligibility_reason = elig.reason
+        eligibility_reason = elig.user_message
+        save_message = f"已保存在本机。{eligibility_reason}"
 
     # Vision / discrete trial summary
     vision_diag = vision_stop.get("diagnostics") or {}
@@ -265,8 +283,12 @@ def build_session_stop_summary(
         f"{missing_slots}/{planned_slots} 槽（{raw_gap_ratio:.2%}）"
         if raw_gap_ratio is not None else "未知"
     )
+    mode_name = {"continuous": "连续采集", "discrete": "离散采集", "emg_only": "仅采集肌电"}.get(
+        mode, "未知模式",
+    )
     lines = [
-        f"采集模式：{mode} · 硬件 {hw_hz} Hz · 墙钟时长 {wall_duration_sec:.2f} s",
+        save_message + (f"文件保留在“{local_path}”。" if save_failed and local_path else ""),
+        f"采集模式：{mode_name} · 硬件 {hw_hz} Hz · 墙钟时长 {duration_text}",
         f"计划 {display(planned_slots)} 槽 · 唯一接收 {display(received_raw)} 点"
         f" · 入队 {display(enqueued_raw)} 点 · {coverage}",
         f"原始缺口：{gap} · 设备漏扫 {display(dev_missed)} / 队满 {display(dev_ring_drop)}"
@@ -287,22 +309,17 @@ def build_session_stop_summary(
         lines.append(f"离散试次：完整检测 {complete_trials} 次 / 截断审计 {truncated_trials} 次")
     elif mode == "continuous" and valid_pose_ratio is not None:
         lines.append(f"连续有效姿态覆盖率：{float(valid_pose_ratio) * 100.0:.1f}%")
-    tail_label = (
-        "已核实 (verified)" if tail_integrity == "verified" else "完整性未知 (unknown)"
-    )
-    lines.append(f"尾部完整性：{tail_label}" + (f"（{tail_reason}）" if tail_reason else ""))
-    lines.append(f"上传资格：{disposition} — {eligibility_reason}")
-    if local_path:
-        lines.append(f"本地路径：{local_path}")
+    lines.append("末尾数据：" + ("完整性已核实" if tail_integrity == "verified" else "完整性未知"))
+    if zip_path:
+        lines.append(f"本地路径：{zip_path}")
 
     one_line = (
-        f"{mode} · {coverage} · 墙钟 {wall_duration_sec:.1f}s · "
+        f"{save_message} {mode_name} · {coverage} · 墙钟 {duration_text} · "
         + ("" if raw_gap_ratio is not None else "缺口未知 · ")
         + f"写队列丢样 {raw_write_drops}/{std_write_drops} · "
         f"稳定段 {stable_usable_sec:.1f}s"
         + ("（反复预热无稳定输出）" if repeated_warmup_no_stable else "")
         + (f" · 断连 {disconnect_count} 次" if disconnect_count else "")
-        + f" · {disposition}"
     )
     return {
         "mode": mode,
@@ -330,8 +347,10 @@ def build_session_stop_summary(
         "tail_integrity": tail_integrity,
         "tail_integrity_reason": tail_reason,
         "local_path": local_path,
+        "save_message": save_message,
         "save_failed": save_failed,
         "save_error": save_error,
+        "save_error_code": storage.get("error_code"),
         "upload_eligible": eligibility_ok,
         "upload_reason": eligibility_reason,
         "should_popup": should_popup,
@@ -1150,6 +1169,23 @@ class WorkbenchController(QObject):
 
     def _present_stop_summary(self, summary: dict[str, Any]) -> None:
         self.last_stop_summary = summary
+        notice = summary["save_message"]
+        if summary["save_failed"]:
+            _LOG.error(
+                "Session %s save failed [%s]: %s", self._session.get("session_id"),
+                summary["save_error_code"], summary["save_error"],
+            )
+            self.window.show_notice(notice, error=True)
+            if summary["local_path"]:
+                self.window.refresh_session_panel_if_created()
+        elif not summary["local_path"]:
+            self.window.show_notice(notice, tone="warning")
+        elif self._session_error or self._failed_roles:
+            self.window.show_notice(notice + "停采异常，请检查质量记录与日志。", error=True)
+        else:
+            self.window.show_notice(
+                notice, tone="positive" if summary["upload_eligible"] else "neutral",
+            )
         if summary["save_failed"] or summary["tail_integrity"] == "unknown":
             tone = "danger"
         elif summary["should_popup"] or summary["repeated_warmup_no_stable"]:
@@ -1162,7 +1198,7 @@ class WorkbenchController(QObject):
         if self._stop_summary_presenter is not None:
             self._stop_summary_presenter(summary)
             return
-        title = "本场保存失败与本地保留路径" if summary["save_failed"] else "本场采集质量摘要"
+        title = "本场保存失败" if summary["save_failed"] else "本场采集质量摘要"
         icon = (
             QMessageBox.Icon.Critical
             if summary["save_failed"]
@@ -1171,6 +1207,8 @@ class WorkbenchController(QObject):
         box = QMessageBox(
             icon, title, summary["detail_text"], QMessageBox.StandardButton.Ok, self.window
         )
+        box.setTextFormat(Qt.TextFormat.PlainText)
+        box.button(QMessageBox.StandardButton.Ok).setText("确定")
         # Non-blocking open() keeps the dialog visible to operators without deadlocking
         # worker shutdown or offscreen automated tests.
         self._active_summary_dialog = box
@@ -1589,7 +1627,6 @@ class WorkbenchController(QObject):
         try:
             self._request(Role.P4_STORAGE, Command.STOP_SESSION, payload)
         except (RuntimeError, queue.Full) as exc:
-            self.window.show_notice(f"保存失败。{exc}", error=True)
             summary = build_session_stop_summary(
                 session=self._session,
                 emg_stop=emg,
@@ -2033,8 +2070,28 @@ class WorkbenchController(QObject):
         if request == Command.UPDATE_CONFIG and self._filter_payload is not None:
             self._filter_timer.start()
 
+        if role == Role.P4_STORAGE and request == Command.STOP_SESSION and event in (
+            Event.ERROR, Event.SESSION_STOPPED,
+        ):
+            if not self._abort or event == Event.ERROR:
+                summary = build_session_stop_summary(
+                    session=self._session,
+                    emg_stop=self._stops.get(Role.P2_EMG, {}),
+                    vision_stop=self._stops.get(Role.P3_VISION, {}),
+                    storage_payload=payload,
+                    save_failed=event == Event.ERROR or not payload.get("bundle_summary"),
+                )
+                if summary["local_path"] and not summary["save_failed"]:
+                    self.window.refresh_session_panel_if_created(payload["bundle_summary"])
+                self._present_stop_summary(summary)
+            self._return_to_idle()
+            return
+
         if event == Event.ERROR:
             message = payload.get("user_message")
+            if role == Role.P4_STORAGE:
+                _LOG.error("Storage error: %s", payload.get("error", message))
+                message = message or "本地存储出现错误。请检查保存目录和可用空间。"
             if not message and role == Role.P2_EMG:
                 if self._state != "idle":
                     message = "肌电采集出现错误。请检查设备和采集设置。"
@@ -2057,7 +2114,7 @@ class WorkbenchController(QObject):
             ):
                 if value is not None and value != "":
                     details.append(f"{label}：{value}")
-            if role != Role.P2_EMG:
+            if role not in (Role.P2_EMG, Role.P4_STORAGE):
                 details.insert(0, str(payload.get("error", message)))
             self.window.notice.setToolTip("\n".join(details))
             if role == Role.P2_EMG:
@@ -2079,17 +2136,6 @@ class WorkbenchController(QObject):
                   and self._state in ("starting", "active")):
                 self._session_error = True
                 self._finish_session(abort=self._state == "starting")
-            elif request == Command.STOP_SESSION and role == Role.P4_STORAGE:
-                summary = build_session_stop_summary(
-                    session=self._session,
-                    emg_stop=self._stops.get(Role.P2_EMG, {}),
-                    vision_stop=self._stops.get(Role.P3_VISION, {}),
-                    storage_payload=payload,
-                    save_failed=True,
-                    save_error=str(payload.get("error") or message),
-                )
-                self._present_stop_summary(summary)
-                self._return_to_idle()
             elif self._state == "stopping":
                 self._session_error = True
         elif event == Event.DEVICES_DISCOVERED and role == Role.P2_EMG:
@@ -2120,33 +2166,7 @@ class WorkbenchController(QObject):
                 self._state = "active"
                 self._refresh_controls()
         elif event == Event.SESSION_STOPPED:
-            if role == Role.P4_STORAGE and request == Command.STOP_SESSION:
-                save_failed = bool(
-                    payload.get("save_failed")
-                    or (payload.get("bundle_summary") is None and not self._abort)
-                )
-                if summary_dict := payload.get("bundle_summary"):
-                    self.window.refresh_session_panel_if_created(summary_dict)
-                    filename = Path(summary_dict["zip_path"]).name
-                    if self._session_error or self._failed_roles:
-                        self.window.show_notice(
-                            f"已保存已接收数据  {filename}；采集停止异常，请检查质量记录与日志。",
-                            error=True,
-                        )
-                    else:
-                        self.window.show_notice(f"已保存实验  {filename}", tone="positive")
-                if not self._abort:
-                    stop_summary = build_session_stop_summary(
-                        session=self._session,
-                        emg_stop=self._stops.get(Role.P2_EMG, {}),
-                        vision_stop=self._stops.get(Role.P3_VISION, {}),
-                        storage_payload=payload,
-                        save_failed=save_failed,
-                        save_error=str(payload.get("error") or ""),
-                    )
-                    self._present_stop_summary(stop_summary)
-                self._return_to_idle()
-            elif (
+            if (
                 role == Role.P2_EMG
                 and payload.get("session_terminal")
                 and payload.get("session_id") == self._session.get("session_id")

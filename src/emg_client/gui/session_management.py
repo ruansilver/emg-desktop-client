@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import json
+import logging
 from concurrent.futures import Future
 from functools import partial
 from pathlib import Path
@@ -54,6 +55,8 @@ from emg_client.storage.naming import format_local_datetime_tooltip
 from emg_client.storage.sqlite_repo import LocalSessionRecord
 from emg_client.storage.upload_eligibility import UploadEligibility, evaluate_ledger_record_fast
 
+_LOG = logging.getLogger(__name__)
+
 
 class SessionManagementPanel(QWidget):
     session_deleted = Signal(str)
@@ -82,6 +85,7 @@ class SessionManagementPanel(QWidget):
                 upload_manager.ledger.subscribe_changes(self._mailbox.changed),
             )
         self._records: dict[str, LocalSessionRecord] = {}
+        self._hidden_upload_blocks: dict[str, str] = {}
         self._unpacked_sessions: list[UnpackedSessionInfo] = []
         self._active_session_ids: set[str] = set()
         self._cloud_state: dict[str, dict] = {}
@@ -701,6 +705,8 @@ class SessionManagementPanel(QWidget):
 
     def _upload_job(self, record: LocalSessionRecord) -> dict:
         sid = record.session_id
+        if not record.uploaded and not self._upload_eligibility(record).eligible:
+            return {}  # An old failed or paused job cannot make this bundle retryable.
         if sid in self._upload_preparing:
             return {"status": "queued", "file_hash": record.sha256}
         snapshot = self._upload_snapshots.get(sid)
@@ -736,7 +742,7 @@ class SessionManagementPanel(QWidget):
             if job.get("status") == "uploading":
                 percent = min(99, percent)
             self.table_model.set_upload_state(
-                sid, job.get("status"), percent, job.get("error"), bundle_sha256=record.sha256,
+                sid, job.get("status"), percent, bundle_sha256=record.sha256,
             )
 
     def _replace_records(self, records: list[LocalSessionRecord]) -> None:
@@ -748,6 +754,11 @@ class SessionManagementPanel(QWidget):
                 current.metadata_revision, current.metadata_synced_revision
             ) > (record.metadata_revision, record.metadata_synced_revision):
                 records[index] = current
+        # Filtering the table must not re-enable a checked or retryable local-only item.
+        retained = self.table_model.checked_session_ids | self._batch_outcomes.keys()
+        self._hidden_upload_blocks = {
+            sid: reason for sid in retained if (reason := self._upload_block(sid))
+        }
         self._records = {record.session_id: record for record in records}
         with QSignalBlocker(self.table.selectionModel()):
             self.table_model.set_records(records)
@@ -908,6 +919,7 @@ class SessionManagementPanel(QWidget):
             sid, future, error = error
             if not self._finish_upload(sid, future, None):
                 return
+            _LOG.warning("Upload failed for %s: %s", sid, error)
             self.task_failed.emit(operation, str(error) or "上传已取消")
             return
         elif operation.startswith("net:"):
@@ -1055,7 +1067,7 @@ class SessionManagementPanel(QWidget):
             upload_btn = QPushButton("禁止上传", row_card)
             upload_btn.setProperty("role", "compactGhost")
             upload_btn.setEnabled(False)
-            upload_btn.setToolTip("不完整（未封包）会话仅本地保留，禁止上传至平台。")
+            upload_btn.setToolTip("实验包未生成，无法上传。")
             open_btn = QPushButton("查看目录", row_card)
             open_btn.setProperty("role", "compactGhost")
             open_btn.clicked.connect(
@@ -1080,15 +1092,22 @@ class SessionManagementPanel(QWidget):
         if self._closed or "delete_unpacked" in self._storage_busy:
             return
         if confirm:
-            answer = QMessageBox.question(
-                self,
+            box = QMessageBox(
+                QMessageBox.Icon.Warning,
                 "手动删除不完整（未封包）数据",
-                f"确定永久删除唯一未封包目录？\n会话 ID：{info.session_id}\n"
-                f"体积：{_format_bytes(info.size_bytes)}\n路径：{info.path}\n"
-                "删除后将无法恢复。",
+                "永久删除这个目录？其中可能有仅存的采集数据。删除后无法恢复。\n"
+                f"会话 ID：{info.session_id}\n大小：{_format_bytes(info.size_bytes)}\n"
+                f"路径：{info.path}",
                 QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-                QMessageBox.StandardButton.No,
+                self,
             )
+            box.setTextFormat(Qt.TextFormat.PlainText)
+            box.button(QMessageBox.StandardButton.Yes).setText("永久删除")
+            box.button(QMessageBox.StandardButton.No).setText("取消")
+            box.setDefaultButton(QMessageBox.StandardButton.No)
+            box.setEscapeButton(QMessageBox.StandardButton.No)
+            answer = box.exec()
+            box.deleteLater()
             if answer != QMessageBox.StandardButton.Yes:
                 return
         self._storage_busy.add("delete_unpacked")
@@ -1104,6 +1123,13 @@ class SessionManagementPanel(QWidget):
 
     def _upload_eligibility(self, record: LocalSessionRecord) -> UploadEligibility:
         return evaluate_ledger_record_fast(record)
+
+    def _upload_block(self, sid: str) -> str:
+        record = self._records.get(sid)
+        if record is None:
+            return self._hidden_upload_blocks.get(sid, "")
+        result = self._upload_eligibility(record)
+        return "" if result.eligible else result.user_message
 
     def _update_batch_controls(self) -> None:
         if not hasattr(self, "upload_button"):
@@ -1122,46 +1148,39 @@ class SessionManagementPanel(QWidget):
         failed = len(failed_ids)
 
         # Evaluate eligibility across checked and retryable sessions (08 §2.3)
-        eligible_checked: list[str] = []
-        ineligible_reasons: list[str] = []
-        for sid in sorted(checked):
-            rec = self._records.get(sid)
-            if rec is None:
-                eligible_checked.append(sid)
-                continue
-            elig = self._upload_eligibility(rec)
-            if elig.eligible:
-                eligible_checked.append(sid)
-            else:
-                ineligible_reasons.append(f"{rec.display_name}：{elig.reason}")
-
-        eligible_failed = [
-            sid
-            for sid in failed_ids
-            if (sid not in self._records or self._upload_eligibility(self._records[sid]).eligible)
-        ]
+        ineligible_reasons = {
+            sid: reason for sid in sorted(checked) if (reason := self._upload_block(sid))
+        }
+        eligible_checked = len(checked) > len(ineligible_reasons)
+        retry_blocks = {sid: reason for sid in failed_ids if (reason := self._upload_block(sid))}
+        eligible_failed = failed > len(retry_blocks)
 
         blocked = (
             "采集期间上传已冻结，停止采集后恢复。"
             if frozen else "正在准备上传…" if self._batch_starting else ""
         )
-        ineligible_hint = (
-            f"所选均为仅本地不可上传项：{ineligible_reasons[0]}"
-            if checked and not eligible_checked and ineligible_reasons
-            else (f"{len(ineligible_reasons)} 项仅本地将自动跳过" if ineligible_reasons else "")
-        )
+        ineligible_hint = ""
+        if ineligible_reasons:
+            if eligible_checked:
+                ineligible_hint = f"将跳过 {len(ineligible_reasons)} 项仅保存在本机的实验。"
+            elif len(set(ineligible_reasons.values())) == 1:
+                ineligible_hint = next(iter(ineligible_reasons.values()))
+            else:
+                ineligible_hint = "所选实验均无法上传。请选择单条实验查看原因。"
         reason = blocked or ("本批上传结束后可提交下一批。" if pending else "") or ineligible_hint
         selection_hint = f"{hidden_count} 项勾选已被当前筛选隐藏" if hidden_count else ""
         self.upload_availability.setText("  ".join(filter(None, (reason, selection_hint))))
         can_submit = bool(self.upload_manager and not blocked)
         self.batch_upload_button.setEnabled(
-            can_submit and bool(eligible_checked) and not pending
+            can_submit and eligible_checked and not pending
         )
-        batch_tip = (
-            "\n".join(ineligible_reasons[:4])
-            if (checked and not eligible_checked)
-            else (reason or selection_hint)
-        )
+
+        def block_details(blocks: dict[str, str]) -> str:
+            if len(blocks) == 1:
+                return next(iter(blocks.values()))
+            return "\n".join(f"{sid}：{blocks[sid]}" for sid in list(blocks)[:4])
+
+        batch_tip = blocked or block_details(ineligible_reasons) or reason or selection_hint
         self.batch_upload_button.setToolTip(batch_tip)
         self.upload_concurrency_spin.setEnabled(self.upload_manager is not None)
         self.batch_summary.setVisible(bool(self._batch_outcomes))
@@ -1170,13 +1189,8 @@ class SessionManagementPanel(QWidget):
             f"总计 {len(self._batch_outcomes)}  ·  失败 {failed}"
         )
         self.retry_failed_button.setVisible(bool(failed))
-        self.retry_failed_button.setEnabled(can_submit and bool(eligible_failed))
-        retry_tip = blocked or (
-            "失败项均不符合平台上传准入条件，无法重试上传。"
-            if failed and not eligible_failed
-            else ""
-        )
-        self.retry_failed_button.setToolTip(retry_tip)
+        self.retry_failed_button.setEnabled(can_submit and eligible_failed)
+        self.retry_failed_button.setToolTip(blocked or block_details(retry_blocks))
 
     @Slot(int)
     def _set_upload_concurrency(self, value: int) -> None:
@@ -1220,7 +1234,7 @@ class SessionManagementPanel(QWidget):
             self.upload_button.setToolTip("")
         elif record is not None and not eligible:
             self.upload_button.setText("仅本地（不可上传）")
-            self.upload_button.setToolTip(eligibility.reason if eligibility else "")
+            self.upload_button.setToolTip(eligibility.user_message if eligibility else "")
         else:
             self.upload_button.setText("上传到平台")
             self.upload_button.setToolTip("采集期间上传已冻结" if frozen else "")
@@ -1333,7 +1347,7 @@ class SessionManagementPanel(QWidget):
             return
         elig = self._upload_eligibility(record)
         if not elig.eligible:
-            self._set_list_feedback(f"不可上传：{elig.reason}")
+            self._set_list_feedback(elig.user_message)
             return
         self._start_uploads((record.session_id,), "single")
 
@@ -1342,13 +1356,10 @@ class SessionManagementPanel(QWidget):
         eligible: list[str] = []
         skipped: list[str] = []
         for sid in checked:
-            rec = self._records.get(sid)
-            if rec is not None:
-                elig = self._upload_eligibility(rec)
-                if not elig.eligible:
-                    skipped.append(f"{rec.display_name}：{elig.reason}")
-                    continue
-            eligible.append(sid)
+            if reason := self._upload_block(sid):
+                skipped.append(f"{sid}：{reason}")
+            else:
+                eligible.append(sid)
         if not eligible:
             if skipped:
                 self._set_list_feedback(
@@ -1362,8 +1373,7 @@ class SessionManagementPanel(QWidget):
         failed = tuple(
             sid
             for sid, outcome in self._batch_outcomes.items()
-            if outcome is False
-            and (sid not in self._records or self._upload_eligibility(self._records[sid]).eligible)
+            if outcome is False and not self._upload_block(sid)
         )
         if not failed:
             self._set_list_feedback("没有符合上传条件的失败项可重试。")
@@ -1736,8 +1746,7 @@ class SessionManagementPanel(QWidget):
             self.upload_state_pill.set_status("上传失败", "danger")
             self.upload_progress_bar.hide()
             self.upload_progress_label.setText("")
-            err = str((job or {}).get("error") or "未知错误")
-            self.upload_status.setText(f"上传失败：{err}（可点击“上传到平台”重试或续传）")
+            self.upload_status.setText("上传失败。点击“上传到平台”可重试或续传。")
         elif status == "completed" or record.uploaded:
             self.upload_state_pill.set_status("已上传", "positive")
             self.upload_progress_bar.hide()
@@ -1756,7 +1765,7 @@ class SessionManagementPanel(QWidget):
                 self.upload_state_pill.set_status("仅本地保存", "warning")
                 self.upload_progress_bar.hide()
                 self.upload_progress_label.setText("")
-                self.upload_status.setText(f"不可上传：{elig.reason}")
+                self.upload_status.setText(elig.user_message)
             else:
                 self.upload_state_pill.set_status("未上传", "neutral")
                 self.upload_progress_bar.hide()

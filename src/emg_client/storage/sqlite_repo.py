@@ -22,6 +22,7 @@ from typing import TYPE_CHECKING, Any
 from emg_client.storage.metadata_sync import MetadataSyncRepository
 from emg_client.storage.metadata_zip import bundle_lock
 from emg_client.storage.naming import normalize_experiment_name
+from emg_client.storage.upload_eligibility import is_schema_v12_or_newer
 
 if TYPE_CHECKING:
     from emg_client.storage.bundle_writer import BundleFinalizeSummary
@@ -410,6 +411,19 @@ class SessionLedger(MetadataSyncRepository):
     ) -> LocalSessionRecord:
         notes = manifest.get("notes")
         name = manifest.get("experiment_name")
+        # The UI only has the indexed quality snapshot. Preserve the same evidence
+        # as the ZIP gate even when 1.2 fields occur only in the manifest.
+        if is_schema_v12_or_newer(manifest):
+            quality = dict(quality)
+            for key in (
+                "schema_version", "emg_source_kind", "vision_source_kind", "tail_integrity",
+            ):
+                if str(manifest.get(key) or "").strip():
+                    quality[key] = manifest[key]
+            if manifest.get("recording_duration_sec") is not None:
+                quality["recording_duration_sec"] = manifest["recording_duration_sec"]
+            if manifest.get("is_simulated_session") is True:
+                quality["is_simulated_session"] = True
         return LocalSessionRecord(
             session_id=str(manifest.get("session_id") or path.stem),
             bundle_path=str(path),

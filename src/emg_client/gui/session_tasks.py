@@ -135,13 +135,13 @@ class SessionBackend:
                 if record is None:
                     raise ValueError("本地实验文件不可用")
                 elig = evaluate_ledger_record_fast(record)
+                if elig.eligible:
+                    elig = evaluate_upload_eligibility(
+                        record.bundle_path, verify_member_hashes=False,
+                    )
                 if not elig.eligible:
-                    raise ValueError(elig.reason)
-                zip_elig = evaluate_upload_eligibility(
-                    record.bundle_path, verify_member_hashes=False,
-                )
-                if not zip_elig.eligible:
-                    raise ValueError(zip_elig.reason)
+                    _LOG.warning("Blocked upload of %s [%s]: %s", sid, elig.code, elig.reason)
+                    raise ValueError(elig.user_message)
             except (RuntimeError, ValueError) as exc:
                 unavailable[sid] = str(exc)
             else:
