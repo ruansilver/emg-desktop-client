@@ -438,7 +438,8 @@ def test_s027_bom_rate_correction_to_ble_preview_and_recording(
         assert not requests and not panel.connect_button.isEnabled()
         assert cfg.to_dict() == before and cfg.emg.sample_rate_hz == 1949
         assert panel.high_rate_hint.isHidden()
-        assert "改为 1000 Hz" in panel.protocol_rate_hint.label.text()
+        assert "改为 1000 Hz" in panel.hover_help.resolve_text(panel.ble_rate)
+        assert "可选 250、500、1000、1200、2000 Hz" in panel.protocol_rate_hint.label.text()
         assert not transport.written_opcodes
         panel.ble_rate.setCurrentIndex(panel.ble_rate.findData(1000))
         before["emg"]["sample_rate_hz"] = 1000

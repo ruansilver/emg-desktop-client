@@ -430,7 +430,7 @@ def test_p2_ble_preview_set_config_rejection_stops_preview_without_reconnect_loo
         assert payload["is_connected"] is False
         assert payload["connection_requested"] is False
         assert payload["device_response"]["err_code"] == int(V5ErrCode.INVALID_PARAM)
-        assert "腕带拒绝" in payload["user_message"]
+        assert "腕带未接受这组设置" in payload["user_message"]
         assert Path(payload["diagnostic_path"]).is_file()
         assert not runtime.preview_enabled and not runtime.preview_active
         assert not runtime.session_active
@@ -968,7 +968,7 @@ def test_workbench_ble_starts_blank_connect_previews_and_clean_session_zip(
         transport.reject_opcodes[V5Opcode.SET_CONFIG] = V5ErrCode.INVALID_PARAM
         ble.connect_button.click()
         pump()
-        assert "腕带拒绝" in window.notice.text()
+        assert "腕带未接受这组设置" in window.notice.text()
         assert_blocked("未连接", "连接腕带")
         assert ble.connect_button.isEnabled()
         transport.reject_opcodes.clear()
@@ -1252,7 +1252,7 @@ def test_p2_update_config_in_preview_and_gui_rejection_notice(
         controller.handle_status(upd_reject[-1])
         assert not runtime.preview_enabled and not runtime.preview_active
         assert not controller._emg_preview_active
-        assert "腕带拒绝" in window.notice.text()
+        assert "腕带未接受这组设置" in window.notice.text()
         assert "错误报告：" in window.notice.toolTip()
         assert window.emg_quality.arrival_text == "待采集"
         assert data_q.empty()
@@ -1294,3 +1294,30 @@ def test_waveform_display_age_uses_rendered_callback_and_paint_completion(monkey
         assert monitor.display_age_snapshot()["count"] == 0
     finally:
         monitor.close()
+
+
+@pytest.mark.parametrize(("exception", "correction"), [
+    (ConnectionError("native disconnected"), "腕带连接已断开"),
+    (TimeoutError("no response"), "等待腕带响应超时"),
+    (RuntimeError("unknown native error"), "预览启动失败"),
+])
+def test_s036_preview_errors_without_report(tmp_path, exception, correction):
+    runtime, source, transport, _, owner, reader, _, statuses = _make_ble_runtime(tmp_path)
+    (tmp_path / "diagnostics").write_text("blocked")
+    try:
+        params = asdict(runtime.config.emg)
+        params["resampler"]["target_sample_rate_hz"] = 1200
+        local = _send_p2(runtime, Command.CONFIGURE_DEVICE, {
+            "connect": True, "preview": True, "emg_config": params,
+        })[-1].payload
+        assert local["local_validation"] and "调低输出网格采样率" in local["user_message"]
+        assert not transport.written_opcodes and not source.is_connected
+        runtime._report_preview_failure(exception, operation="recover_stream")
+        error = statuses.get_nowait().payload
+        assert correction in error["user_message"] and "报告" not in error["user_message"]
+        assert error["operation"] == "recover_stream" and error["diagnostic_write_error"]
+        assert str(exception) in error["error"] and "diagnostic_path" not in error
+    finally:
+        _send_p2(runtime, Command.SHUTDOWN)
+        reader.close()
+        owner.close()

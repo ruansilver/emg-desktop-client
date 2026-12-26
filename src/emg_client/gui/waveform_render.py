@@ -20,6 +20,9 @@ from PySide6.QtGui import (
 )
 
 from emg_client.emg.quality_status import BIT_DROPOUT_FILL
+from emg_client.gui.components.emg_quality import WAITING_FOR_OUTPUT
+
+NO_LAYERS = "请在上方选择要显示的波形。"
 
 _SOURCE = QPainter.CompositionMode.CompositionMode_Source
 _SOURCE_OVER = QPainter.CompositionMode.CompositionMode_SourceOver
@@ -449,7 +452,7 @@ class WaveformRenderer:
         if eff_layers == ("filtered",) and m.is_preprocessing_disabled:
             return "preprocessing_disabled"
         if not m._count:
-            return "empty"
+            return "processing" if m.model.raw_arrival_count else "empty"
         end = m._count - min(m._count, m.pan_offset_samples)
         start = max(0, end - min(m._count, m._visible_count()))
         if start >= end:
@@ -472,23 +475,17 @@ class WaveformRenderer:
         if state == "empty" and m.empty_message:
             title, subtitle, color = m.empty_message, "", c["text"]
         elif state == "empty":
-            title, subtitle, color = (
-                "等待 EMG 波形数据",
-                "连接 Mock 或蓝牙腕带后即在此实时预览 16 通道信号，无需先点击“开始采集”。",
-                c["text"],
-            )
+            title, subtitle, color = "等待 EMG 波形数据", "", c["text"]
         elif state == "no_layers":
-            title, subtitle, color = (
-                "未勾选波形图层",
-                "请在上方勾选“原始到包”“未滤波网格”或“最终滤波输出”以查看信号。",
-                c["muted"],
-            )
+            title, subtitle, color = NO_LAYERS, "", c["muted"]
         elif state == "preprocessing_disabled":
             title, subtitle, color = (
                 "预处理已停用",
-                "当前带通、陷波、整流与归一化均已关闭，未生成滤波输出；可勾选“原始到包”或“未滤波网格”查看。",
+                "请选择“原始到包”或“未滤波网格”查看信号。",
                 c["warning"],
             )
+        elif state == "processing":
+            title, subtitle, color = WAITING_FOR_OUTPUT, "", c["text"]
         elif state == "dropout":
             title, subtitle, color = ("当前时间窗全部为缺失样本",
                 "收到有效样本后，波形将从新的一段继续绘制。", c["warning"])
@@ -497,9 +494,9 @@ class WaveformRenderer:
                 "缩短显示时间窗可查看各段的有效样本。", c["warning"])
         else:
             missing = state == "missing"
-            title = "滤波数据等待中" if missing else "滤波预热中（暂不绘制伪平线）"
+            title = "正在等待滤波输出" if missing else "滤波器正在预热"
             subtitle = (
-                "当前仅收到原始通道样本；可勾选上方“原始到包”或“未滤波网格”查看。"
+                "可选择“原始到包”或“未滤波网格”查看信号。"
                 if missing
                 else "可勾选“原始到包”核对未滤波信号，预热完成后自动恢复滤波曲线。"
             )

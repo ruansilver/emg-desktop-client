@@ -11,6 +11,8 @@ from emg_client.config.models import EmgConfig
 _WARN_ARRIVAL_RATIO = 0.90
 _DANGER_ARRIVAL_RATIO = 0.80
 _DANGER_GAP_MS = 200.0
+WAITING_FOR_OUTPUT = "已收到原始信号，正在等待处理结果。"
+REPEATED_WARMUP = "滤波器多次重新预热，暂时没有稳定数据。"
 
 
 def classify_arrival_alert(
@@ -56,7 +58,7 @@ class EmgQualityStatus(QFrame):
         self.primary_label.setWordWrap(True)
         top_row.addWidget(self.primary_label, 1)
 
-        self.repeated_warmup_label = QLabel("滤波反复预热，暂无稳定输出", self)
+        self.repeated_warmup_label = QLabel("反复预热", self)
         self.repeated_warmup_label.setProperty("role", "banner")
         self.repeated_warmup_label.setProperty("tone", "warning")
         self.repeated_warmup_label.setContentsMargins(8, 2, 8, 2)
@@ -71,9 +73,8 @@ class EmgQualityStatus(QFrame):
         root.addWidget(self.last_session_label)
 
         self.setToolTip(
-            "首屏 3 核心指标：① 当前到达率（最近主机时间窗回调入口唯一原始点率 / 生效硬件率）；"
-            "② 本场原始覆盖（已确认区间 W/S 与独立单列的写队列丢样，非蓝牙丢包）；"
-            "③ 标准流稳定状态（(status_mask & 0x18)==0 且 ≥200 ms 稳定片段累计时长与预热状态）。"
+            "到达率按最近一个时间窗收到的原始采样点计算。原始覆盖以本场实际写入量为准。"
+            "写队列丢样单独统计。稳定时长只累计至少 200 ms 的连续稳定输出。"
         )
 
         self._preview = False
@@ -113,26 +114,23 @@ class EmgQualityStatus(QFrame):
         self._preprocessing_enabled = self._infer_preprocessing_enabled(config)
         self._preview = bool(preview)
         self._recording = False
-        self.arrival_text = "预览中" if self._preview else "待采集"
+        self.arrival_text = "统计中" if self._preview else "待采集"
         self.arrival_ratio = None
         self.arrival_hz = None
         self.arrival_alert_level = "neutral"
         self.stability_state = "no_first_packet"
-        stability_text = "未收首包"
-        if not self._preprocessing_enabled:
-            stability_text = "预处理已停用"
-        elif config.source_kind == "ble":
-            # The controller enters BLE preview only after the matching first packet.
-            stability_text = "—"
-            if preview:
-                self.stability_state = "processing"
-                stability_text = "已收到原始数据，等待处理"
         self.repeated_warmup_active = False
         self.repeated_warmup_label.hide()
+        if not preview:
+            self.primary_label.setText("尚未采集 · 到达率 —    |    原始覆盖 —    |    标准输出 —")
+            return
+        if config.source_kind == "ble":
+            # BLE preview requires a valid first packet in the current stream.
+            self.stability_state = "processing"
         self._render(
             coverage_text="—",
-            write_drop_text="原始 0 点 / 标准 0 行",
-            stability_text=stability_text,
+            write_drop_text="",
+            stability_text=WAITING_FOR_OUTPUT if self.stability_state == "processing" else "—",
             queue_text="",
             rail_text="",
         )
@@ -173,11 +171,15 @@ class EmgQualityStatus(QFrame):
         if rate is None:
             self.arrival_hz = None
             self.arrival_ratio = None
-            self.arrival_text = "采集中 · 到达率统计中" if self._recording else "窗口未满"
+            self.arrival_text = "统计中" if self._recording else "窗口未满"
         else:
             self.arrival_hz = float(rate)
             self.arrival_ratio = self.arrival_hz / max(1.0, float(self._hardware_hz))
-            self.arrival_text = f"{self.arrival_ratio * 100.0:.1f}% ({self.arrival_hz:.0f} Hz)"
+            percent = f"{self.arrival_ratio:.1%}"
+            for threshold in (_WARN_ARRIVAL_RATIO, _DANGER_ARRIVAL_RATIO):
+                if self.arrival_ratio < threshold and percent == f"{threshold:.1%}":
+                    percent = f"<{threshold:.0%}"
+            self.arrival_text = f"{percent} ({self.arrival_hz:.0f} Hz)"
 
         link = (
             t.get("ble_link_diagnostics")
@@ -209,8 +211,8 @@ class EmgQualityStatus(QFrame):
         writes = t.get("session_write_accounting") or {}
         raw_drops = writes.get("raw_write_drops", 0)
         std_drops = writes.get("std_write_drops", 0)
-        write_drop_text = f"原始 {raw_drops} 点 / 标准 {std_drops} 行"
-        coverage_text = "待结算" if self._recording else "—"
+        write_drop_text = f"原始 {raw_drops} 点 / 标准 {std_drops} 行" if writes else ""
+        coverage_text = "已写入点数待确认" if self._recording else "—"
         if self._recording and wall_elapsed_sec is not None:
             coverage_text += f"（墙钟 {wall_elapsed_sec:.1f}s）"
 
@@ -223,21 +225,23 @@ class EmgQualityStatus(QFrame):
         warmup_ratio = float(ratios.get("filter_warmup", 0.0) or 0.0)
 
         self.repeated_warmup_active = False
-        if not self._preprocessing_enabled:
+        # The BLE stream can already have packets before this session's MARK.
+        raw = quality.get("raw_samples_received")
+        has_raw = bool(raw) or ((preview or raw is None) and t.get("first_packet_received") is True)
+        has_output = std_written > 0 and not (preview and t.get("preview_output_received") is False)
+        if not has_output and has_raw:
+            self.stability_state = "processing"
+            stability_text = WAITING_FOR_OUTPUT
+        elif not has_output:
+            self.stability_state = "no_first_packet"
+            stability_text = "等待原始信号"
+        elif not self._preprocessing_enabled:
             self.stability_state = "preprocessing_disabled"
             stability_text = "预处理已停用"
-        elif (std_written <= 0 or (preview and t.get("preview_output_received") is False)) and (
-            quality.get("raw_samples_received") or t.get("first_packet_received") is True
-        ):
-            self.stability_state = "processing"
-            stability_text = "已收到原始数据，等待处理"
-        elif std_written <= 0:
-            self.stability_state = "no_first_packet"
-            stability_text = "未收首包"
         elif repeated_warmup:
             self.stability_state = "repeated_warmup"
             self.repeated_warmup_active = True
-            stability_text = "滤波反复预热，暂无稳定输出"
+            stability_text = REPEATED_WARMUP
         elif stable_s <= 0.0 and (warming_up or warmup_ratio > 0.0):
             self.stability_state = "warming_up"
             stability_text = "滤波预热中"
@@ -278,12 +282,17 @@ class EmgQualityStatus(QFrame):
         rail_text: str,
     ) -> None:
         stage = "预览" if self._preview else ("本场" if self._recording else "待采集")
+        arrival = (
+            "采集中 · 到达率统计中" if self._recording and self.arrival_ratio is None
+            else f"到达率（{self._window_s:g} s）{self.arrival_text}"
+        )
         parts = [
             f"[{stage}] 硬件 {self._hardware_hz} Hz · 网格 {self._output_hz} Hz",
-            f"① 到达率（{self._window_s:g} s）{self.arrival_text}"
+            f"① {arrival}"
             + (f"（{queue_text}）" if queue_text else ""),
-            f"② 原始覆盖 {coverage_text} · 写队列丢样 {write_drop_text}",
-            f"③ 标准流 {stability_text}",
+            f"② 原始覆盖 {coverage_text}"
+            + (f" · 写队列丢样 {write_drop_text}" if write_drop_text else ""),
+            f"③ 标准输出 {stability_text}",
         ]
         if rail_text:
             parts.append(rail_text)

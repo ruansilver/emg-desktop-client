@@ -414,7 +414,9 @@ def test_s027_correction_does_not_recommend_incompatible_rate(tmp_path):
     win = _make_window(tmp_path, emg=cfg)
     try:
         panel = win.ble_panel
-        assert "请重新选择硬件采样率" in panel.protocol_rate_hint.label.text()
+        assert "请重新选择硬件采样率" in panel.hover_help.resolve_text(panel.ble_rate)
+        assert "请重新选择硬件采样率" in panel.hover_help.resolve_text(panel.target_sample_rate)
+        assert "可选 250、500、1000、1200、2000 Hz" in panel.protocol_rate_hint.label.text()
         assert "改为 1000 Hz" not in panel.protocol_rate_hint.label.text()
         assert "推荐 1000 Hz" not in panel.hover_help.resolve_text(panel.ble_rate)
         assert panel.high_rate_hint.isHidden()
@@ -722,10 +724,10 @@ def test_mon_metrics_badge_navigation_dec018_and_camera_fps_latency(tmp_path: Pa
     )
     assert win.emg_quality.repeated_warmup_active
     assert not win.emg_quality.repeated_warmup_label.isHidden()
-    assert "滤波反复预热，暂无稳定输出" in win.emg_quality.text()
+    assert "滤波器多次重新预热，暂时没有稳定数据。" in win.emg_quality.text()
     assert "写队列丢样 原始 2 点 / 标准 1 行" in win.emg_quality.text()
     assert "ADC 触端异常" in win.emg_quality.text()
-    assert "原始覆盖 待结算" in win.emg_quality.text()
+    assert "原始覆盖 已写入点数待确认" in win.emg_quality.text()
     assert "1960/" not in win.emg_quality.text()
 
     # MON-11: last session summary survives subsequent preview reset & updates
@@ -1011,7 +1013,7 @@ def test_guardrails_prestart_soft_confirm_and_stop_summary_rules(tmp_path: Path)
     }
     ctrl.handle_status(StatusEvent(Event.EMG_QUALITY, Role.P2_EMG, 2, payload=live))
     assert "[本场]" in win.emg_quality.text() and "采集中" in win.emg_quality.text()
-    assert "待结算" in win.emg_quality.text() and "未收首包" not in win.emg_quality.text()
+    assert "已写入点数待确认" in win.emg_quality.text() and "未收首包" not in win.emg_quality.text()
     assert "原始 6 点 / 标准 1 行" in win.ble_panel.drops.text()
     assert not win.drop_badge.isHidden()
     assert live["sample_accounting"]["drop_overflow"] == 120
@@ -1160,8 +1162,8 @@ def test_four_panel_500ms_hover_help_and_dynamic_priority(tmp_path: Path) -> Non
     _qapp().sendEvent(target, QEvent(QEvent.Type.Enter))
     _wait_qt(90)
     assert mgr.shown_count == 1
-    assert "仅在确有缺槽时" in mgr.last_shown_text
-    assert "零等待直通" in mgr.last_shown_text
+    assert "发现缺失的采样点时，最多等 0.15 秒" in mgr.last_shown_text
+    assert "按顺序到达时无需等待" in ble.reorder_hint.text()
     assert "统一延迟" not in mgr.last_shown_text
     assert "透传" not in mgr.last_shown_text
 
@@ -1169,34 +1171,37 @@ def test_four_panel_500ms_hover_help_and_dynamic_priority(tmp_path: Path) -> Non
     ble.reorder_window.set_value(0.40)
     _qapp().processEvents()
     dyn_reorder = mgr.resolve_text(ble.reorder_window)
-    assert dyn_reorder.startswith("当前限制：")
-    assert "0.30 s" in dyn_reorder
+    assert "最多等 0.40 秒" in dyn_reorder
+    assert "超过 0.30 秒" in dyn_reorder and "预览延迟" in dyn_reorder
 
     ble.set_locked(True)
     locked_text = mgr.resolve_text(ble.sample_rate)
-    assert locked_text.startswith("当前限制：")
-    assert "已锁定" in locked_text
+    assert locked_text == "正在采集。停止后可更改硬件标称采样率。"
+    assert mgr.resolve_text(ble.reorder_window) == "正在采集。停止后可更改重排回填窗口。"
     ble.set_locked(False)
 
     # 4) All four panels cover key parameters with 1.2.1 accurate copy
     notch_help = proc.hover_help.resolve_text(proc.notch)
-    assert "1.0 秒" in notch_help
+    assert "1.0 s" in notch_help and "Hz" in notch_help
     norm_help = proc.hover_help.resolve_text(proc.normalize)
     assert "无量纲" in norm_help and "dimensionless" in norm_help
 
     proc.set_locked(True)
-    assert proc.hover_help.resolve_text(proc.bandpass).startswith("当前限制：")
+    assert proc.hover_help.resolve_text(proc.bandpass) == proc._dynamic_bandpass_help()
     assert "已锁定" in proc.hover_help.resolve_text(proc.bandpass)
 
     motion_help = motion.hover_help.resolve_text(motion.controls["finger_motion_on"])
-    assert "events_timing.csv" in motion_help and "events.csv" in motion_help
+    assert "停稳" in motion_help and "开始" in motion_help and "m/s" in motion_help
+    assert "events_timing.csv" not in motion_help and "events.csv" not in motion_help
+    motion.controls["finger_motion_off"].setValue(motion.controls["finger_motion_on"].value())
+    assert "必须严格小于" in motion.hover_help.resolve_text(motion.controls["finger_motion_on"])
 
     workers_help = cam.hover_help.resolve_text(cam.workers)
     assert "离线" in workers_help
     record_help = cam.hover_help.resolve_text(cam.record)
     assert "192 MiB" in record_help
     backfill_help = cam.hover_help.resolve_text(cam.backfill)
-    assert backfill_help.startswith("当前限制：")
+    assert backfill_help == cam._dynamic_backfill_help()
     assert "保存本地原始视频" in backfill_help
 
     _close_window(win)

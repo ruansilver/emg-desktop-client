@@ -76,10 +76,47 @@ from emg_client.platform_adapters.registry import get_platform_bundle
 _LIVE_QUALITY_INTERVAL_S = 0.1
 
 
+class _DeviceConfigError(ConfigValidationError):
+    """Local validation with a field-specific correction safe for the operator."""
+
+    def __init__(self, message: str, *, detail: str = "") -> None:
+        super().__init__(detail or message)
+        self.user_message = message
+
+
 def _validate_device_config(config: EmgConfig) -> None:
     if reason := ble_rate_error(config):
-        raise ConfigValidationError(reason)
-    config.validate()
+        raise _DeviceConfigError(reason)
+    try:
+        config.validate()
+    except ConfigValidationError as exc:
+        hw, grid = config.sample_rate_hz, config.resampler.target_sample_rate_hz
+        if type(hw) is int and type(grid) is int and grid > hw:
+            raise _DeviceConfigError(
+                f"输出频率不能超过 {hw} Hz。请调低输出网格采样率。", detail=str(exc),
+            ) from exc
+        raise
+
+
+def _device_failure_message(exc: Exception, *, ble: bool, preview: bool = True) -> str:
+    if not ble:
+        return "模拟设备操作失败。请检查采样设置后重试。"
+    if isinstance(exc, BleCommandRejected):
+        if exc.error_response.orig_opcode == V5Opcode.SET_CONFIG:
+            return "腕带未接受这组设置。请检查采样率后重新连接。"
+        return "腕带未接受这次请求。请检查腕带状态后重新连接。"
+    if isinstance(exc, NonV5FirmwareError):
+        return "所选设备不支持 V5 协议。请选择兼容的腕带。"
+    if isinstance(exc, V5HardwareFaultError):
+        return "腕带报告硬件故障，无法采集。请检查腕带。"
+    cause = exc.__cause__ or exc
+    if isinstance(cause, TimeoutError):
+        return "等待腕带响应超时。请重新连接腕带。"
+    if isinstance(cause, ConnectionError):
+        return "腕带连接已断开。请重新连接腕带。"
+    if preview:
+        return "预览启动失败。请重新连接腕带。"
+    return "腕带操作失败。请检查连接后重试。"
 
 
 def build_emg_source_from_config(
@@ -1540,6 +1577,7 @@ class P2EmgRuntime:
         self._micro_batcher.clear()
         detail: dict[str, Any] = {
             "error": f"EMG preview failed ({operation}, {type(exc).__name__}): {exc}",
+            "cause_type": type(exc.__cause__).__name__ if exc.__cause__ else None,
             "operation": operation,
             "error_type": type(exc).__name__,
             "traceback": traceback.format_exc(),
@@ -1548,11 +1586,9 @@ class P2EmgRuntime:
         }
         if isinstance(exc, BleCommandRejected):
             detail["device_response"] = exc.response
-            detail["user_message"] = (
-                "腕带拒绝了这组设置。请检查采样率后重新连接。"
-                if exc.error_response.orig_opcode == V5Opcode.SET_CONFIG
-                else "腕带拒绝了预览请求。请检查腕带状态后重新连接。"
-            )
+        detail["user_message"] = _device_failure_message(
+            exc, ble=isinstance(self._source, BleakEmgSource),
+        )
         payload = self.build_telemetry_payload(live_rate=False, **detail)
         self._write_error_report(payload)
         self.emit_status(StatusEventType.ERROR, correlation_id=correlation_id, payload=payload)
@@ -1578,10 +1614,9 @@ class P2EmgRuntime:
         }
         if isinstance(exc, BleCommandRejected):
             detail["device_response"] = exc.response
-            reason = str(exc.response.get("error") or exc.response.get("status") or "未知原因")
             detail["user_message"] = (
-                f"腕带拒绝采集命令：{reason}。本次采集已停止，自动重连已暂停。"
-                "请确认腕带已完成开机，再点击连接和开始采集；若再次出现，请检查错误报告。"
+                "腕带未接受采集请求。本次采集已停止，自动重连已暂停。"
+                "请确认腕带已开机，重新连接后再开始采集。"
             )
         payload = self.build_telemetry_payload(live_rate=False, **detail)
         self._write_error_report(payload)
@@ -1667,8 +1702,9 @@ class P2EmgRuntime:
                 locked += ("bluez_adapter",)
             if locked or target.fs != self._recording.resampler.target_sample_rate_hz:
                 fields = ", ".join(locked or ("fs",))
-                raise ConfigValidationError(
-                    f"核心采集与重采样配置仅允许在实验开始前修改 ({fields})"
+                raise _DeviceConfigError(
+                    "正在采集。停止后可更改采样设置。",
+                    detail=f"核心采集与重采样配置仅允许在实验开始前修改 ({fields})",
                 )
         return app, target
 
@@ -2113,28 +2149,30 @@ class P2EmgRuntime:
             payload = self.build_telemetry_payload(
                 live_rate=False,
                 error=f"EMG device operation failed: {exc}",
+                cause_type=type(exc.__cause__).__name__ if exc.__cause__ else None,
                 operation=cmd.command_type.value, error_type=type(exc).__name__,
                 traceback=traceback.format_exc(),
             )
-            if cmd.payload.get("preview") and isinstance(self._source, BleakEmgSource):
-                cause = exc.__cause__ or exc
-                if isinstance(cause, TimeoutError):
-                    payload["user_message"] = "等待腕带响应超时。请重新连接腕带。"
-                elif isinstance(cause, ConnectionError):
-                    payload["user_message"] = "腕带连接已断开。请重新连接腕带。"
-                elif not isinstance(exc, (NonV5FirmwareError, V5HardwareFaultError)):
-                    payload["user_message"] = "预览启动失败。请重新连接腕带。"
+            payload["user_message"] = _device_failure_message(
+                exc, ble=isinstance(self._source, BleakEmgSource),
+                preview=bool(cmd.payload.get("preview")),
+            )
             self._write_error_report(payload)
         self.emit_status(event, correlation_id=cmd.command_id, payload=payload)
 
     def _reject_config(self, cmd: ControlCommand, exc: Exception) -> None:
         """Report a local validation error without touching the live stream or its buffers."""
+        message = (
+            exc.user_message if isinstance(exc, _DeviceConfigError)
+            else "采集设置无效。请检查采样率和滤波参数。"
+        )
         self.emit_status(
             StatusEventType.ERROR,
             correlation_id=cmd.command_id,
             payload={
                 "error": str(exc), "operation": cmd.command_type.value,
                 "error_type": type(exc).__name__, "preview_active": self.preview_active,
+                "user_message": message, "local_validation": True,
             },
         )
 
@@ -2220,7 +2258,7 @@ class P2EmgRuntime:
                         and link["configured_rate_hz"] == session_app_cfg.emg.sample_rate_hz
                         and required and link["stream_started_mono_ns"] == required
                     ):
-                        raise ConfigValidationError("腕带预览已变化，请确认有数据后再开始采集。")
+                        raise _DeviceConfigError("腕带预览已变化，请确认有数据后再开始采集。")
             except (ValueError, TypeError) as exc:
                 self._reject_config(cmd, exc)
                 return True
@@ -2563,6 +2601,10 @@ class P2EmgRuntime:
         if cmd.command_type == ControlCommandType.UPDATE_CONFIG:
             try:
                 app, target_cfg = self._resolve_pipeline_update_config(cmd.payload)
+            except (ValueError, TypeError, RuntimeError, OSError) as exc:
+                self._reject_config(cmd, exc)
+                return True
+            try:
                 if (
                     not self._session_active
                     and self._preview_enabled
@@ -2625,7 +2667,13 @@ class P2EmgRuntime:
                 self.emit_status(
                     StatusEventType.ERROR,
                     correlation_id=cmd.command_id,
-                    payload={"error": str(exc)},
+                    payload={
+                        "error": str(exc), "error_type": type(exc).__name__,
+                        "operation": cmd.command_type.value,
+                        "user_message": _device_failure_message(
+                            exc, ble=isinstance(self._source, BleakEmgSource),
+                        ),
+                    },
                 )
             return True
 

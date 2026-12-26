@@ -115,7 +115,7 @@ class HoverHelpManager(QObject):
                     self.last_shown_text = ""
 
     def resolve_text(self, widget: QWidget) -> str:
-        """Resolve live help text: dynamic restriction always precedes static text."""
+        """Resolve live help text: use static help only when no live guidance applies."""
         owner = self._watched_to_owner.get(widget, widget)
         entry = self._entries.get(owner)
         if entry is None:
@@ -126,11 +126,7 @@ class HoverHelpManager(QObject):
                 dynamic_text = str(entry.dynamic_provider() or "").strip()
             except Exception:
                 dynamic_text = ""
-        if dynamic_text:
-            if entry.static_text:
-                return f"当前限制：{dynamic_text}\n\n{entry.static_text}"
-            return f"当前限制：{dynamic_text}"
-        return entry.static_text
+        return dynamic_text or entry.static_text
 
     def cancel(self) -> None:
         if self._timer.isActive():

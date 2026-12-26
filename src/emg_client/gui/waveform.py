@@ -42,7 +42,7 @@ from emg_client.gui.waveform_model import (
     EmgRingBufferModel,
     TimeAxisLayerEnvelope,
 )
-from emg_client.gui.waveform_render import WaveformRenderer
+from emg_client.gui.waveform_render import NO_LAYERS, WaveformRenderer
 from emg_client.platform_adapters.clock import host_monotonic_ns
 
 if TYPE_CHECKING:
@@ -318,9 +318,7 @@ class EmgWaveformMonitor(QWidget):
 
         self.raw_layer_check = QCheckBox("原始到包", self)
         self.raw_layer_check.setAccessibleName("显示原始到包曲线")
-        self.raw_layer_check.setToolTip(
-            "来自 EmgWaveformShm.raw_ring 的真实到达点，按真实设备时间绘制，缺槽与断连处留白。"
-        )
+        self.raw_layer_check.setToolTip("原始信号（µV）。缺失处留空。")
         self.raw_layer_check.setChecked("raw_arrival" in self._visible_layers)
         self.raw_layer_check.toggled.connect(
             lambda checked: self._on_layer_check_toggled("raw_arrival", checked)
@@ -329,7 +327,7 @@ class EmgWaveformMonitor(QWidget):
         self.grid_layer_check = QCheckBox("未滤波网格", self)
         self.grid_layer_check.setAccessibleName("显示未滤波网格曲线")
         self.grid_layer_check.setToolTip(
-            "来自标准网格层的未滤波重采样信号（默认关闭，按需核查插值与降采效果）。"
+            "按输出频率排列的未滤波信号（µV），可核对插值和降采效果。"
         )
         self.grid_layer_check.setChecked("unfiltered_grid" in self._visible_layers)
         self.grid_layer_check.toggled.connect(
@@ -339,7 +337,7 @@ class EmgWaveformMonitor(QWidget):
         self.filtered_layer_check = QCheckBox("最终滤波输出", self)
         self.filtered_layer_check.setAccessibleName("显示最终滤波输出曲线")
         self.filtered_layer_check.setToolTip(
-            "经过带通/陷波/整流/归一化后的标准流输出；全部预处理关闭时显示“预处理已停用”。"
+            "按已启用的预处理设置显示信号。关闭全部预处理后无滤波输出。"
         )
         self.filtered_layer_check.setChecked("filtered" in self._visible_layers)
         self.filtered_layer_check.toggled.connect(
@@ -818,7 +816,7 @@ class EmgWaveformMonitor(QWidget):
         self.filtered_layer_check.setText(name)
         parts: list[str] = []
         if "raw_arrival" in self._visible_layers:
-            parts.append("原始到包（µV，真实到包空洞留白）")
+            parts.append(self.raw_layer_check.toolTip())
         if "unfiltered_grid" in self._visible_layers:
             parts.append("未滤波网格（µV）")
         if "filtered" in self._visible_layers:
@@ -836,7 +834,7 @@ class EmgWaveformMonitor(QWidget):
                     filt_desc += "（µV）"
                 parts.append(filt_desc)
         if not parts:
-            text = "未勾选任何波形图层；请在上方勾选“原始到包”“未滤波网格”或“最终滤波输出”。"
+            text = NO_LAYERS
         else:
             text = " · ".join(parts)
         self._last_reported_preproc_disabled = self.is_preprocessing_disabled
@@ -1381,6 +1379,8 @@ class EmgWaveformMonitor(QWidget):
             self.display_y_bounds()
         if not total_samples:
             base_msg = self.empty_message or "等待 EMG 数据"
+            if not self._visible_layers:
+                base_msg = NO_LAYERS
             if self._stream_status_badge:
                 base_msg = f"{base_msg} · {self._stream_status_badge}"
             self.sample_label.setText(base_msg)

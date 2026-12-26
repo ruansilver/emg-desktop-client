@@ -738,7 +738,7 @@ def test_s030_saved_coverage_and_strict_threshold(tmp_path, received):
         assert len(archive.read("emg_raw.csv").splitlines()) - 1 == received
     assert summary["written_raw_samples"] == bundle["emg_raw_rows"] == received
     assert summary["effective_raw_sec"] == received / 1000
-    assert f"实写 {received}/100" in summary["one_line"]
+    assert f"已写入 {received}/100" in summary["one_line"]
     assert summary["raw_gap_ratio"] == (100 - received) / 100
     assert summary["should_popup"] == (received < 98)
 

@@ -26,6 +26,7 @@ from emg_client.emg.contracts import (
     V5_SUPPORTED_RATES_HZ,
     BleConstants,
     ble_rate_error,
+    ble_rate_suggestion,
 )
 from emg_client.emg.mock_source import DEFAULT_MOCK_DEVICE_ID
 from emg_client.gui.components import (
@@ -209,10 +210,8 @@ class BleDevicePanel(CollapsibleSectionCard):
         )
         self.reorder_window.spinbox.setSingleStep(0.05)
 
-        self.reorder_hint = QLabel(
-            "仅在确有缺槽时限时等待，正常连续数据零等待直通；"
-            "0.00 s 关闭等待并保留去重（超出 0.30 s 会增加缺槽时的预览延迟）。"
-        )
+        self.reorder_hint = QLabel()
+        self._refresh_reorder_hint()
         self.reorder_hint.setProperty("role", "caption")
         self.reorder_hint.setWordWrap(True)
 
@@ -268,7 +267,9 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.body_layout.addWidget(self.mtu_hint)
         self.body_layout.addWidget(self.connect_button)
 
-        self.link_summary = QLabel("连接后自动预览并保活，停止采集保持长连接。")
+        self.link_summary = QLabel(
+            "模拟数据仅供测试。" if config.source_kind == "mock" else "尚未连接腕带。"
+        )
         self.link_summary.setProperty("role", "caption")
         self.link_summary.setWordWrap(True)
         self.link_summary.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
@@ -377,45 +378,25 @@ class BleDevicePanel(CollapsibleSectionCard):
 
     def _register_hover_help(self) -> None:
         self.hover_help.register(
-            self.sample_rate,
-            "模拟数据仅供测试。",
-            self._dynamic_locked_help,
+            self.sample_rate, "模拟数据仅供测试。", self._dynamic_sample_rate_help,
         )
         self.hover_help.register(
-            self.ble_rate,
-            "调低采样率若影响输出网格、滤波或腕带模拟 fH，将弹窗列出变化。",
-            self._dynamic_sample_rate_help,
+            self.ble_rate, _BLE_RATES_HINT, self._dynamic_sample_rate_help,
             label=self.ble_rate_label,
         )
         self.hover_help.register(
-            self.target_sample_rate,
-            "设置标准流（emg.csv）的规则时间网格频率。等于硬件采样率时采用 V5 1:1 槽直通，"
-            "低于硬件采样率时采用槽对齐 Kaiser-FIR 抗混叠降采；禁止高于硬件采样率的上采样。",
-            self._dynamic_target_rate_help,
+            self.target_sample_rate, "输出频率不能高于硬件采样率。", self._dynamic_target_rate_help,
         )
         self.hover_help.register(
-            self.max_interp_gap,
-            "允许对极短缺槽做线性插值的最大缺失时长（默认 5.0 ms，范围 1–8 ms）。"
-            "插值区间仍会写入 emg_slot_gaps.csv 审计；"
-            "超过此阈值的缺口填零并复位滤波器，避免长段伪造波形。",
-            self._dynamic_locked_help,
+            self.max_interp_gap, "原始数据保留缺口。", self._dynamic_gap_help,
         )
         self.hover_help.register(
-            self.reorder_window,
-            "仅在确有缺槽时按最早暴露回调时刻限时等待乱序补包，正常连续数据零等待直通（DEC-017）。"
-            "默认 0.15 s（范围 0.00–0.50 s）；0.00 s 关闭等待并保留按槽去重；"
-            "超出 0.30 s 会在缺槽时显著增加实时预览等待延迟。",
-            self._dynamic_reorder_help,
+            self.reorder_window, "可设置 0.00～0.50 秒。", self._dynamic_reorder_help,
         )
-
-    def _dynamic_locked_help(self) -> str:
-        if self._locked:
-            return "采集进行中已锁定采样与重排参数，停止采集后可修改。"
-        return ""
 
     def _dynamic_sample_rate_help(self) -> str:
         if self._locked:
-            return "采集进行中已锁定硬件采样率，停止采集后可修改。"
+            return "正在采集。停止后可更改硬件标称采样率。"
         if self.config.source_kind == "mock":
             return "模拟数据仅供测试。"
         if reason := ble_rate_error(self.config):
@@ -423,28 +404,45 @@ class BleDevicePanel(CollapsibleSectionCard):
         hw = self.config.sample_rate_hz
         if hw > 1000:
             return self.high_rate_hint.label.text()
-        return f"腕带模拟低通 fH = {analog_fh_for_rate(hw)} Hz，1:1 槽直通上限 {hw} Hz。"
+        if self.configured_rate_hz == hw:
+            return f"腕带采样率已设为 {hw} Hz。"
+        return f"腕带每秒将采样 {hw} 次。"
 
     def _dynamic_target_rate_help(self) -> str:
         if self._locked:
-            return "采集进行中已锁定输出网格，停止采集后可修改。"
+            return "正在采集。停止后可更改输出网格采样率。"
         hw = self.config.sample_rate_hz
-        grid = int(self.target_sample_rate.value())
+        grid = self.config.resampler.target_sample_rate_hz
         if reason := ble_rate_error(self.config):
-            return reason
-        mode = "1:1 槽直通（零插值衰减）" if grid == hw else f"Kaiser-FIR 降采（{hw}→{grid} Hz）"
-        return f"当前硬件采样率允许的最高输出网格为 {hw} Hz（当前：{mode}）。"
+            if suggestion := ble_rate_suggestion(self.config):
+                return f"硬件改为 {suggestion} Hz 后，这里的 {grid} Hz 可以保留。"
+            return reason + _BLE_RATES_HINT
+        if grid > hw:
+            return f"输出频率不能超过 {hw} Hz。请调低输出网格采样率。"
+        if grid == hw:
+            return f"采样和输出均为 {hw} Hz。数据连续时，每个采样点对应一行输出。"
+        return f"将按 {hw} Hz 采样、{grid} Hz 输出。输出频率不能高于硬件采样率。"
+
+    def _dynamic_gap_help(self) -> str:
+        if self._locked:
+            return "正在采集。停止后可更改最大插值缺口。"
+        gap = self.max_interp_gap.value()
+        return f"不超过 {gap:.1f} ms 的短缺口可用前后采样点补齐。原始数据保留缺口。"
 
     def _dynamic_reorder_help(self) -> str:
         if self._locked:
-            return "采集进行中已锁定重排回填窗口，停止采集后可修改。"
-        win = float(self.reorder_window.value())
-        if win > 0.30 + 1e-9:
-            return (
-                f"当前窗口 {win:.2f} s 超过 0.30 s，"
-                f"发生缺槽时预览将额外等待最多 {int(win * 1000)} ms。"
-            )
-        return ""
+            return "正在采集。停止后可更改重排回填窗口。"
+        win = self.reorder_window.value()
+        if not win:
+            return "不等迟到的数据。重复的采样点仍会去掉。"
+        warning = "超过 0.30 秒，出现缺口时预览延迟会增加。" if win > 0.30 else ""
+        return f"发现缺失的采样点时，最多等 {win:.2f} 秒。等待期间预览可能暂停。{warning}"
+
+    def _refresh_reorder_hint(self) -> None:
+        self.reorder_hint.setText(
+            "数据按顺序到达时无需等待。窗口越长，出现缺口时预览可能停得越久。"
+            if self.reorder_window.value() else "当前不等待迟到的数据，仍会去掉重复采样点。"
+        )
 
     def _target_rate_limit(self) -> int:
         return int(self.sample_rate.value())
@@ -503,6 +501,8 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.target_sample_rate.set_range(MIN_TARGET_SAMPLE_RATE_HZ, new_hw)
         self.target_sample_rate.set_value(cfg.effective_sample_rate_hz)
         self._reorder_mode = None
+        if not self._connected and not self._maintaining:
+            self.preview_hint = "请连接腕带。"
         self._refresh_enabled()
         self.sampling_changed.emit()
         self.changed.emit()
@@ -532,6 +532,7 @@ class BleDevicePanel(CollapsibleSectionCard):
 
     def _reorder_window_edited(self, value: float) -> None:
         self.config.reorder_window_seconds = round(float(value), 3)
+        self._refresh_reorder_hint()
         self.reorder_window_changed.emit()
         self.changed.emit()
 
@@ -543,7 +544,9 @@ class BleDevicePanel(CollapsibleSectionCard):
             self.connect_button.style().unpolish(self.connect_button)
             self.connect_button.style().polish(self.connect_button)
         self.summary.set_status("未连接", "neutral")
-        self.link_summary.setText("连接后自动预览并保活，停止采集保持长连接。")
+        self.link_summary.setText(
+            "模拟数据仅供测试。" if self.config.source_kind == "mock" else "尚未连接腕带。"
+        )
         self.link_status.setText("尚未建立连接。")
         self.rate.set_value("—")
         self.device_rate.set_value("未知")
@@ -711,6 +714,7 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.device_row.device.setEnabled(editable and is_ble)
         valid_rate = not ble_rate_error(self.config)
         self.device_row.refresh.setEnabled(editable and is_ble and valid_rate)
+        self.scan_status.setVisible(editable and is_ble and valid_rate)
         self.lock_hint.setVisible(self._locked)
         self.sample_rate.setVisible(not is_ble)
         self.sample_rate.setEnabled(sampling_editable)
@@ -738,11 +742,11 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.analog_fh_status.setText(f"{analog_fh_for_rate(hw)} Hz" if supported else "—")
         self.high_rate_hint.set_message(
             f"{hw} Hz 需要传输更多数据。采集前请先查看预览到达率。"
-            if supported and hw > 1000 else "",
+            if supported and hw > 1000 and not self._locked else "",
             tone="warning",
         )
         self.protocol_rate_hint.set_message(
-            reason + _BLE_RATES_HINT if reason else "", tone="danger",
+            _BLE_RATES_HINT if reason else "", tone="danger",
         )
         link = self._mtu_diagnostics
         required, mtu = link.get("required_att_mtu"), link.get("negotiated_mtu")
@@ -788,7 +792,7 @@ class BleDevicePanel(CollapsibleSectionCard):
                 return "正在重连", "连接中断，等待腕带重新连接。"
             if link.get("phase") == "connecting":
                 return "正在连接", "正在连接腕带。"
-            return "未连接", "请连接腕带。"
+            return "未连接", "未连接" if ble_rate_error(self.config) else "请连接腕带。"
 
         rate = self.configured_rate_hz
         if not link.get("phase1_ready") or rate is None:
@@ -861,14 +865,19 @@ class BleDevicePanel(CollapsibleSectionCard):
         else:
             self.connection_ready = self._connected
             if self._connected and preview_active:
-                self.summary.set_status("预览就绪", "positive")
-                self.link_summary.setText("状态：Mock 实时预览中")
+                raw = (payload.get("resampling_quality") or {}).get("raw_samples_received")
+                if raw == 0:
+                    self.summary.set_status("等待模拟数据", "neutral")
+                    self.link_summary.setText("模拟设备已连接，正在等待数据。")
+                else:
+                    self.summary.set_status("预览就绪", "positive")
+                    self.link_summary.setText("模拟数据仅供测试。")
             elif self._connected:
                 self.summary.set_status("采集中" if session_active else "已连接", "positive")
                 self.link_summary.setText("状态：Mock 采集中" if session_active else "Mock 已连接")
             else:
                 self.summary.set_status("未连接", "neutral")
-                self.link_summary.setText("连接后自动预览并保活，停止采集保持长连接。")
+                self.link_summary.setText("模拟数据仅供测试。")
             self.link_status.setText(
                 self.link_summary.text() if self._connected else "尚未建立连接。"
             )
@@ -886,6 +895,10 @@ class BleDevicePanel(CollapsibleSectionCard):
         if "effective_hz" in quality:
             self.rate.set_value(f"{float(quality['effective_hz']):.0f} Hz")
         resampling = payload.get("resampling_quality") or {}
+        if (self.config.source_kind == "mock" and self._previewing
+                and resampling.get("raw_samples_received") and not payload.get("session_active")):
+            self.summary.set_status("预览就绪", "positive")
+            self.link_summary.setText("模拟数据仅供测试。")
         dev_rates = resampling.get("device_window_rates") or {}
         dev_hz = dev_rates.get("mean_hz")
         if dev_hz is None:

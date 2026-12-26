@@ -134,18 +134,25 @@ def decode_v5_dsp_flags(flags: int) -> tuple[bool, int, bool]:
     )
 
 
+def ble_rate_suggestion(config: EmgConfig) -> int | None:
+    """Suggest a correction only if it preserves the entire output and filter setup."""
+    try:
+        replace(config, sample_rate_hz=1000).validate()
+    except ConfigValidationError:
+        return None
+    return 1000
+
+
 def ble_rate_error(config: EmgConfig) -> str:
     """Legacy and Mock rates are loadable. Only an executable BLE request needs a V5 code."""
     hz = config.sample_rate_hz
     if config.source_kind != "ble" or (type(hz) is int and hz in V5_SUPPORTED_RATES_HZ):
         return ""
     reason = f"腕带不支持 {hz} Hz。"
-    try:
-        # Recommend a correction only if it preserves the entire output and filter setup.
-        replace(config, sample_rate_hz=1000).validate()
-    except ConfigValidationError:
+    suggestion = ble_rate_suggestion(config)
+    if suggestion is None:
         return reason + "请重新选择硬件采样率。"
-    return reason + "请把“硬件标称采样率”改为 1000 Hz 后重新连接。"
+    return reason + f"请把“硬件标称采样率”改为 {suggestion} Hz 后重新连接。"
 
 
 def rate_hz_to_v5_code(sample_rate_hz: int) -> int:

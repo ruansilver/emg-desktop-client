@@ -23,7 +23,9 @@ from emg_client.contracts.ipc import SessionParticipants, StatusEvent
 from emg_client.contracts.ipc import StatusEventType as Event
 from emg_client.emg.contracts import ble_rate_error
 from emg_client.gui.app import EmgMainWindow
+from emg_client.gui.components.emg_quality import REPEATED_WARMUP, WAITING_FOR_OUTPUT
 from emg_client.gui.preview_bridge import CameraPreviewBridge
+from emg_client.platform_adapters.base import normalize_ble_device_id
 from emg_client.platform_adapters.clock import host_monotonic_ns
 from emg_client.platform_adapters.registry import get_platform_bundle
 from emg_client.processes.supervisor import ProcessSupervisor
@@ -249,13 +251,16 @@ def build_session_stop_summary(
 
     if written_raw is None:
         write_status = "待结算" if storage_payload is None and not save_failed else "未知"
-        coverage = f"实写{write_status}"
+        coverage = "已写入点数待确认" if write_status == "待结算" else "已写入点数未知"
     else:
         write_status = "已确认"
-        coverage = f"实写 {written_raw}"
+        coverage = f"已写入 {written_raw}"
         if planned_slots is not None:
             coverage += f"/{planned_slots}"
-        coverage += f" 点（{effective_raw_sec:.2f} s）"
+        coverage += " 点"
+        if raw_gap_ratio is not None:
+            coverage += f"，缺少 {missing_slots} 点（{raw_gap_ratio:.2%}）"
+        coverage += f" · 有效 {effective_raw_sec:.2f} s"
     gap = (
         f"{missing_slots}/{planned_slots} 槽（{raw_gap_ratio:.2%}）"
         if raw_gap_ratio is not None else "未知"
@@ -269,7 +274,7 @@ def build_session_stop_summary(
         f"设备 SPI 错误 {display(spi_errors)} 槽 / 发送丢弃 {display(tx_drops)} 槽",
         f"写队列丢样：原始 {raw_write_drops} 点 / 标准 {std_write_drops} 行",
         f"标准流 ≥200 ms 稳定片段累计：{stable_usable_sec:.2f} s"
-        + ("（滤波反复预热，暂无稳定输出）" if repeated_warmup_no_stable else ""),
+        + (f"（{REPEATED_WARMUP}）" if repeated_warmup_no_stable else ""),
     ]
     if observed_gap_ratio is not None:
         lines.append(f"已观测区间缺槽 {observed_missing} 槽（{observed_gap_ratio:.2%}）")
@@ -292,8 +297,8 @@ def build_session_stop_summary(
 
     one_line = (
         f"{mode} · {coverage} · 墙钟 {wall_duration_sec:.1f}s · "
-        + (f"缺口 {raw_gap_ratio:.2%}" if raw_gap_ratio is not None else "缺口未知")
-        + f" · 写队列丢样 {raw_write_drops}/{std_write_drops} · "
+        + ("" if raw_gap_ratio is not None else "缺口未知 · ")
+        + f"写队列丢样 {raw_write_drops}/{std_write_drops} · "
         f"稳定段 {stable_usable_sec:.1f}s"
         + ("（反复预热无稳定输出）" if repeated_warmup_no_stable else "")
         + (f" · 断连 {disconnect_count} 次" if disconnect_count else "")
@@ -417,7 +422,7 @@ class WorkbenchController(QObject):
         self.last_stop_summary: dict[str, Any] | None = None
         self._active_summary_dialog: QMessageBox | None = None
         self._pending: dict[str, Command] = {}
-        self._device_busy = False
+        self._device_request: str | None = None
         self._filter_payload: dict | None = None
         self._stops: dict[Role, dict] = {}
         self._storage_finalizing = False
@@ -474,6 +479,7 @@ class WorkbenchController(QObject):
         window.camera_monitor.frame_painted.connect(self._on_camera_frame_painted)
         window.camera_monitor.fps_updated.connect(self._on_camera_fps_updated)
         window.ble_panel.changed.connect(self._refresh_controls)
+        window.ble_panel.device_row.device.currentIndexChanged.connect(self._on_device_selected)
         window.task_panel.changed.connect(self._refresh_controls)
         window.task_panel.mode_changed.connect(self._on_task_mode_changed)
         window.task_panel.start_requested.connect(self.start_session)
@@ -886,15 +892,29 @@ class WorkbenchController(QObject):
         self._pending[request] = command
         return request
 
+    @property
+    def _device_busy(self) -> bool:
+        return self._device_request is not None
+
+    def _on_device_selected(self) -> None:
+        self._ble_status_ns = host_monotonic_ns()
+        self._clear_device_notice()
+
+    def _clear_device_notice(self) -> None:
+        if self._ble_notice and self.window.notice.text() == self._ble_notice:
+            self.window.show_notice("")
+        self._ble_notice = ""
+
     def _request_device(self, command: Command, payload: dict | None = None) -> None:
         if not self._ready or self._closing or self._device_busy or self._state != "idle":
             return
         try:
-            self._request(Role.P2_EMG, command, payload)
-        except (RuntimeError, queue.Full) as exc:
-            self.window.show_notice(f"设备操作失败。{exc}", error=True)
+            self._device_request = self._request(Role.P2_EMG, command, payload)
+        except (RuntimeError, queue.Full):
+            _LOG.exception("Unable to queue EMG device request")
+            self.window.show_notice("无法发送设备请求，请稍后重试。", error=True)
             return
-        self._device_busy = True
+        self._emg_preview_request = None
         if command == Command.CONFIGURE_DEVICE and self.config.emg.source_kind == "ble":
             self.window.ble_panel.invalidate_preview(
                 "正在连接" if (payload or {}).get("connect") else "正在断开"
@@ -945,12 +965,14 @@ class WorkbenchController(QObject):
             return
         self._emg_sampling_timer.stop()
         self._emg_preview_pending = False
+        self._clear_device_notice()
+        name = "腕带" if self.config.emg.source_kind == "ble" else "模拟设备"
         if payload.get("connect"):
             self._emg_manually_disconnected = False
             self.window.show_notice(
-                "正在连接腕带并启动预览…"
+                f"正在连接{name}并启动预览…"
                 if payload.get("preview")
-                else "正在连接腕带…"
+                else f"正在连接{name}…"
             )
         else:
             self._emg_manually_disconnected = True
@@ -959,7 +981,7 @@ class WorkbenchController(QObject):
             self.window.waveform_monitor.clear()
             self.window.emg_quality.set_config(self.config.emg, preview=False)
             self.window.emg_badge.set_value("—")
-            self.window.show_notice("正在断开腕带…")
+            self.window.show_notice(f"正在断开{name}…")
         self._request_device(Command.CONFIGURE_DEVICE, payload)
 
     def _start_emg_preview(self) -> None:
@@ -988,12 +1010,16 @@ class WorkbenchController(QObject):
                     "emg_config": asdict(self.config.emg),
                 },
             )
-        except (RuntimeError, queue.Full) as exc:
-            self.window.show_notice(f"无法启动 EMG 预览：{exc}", error=True)
+        except (RuntimeError, queue.Full):
+            _LOG.exception("Unable to queue EMG preview request")
+            self.window.show_notice("无法发送预览请求，请稍后重试。", error=True)
             return
         self._emg_preview_pending = False
 
     def _on_emg_source_changed(self, source_kind: str) -> None:
+        self._clear_device_notice()
+        self._emg_preview_request = None
+        self._ble_status_ns = host_monotonic_ns()
         self._emg_sampling_timer.stop()
         self._emg_preview_pending = False
         self._emg_preview_active = False
@@ -1026,6 +1052,8 @@ class WorkbenchController(QObject):
         self._refresh_controls()
 
     def _queue_emg_sampling_refresh(self) -> None:
+        self._clear_device_notice()
+        self._ble_status_ns = host_monotonic_ns()
         if not self._ready or self._closing or self._state != "idle":
             return
         ble = self.config.emg.source_kind == "ble"
@@ -1073,6 +1101,7 @@ class WorkbenchController(QObject):
         # DEC-013: preprocessing parameters are locked during active recording.
         if self._state != "idle":
             return
+        self._clear_device_notice()
         self._filter_payload = payload
         self._filter_timer.start()
 
@@ -1100,23 +1129,24 @@ class WorkbenchController(QObject):
     ) -> bool:
         if self._low_arrival_confirmer is not None:
             return bool(self._low_arrival_confirmer(arrival_ratio, arrival_hz, target_hz))
-        pct = arrival_ratio * 100.0
+        pct = f"{arrival_ratio:.2%}".rstrip("%").rstrip("0").rstrip(".")
+        rate = f"为 {pct}%，低于 90%" if pct != "90" else "略低于 90%"
         box = QMessageBox(self.window)
         box.setIcon(QMessageBox.Icon.Warning)
-        box.setWindowTitle("预览到达率偏低 · 确认是否继续采集")
-        box.setText(
-            f"当前 EMG 预览到达率为 {pct:.1f}%（{arrival_hz:.0f} / {target_hz} Hz），"
-            "低于 90% 阈值。"
-        )
-        box.setInformativeText(
-            "可能原因：蓝牙距离较远、2.4 GHz 干扰、或采样档位偏高。\n"
-            "建议先取消排查或降档；如确需继续，可选择“强制继续”。"
-        )
-        cancel_btn = box.addButton("取消排查", QMessageBox.ButtonRole.RejectRole)
-        force_btn = box.addButton("强制继续", QMessageBox.ButtonRole.AcceptRole)
+        box.setWindowTitle("预览到达率偏低")
+        box.setText(f"预览到达率{rate}。继续采集可能缺少数据。")
+        if self.config.emg.source_kind == "ble":
+            box.setInformativeText(
+                "腕带离电脑较远、无线干扰或采样率较高都可能影响传输。"
+                "可以先靠近电脑，或调低硬件标称采样率后再看预览。"
+            )
+        cancel_btn = box.addButton("返回检查", QMessageBox.ButtonRole.RejectRole)
+        force_btn = box.addButton("继续采集", QMessageBox.ButtonRole.AcceptRole)
         box.setDefaultButton(cancel_btn)
         box.exec()
-        return box.clickedButton() is force_btn
+        accepted = box.clickedButton() is force_btn
+        box.deleteLater()
+        return accepted
 
     def _present_stop_summary(self, summary: dict[str, Any]) -> None:
         self.last_stop_summary = summary
@@ -1166,6 +1196,30 @@ class WorkbenchController(QObject):
             self.window.emg_quality.set_config(self.config.emg)
             self._refresh_controls()
 
+    def _update_waveform_wait(self) -> None:
+        panel = self.window.ble_panel
+        quality = self.window.emg_quality
+        if (self._state == "idle" and self.config.emg.source_kind == "ble"
+                and not self._ble_preview_ready()):
+            if ble_rate_error(self.config.emg):
+                text = "预览未启动"
+            elif panel.preview_hint == "请连接腕带。":
+                text = "连接腕带后即可预览，无需开始采集。"
+            else:
+                text = panel.preview_hint
+        elif self._state == "idle" and not self._emg_preview_active:
+            text = "连接模拟设备后即可预览。"
+        elif quality.stability_state == "processing":
+            text = WAITING_FOR_OUTPUT
+        elif quality.stability_state == "no_first_packet":
+            text = (
+                "正在等待模拟数据。" if self.config.emg.source_kind == "mock"
+                else "正在等待腕带数据。"
+            )
+        else:
+            text = "正在等待波形数据。"
+        self.window.waveform_monitor.set_empty_message(text)
+
     def _refresh_controls(self, *, force_display: bool = False) -> None:
         idle = self._state == "idle"
         blocked = not self._ready or self._closing or self._failed_roles
@@ -1190,23 +1244,15 @@ class WorkbenchController(QObject):
                 self.window.show_notice(rate_error, error=bool(rate_error))
             self._rate_notice = rate_error
         preview = idle and self._emg_preview_active
-        empty_message = ""
         if idle and self.config.emg.source_kind == "ble":
             panel = self.window.ble_panel
             preview = self._ble_preview_ready()
             self.window.task_panel.start_button.setEnabled(
                 self.window.task_panel.start_button.isEnabled() and preview
             )
-            if preview:
-                empty_message = "已收到原始信号，正在等待处理结果。"
-            else:
+            if not preview:
                 self.window.emg_badge.set_value(panel.summary.text())
-                empty_message = panel.preview_hint
-                if rate_error:
-                    empty_message = "预览未启动"
-                elif panel.preview_hint == "请连接腕带。":
-                    empty_message = "连接腕带后即可预览，无需开始采集。"
-        self.window.waveform_monitor.set_empty_message(empty_message)
+        self._update_waveform_wait()
         if idle and needs_camera and self._prepare_camera_on_start and not self._camera_ready:
             self.window.task_panel.start_button.setEnabled(False)
 
@@ -1584,7 +1630,7 @@ class WorkbenchController(QObject):
         self._state = "idle"
         # Note: EmgQualityStatus.set_config preserves last_session_label (MON-11).
         self.window.emg_quality.set_config(self.config.emg, preview=emg_preview_resumed)
-        self.window.emg_badge.set_value("预览就绪" if emg_preview_resumed else "—")
+        self.window.emg_badge.set_value("等待预览数据" if emg_preview_resumed else "—")
         self.window.cloud_upload_manager.set_collection_active(False)
         self._refresh_controls()
 
@@ -1645,9 +1691,45 @@ class WorkbenchController(QObject):
                 self.window.emg_badge.set_value("预览就绪")
             if (self._ble_notice and self.window.notice.text() == self._ble_notice
                     and (panel.connection_ready or previous_hint == self._ble_notice)):
-                self.window.show_notice("")
+                self._clear_device_notice()
             self._refresh_controls()
         return True
+
+    def _finish_device_request(self, request_id: str) -> None:
+        if request_id == self._device_request:
+            self._device_request = None
+        elif request_id == self._emg_preview_request:
+            self._emg_preview_request = None
+            if self._state == "idle" and not self._closing:
+                if self._emg_preview_pending:
+                    self._emg_preview_pending = False
+                    self._emg_sampling_timer.start()
+                elif self._filter_payload is not None:
+                    self._filter_timer.start()
+
+    def _obsolete_device_reply(self, status: StatusEvent, request: Command | None) -> bool:
+        """Old device replies may release their own request, never a newer one."""
+        payload = status.payload
+        if request == Command.CONFIGURE_DEVICE and (
+            status.correlation_id not in (self._device_request, self._emg_preview_request)
+            or self._emg_preview_pending
+        ):
+            return True
+        if self._state != "idle":
+            return False
+        if payload.get("source_kind", self.config.emg.source_kind) != self.config.emg.source_kind:
+            return True
+        if status.event_type != Event.ERROR:
+            return False
+        if request is None and (self._device_busy or self._emg_preview_request is not None):
+            return True
+        if status.created_mono_ns < self._ble_status_ns:
+            return True
+        target = self.config.emg.target_device_id
+        return bool(
+            self.config.emg.source_kind == "ble" and target and payload.get("device_id")
+            and normalize_ble_device_id(target) != payload["device_id"]
+        )
 
     def handle_status(self, status: StatusEvent) -> None:
         self.status_received.emit(status)
@@ -1658,7 +1740,22 @@ class WorkbenchController(QObject):
             role == Role.P2_EMG and self.config.emg.source_kind == "ble"
             and payload.get("source_kind", "ble") == "ble" and "is_connected" in payload
         )
-        fresh = not ble_status or event == Event.PONG or self._apply_ble_status(status, request)
+        device_reply = (
+            role == Role.P2_EMG and not payload.get("session_terminal")
+            and request in (None, Command.CONFIGURE_DEVICE, Command.UPDATE_CONFIG)
+            and event in (Event.DEVICE_CONFIGURED, Event.CONFIG_UPDATED, Event.ERROR)
+        )
+        fresh = not (device_reply and self._obsolete_device_reply(status, request))
+        if fresh and ble_status and event != Event.PONG:
+            fresh = self._apply_ble_status(status, request)
+        if not fresh and device_reply:
+            self._pending.pop(status.correlation_id, None)
+            if request == Command.CONFIGURE_DEVICE:
+                self._finish_device_request(status.correlation_id)
+                self._refresh_controls()
+            elif request == Command.UPDATE_CONFIG and self._filter_payload is not None:
+                self._filter_timer.start()
+            return
         # Never discard terminal recording proof just because a newer preview arrived.
         if not fresh and request is None and not payload.get("session_terminal"):
             return
@@ -1732,10 +1829,11 @@ class WorkbenchController(QObject):
                     self.window.emg_badge.set_value(
                         f"预览 {self.window.emg_quality.arrival_text}"
                         if rate is not None
-                        else "预览就绪",
+                        else self.window.ble_panel.summary.text(),
                         self.window.emg_quality.arrival_alert_level,
                     )
             if quality_accepted:
+                self._update_waveform_wait()
                 self._update_emg_diagnostics(payload)
         if event == Event.EMG_QUALITY:
             return
@@ -1798,7 +1896,8 @@ class WorkbenchController(QObject):
             self.window.ble_panel.set_scanning(False)
             count = payload.get("observed_count", len(payload.get("devices", [])))
             matched = payload.get("matched_count", 0)
-            message = payload.get("error") or (
+            scan_error = payload.get("user_message") or "扫描失败。请检查蓝牙后重试。"
+            message = scan_error if payload.get("error") else (
                 f"扫描{'已停止' if payload.get('cancelled') else '完成'}："
                 f"收到 {count} 台 BLE 设备，匹配 {matched} 台。"
             )
@@ -1808,7 +1907,7 @@ class WorkbenchController(QObject):
                     if payload.get("advertisement_count")
                     else "本轮未收到设备广播。"
                 )
-            elif count and not matched:
+            elif count and not matched and not payload.get("error"):
                 message += "可在列表中按名称或地址选择，连接时验证服务。"
             self.window.ble_panel.set_devices(payload.get("devices", []))
             self.window.ble_panel.set_scan_status(message, payload)
@@ -1861,7 +1960,7 @@ class WorkbenchController(QObject):
                     self._emg_preview_active = new_preview
                     if new_preview:
                         self.window.emg_quality.set_config(self.config.emg, preview=True)
-                        self.window.emg_badge.set_value("预览就绪")
+                        self.window.emg_badge.set_value(self.window.ble_panel.summary.text())
                     else:
                         self.window.emg_quality.set_config(self.config.emg, preview=False)
                         self.window.emg_badge.set_value("—")
@@ -1894,10 +1993,7 @@ class WorkbenchController(QObject):
                 and status.correlation_id == self._emg_preview_request
             )
             if request == Command.CONFIGURE_DEVICE:
-                if is_preview_req:
-                    self._emg_preview_request = None
-                else:
-                    self._device_busy = False
+                self._finish_device_request(status.correlation_id)
                 if event == Event.DEVICE_CONFIGURED and ble_status:
                     if not is_preview_req:
                         self.window.show_notice(
@@ -1912,7 +2008,7 @@ class WorkbenchController(QObject):
                         self._emg_preview_active = preview_on
                         if preview_on:
                             self.window.emg_quality.set_config(self.config.emg, preview=True)
-                            self.window.emg_badge.set_value("预览就绪")
+                            self.window.emg_badge.set_value(self.window.ble_panel.summary.text())
                         else:
                             self.window.emg_quality.set_config(self.config.emg, preview=False)
                             self.window.emg_badge.set_value("—")
@@ -1923,22 +2019,6 @@ class WorkbenchController(QObject):
                             "模拟设备已连接。" if payload.get("is_connected")
                             else "模拟设备已断开。"
                         )
-                elif event == Event.ERROR and not payload.get("preview_active"):
-                    self._emg_preview_active = False
-                    self._emg_preview_pending = False
-                    self._emg_sampling_timer.stop()
-                    self.window.emg_quality.set_config(self.config.emg, preview=False)
-                    self.window.emg_badge.set_value("—")
-                if is_preview_req:
-                    if self._emg_preview_pending and self._state == "idle" and not self._closing:
-                        self._emg_preview_pending = False
-                        self._emg_sampling_timer.start()
-                    elif (
-                        self._filter_payload is not None
-                        and self._state == "idle"
-                        and not self._closing
-                    ):
-                        self._filter_timer.start()
             self._refresh_controls()
 
         if request == Command.DISCOVER_DEVICES and self._connect_after_scan:
@@ -1951,15 +2031,35 @@ class WorkbenchController(QObject):
             self._filter_timer.start()
 
         if event == Event.ERROR:
-            message = payload.get("user_message") or payload.get("error", "采集进程报告错误。")
-            if ble_status and self._state == "idle":
+            message = payload.get("user_message")
+            if not message and role == Role.P2_EMG:
+                if self._state != "idle":
+                    message = "肌电采集出现错误。请检查设备和采集设置。"
+                elif request == Command.DISCOVER_DEVICES:
+                    message = "扫描失败。请检查蓝牙后重试。"
+                elif self.config.emg.source_kind == "mock":
+                    message = "模拟设备操作失败。请检查采样设置后重试。"
+                else:
+                    message = "预览启动失败。请重新连接腕带。"
+            message = message or payload.get("error", "采集进程报告错误。")
+            if role == Role.P2_EMG and self._state == "idle":
                 self._ble_notice = message
             self.window.show_notice(message, error=True)
-            self.window.notice.setToolTip(
-                f"{payload.get('error', message)}\n"
-                f"错误报告：{payload.get('diagnostic_path', '未生成')}"
-            )
-            if fresh and role == Role.P2_EMG and (
+            details = []
+            for label, value in (
+                ("操作", payload.get("operation")),
+                ("类型", payload.get("cause_type") or payload.get("error_type")),
+                ("诊断码", (payload.get("device_response") or {}).get("err_code")),
+                ("错误报告", payload.get("diagnostic_path")),
+            ):
+                if value is not None and value != "":
+                    details.append(f"{label}：{value}")
+            if role != Role.P2_EMG:
+                details.insert(0, str(payload.get("error", message)))
+            self.window.notice.setToolTip("\n".join(details))
+            if role == Role.P2_EMG:
+                _LOG.warning("EMG worker error: %s", payload.get("error", message))
+            if fresh and role == Role.P2_EMG and not payload.get("local_validation") and (
                 payload.get("preview_active") is False or payload.get("is_connected") is False
             ):
                 self._emg_preview_active = False
@@ -2000,6 +2100,9 @@ class WorkbenchController(QObject):
             elif role == Role.P2_EMG:
                 self.window.waveform_monitor.clear()
                 self._p2_session_started = True
+                if not quality_accepted:
+                    self.window.emg_quality.update_quality({}, telemetry={"session_active": True})
+                    self.window.emg_badge.set_value(self.window.emg_quality.arrival_text)
                 self._filter_epochs = payload.get("filter_epochs", self._filter_epochs)
                 if self._session_participants.includes_vision:
                     self._request_start(Role.P3_VISION)
