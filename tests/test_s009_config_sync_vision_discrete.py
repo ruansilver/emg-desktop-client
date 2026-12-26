@@ -290,6 +290,109 @@ def test_legacy_11x_non_destructive_migration_preserves_custom_settings(tmp_path
     assert low_rate_custom.emg.bandpass_high_hz == 100.0
 
 
+def test_legacy_windows_upgrade_clamps_tightened_fields_and_accepts_utf8_bom(
+    tmp_path: Path,
+) -> None:
+    """Regression for Windows v1.1.x -> v1.2.x upgrade startup crash (settings.json migration)."""
+    # Exact field shape seen on real Windows v1.1.4 machine
+    # (reorder_window_seconds=0.7, allow_static_upsampling=True).
+    windows_legacy_payload = {
+        "emg": {
+            "source_kind": "ble",
+            "sample_rate_hz": 1949,
+            "channels": 16,
+            "tick_unit": "ms",
+            "bandpass_low_hz": 16.3,
+            "bandpass_high_hz": 49.9,
+            "enable_bandpass": True,
+            "enable_notch": False,
+            "notch_strategy": "none",
+            "resampler": {
+                "enabled": True,
+                "algorithm": "grid_polyphase_fir",
+                "target_sample_rate_hz": 798,
+                "allow_static_upsampling": True,
+                "n_half": 12,
+                "kaiser_beta": 7.0,
+                "cutoff_ratio": 0.45,
+                "max_interp_gap_ms": 5.2,
+                "filter_reset_gap_ms": 10.0,
+                "prefill_mode": "linear",
+            },
+            "reorder_window_seconds": 0.7,
+        },
+        "vision": {
+            "source_kind": "synthetic",
+            "target_fps": 58,
+            "mediapipe_workers": 4,
+            "record_raw_video": False,
+            "offline_full_frame_backfill": True,
+        },
+        "discrete": {
+            "sub_mode": "fast_transition",
+            "max_session_duration_sec": 60,
+            "max_actions_per_session": 20,
+        },
+        "gui": {
+            "theme": "light",
+            "waveform_refresh_hz": 120,
+            "preview_unthrottled": True,
+        },
+    }
+    bom_path = tmp_path / "windows_legacy_bom.json"
+    bom_path.write_bytes(b"\xef\xbb\xbf" + json.dumps(windows_legacy_payload).encode("utf-8"))
+
+    migrated = AppConfig.load_json(bom_path)
+    assert migrated.config_schema_version == CONFIG_SCHEMA_VERSION
+    assert migrated.emg.tick_unit == "us"
+    assert migrated.emg.reorder_window_seconds == pytest.approx(0.5)
+    assert migrated.emg.resampler.allow_static_upsampling is False
+    assert migrated.emg.resampler.target_sample_rate_hz == 798
+    assert migrated.emg.sample_rate_hz == 1949
+    assert migrated.vision.offline_full_frame_backfill is False
+    assert migrated.gui.waveform_refresh_hz == 60
+    assert migrated.discrete.max_actions_per_session == migrated.discrete.max_schedulable_actions
+    assert migrated.discrete.max_actions_per_session < 20
+
+    # Legacy static upsampling (target > hardware) clamps down to hardware rate & Nyquist
+    upsampling_legacy = AppConfig.from_dict(
+        {
+            "emg": {
+                "sample_rate_hz": 500,
+                "bandpass_low_hz": 20.0,
+                "bandpass_high_hz": 400.0,
+                "enable_bandpass": True,
+                "enable_notch": True,
+                "notch_strategy": "single",
+                "notch_freq_hz": 300.0,
+                "resampler": {
+                    "enabled": True,
+                    "target_sample_rate_hz": 1000,
+                    "allow_static_upsampling": True,
+                },
+            }
+        }
+    )
+    assert upsampling_legacy.emg.resampler.allow_static_upsampling is False
+    assert upsampling_legacy.emg.resampler.target_sample_rate_hz == 500
+    assert upsampling_legacy.emg.bandpass_high_hz <= 245.0
+    assert upsampling_legacy.emg.notch_strategy == "none"
+
+    # Current schema_version configs MUST remain strictly validated (no silent clamping)
+    strict_base = AppConfig().to_dict()
+    assert strict_base["config_schema_version"] == CONFIG_SCHEMA_VERSION
+    for mutator in (
+        lambda d: d["emg"].__setitem__("reorder_window_seconds", 0.7),
+        lambda d: d["emg"].__setitem__("tick_unit", "ms"),
+        lambda d: d["emg"]["resampler"].__setitem__("allow_static_upsampling", True),
+        lambda d: d["gui"].__setitem__("waveform_refresh_hz", 90),
+    ):
+        bad = json.loads(json.dumps(strict_base))
+        mutator(bad)
+        with pytest.raises(ConfigValidationError):
+            AppConfig.from_dict(bad)
+
+
 # ---------------------------------------------------------------------------
 # 2. Single-segment joint time alignment (ED-010 / P0-6) & emg_only bypass
 # ---------------------------------------------------------------------------

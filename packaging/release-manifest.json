@@ -1,10 +1,11 @@
 {
   "application": "emg-desktop-client",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "delivery_kind": "native_windows_x64_and_macos_arm64",
-  "acceptance_as_of": "2026-12-25",
+  "acceptance_as_of": "2026-12-26",
   "acceptance_status": "see_per_artifact_validation",
   "changes": [
+    "Fix startup crash when upgrading from legacy v1.0.x/v1.1.x settings.json (auto-migrate/clamp reorder_window_seconds > 0.5 s, allow_static_upsampling=true, upsampling target_sample_rate_hz > sample_rate_hz with Nyquist adjustment, tick_unit=ms, waveform_refresh_hz > 60, discrete max_actions_per_session, and UTF-8 BOM files)",
     "Pure V5 binary BLE protocol (0xFADE: FAD0 capability check, FAD1/FAD2 idempotent serial control transactions, FAD3 20-byte header data stream); legacy 0x02/0x03/0x04 and JSON paths removed",
     "Gap-only bounded reorder window (default 150 ms, configurable 0.0-0.5 s) with immediate pass-through for continuous packets and decoupled MARK stop draining",
     "V5 slot-direct 1:1 grid mapping and slot-aligned Kaiser-FIR downsampling with bounded gap handling, explicit uV/dimensionless output units, and 200 ms raw-slot quality verification",

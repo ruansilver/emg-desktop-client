@@ -462,7 +462,7 @@ def test_emg_only_spawn_supervisor_omits_p3_without_camera_and_packs_v12_bundle(
             assert manifest["schema"] == BUNDLE_SCHEMA
             assert manifest["schema_version"] == "1.2"
             assert manifest["file_format"] == BUNDLE_FILE_FORMAT
-            assert manifest["producer"] == __producer__ == "EMGDesktopClient/1.2.1"
+            assert manifest["producer"] == __producer__
             assert manifest["mode"] == "emg_only"
             assert manifest["rate_hint_fps"] is None
             assert manifest["vision_source_kind"] == "disabled"
@@ -1056,7 +1056,7 @@ def test_bundle_12_schema_units_slot_gaps_timing_zip64_and_resampling_review(
         quality = json.loads(zf.read(QUALITY_FILENAME).decode("utf-8"))
         assert manifest["schema_version"] == BUNDLE_SCHEMA_VERSION == "1.2"
         assert manifest["file_format"] == BUNDLE_FILE_FORMAT
-        assert manifest["producer"] == "EMGDesktopClient/1.2.1"
+        assert manifest["producer"] == __producer__
         assert manifest["emg_source_kind"] == "ble"
         assert manifest["vision_source_kind"] == "opencv"
         assert manifest["is_simulated_session"] is False

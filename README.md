@@ -14,14 +14,14 @@
 
 ## 下载
 
-当前版本 **v1.2.1**。应用包已包含运行环境和手部模型，解压后即可启动，无需单独安装 Python。
+当前版本 **v1.2.2**。应用包已包含运行环境和手部模型，解压后即可启动，无需单独安装 Python。
 
-> **重要兼容性提示**：`v1.2.1` 为**纯 V5 协议**版本（`0xFADE`：`FAD0～FAD3`），已移除旧版 `0x02/0x03/0x04` 与 JSON 通道，须与 **1.2.1 固件**及 **1.2.1 配套平台**配合使用。尚未升级固件的存量旧版腕带请继续使用 [v1.1.4](https://github.com/ruansilver/emg-desktop-client/releases/tag/v1.1.4)。
+> **重要兼容性提示**：`v1.2.2`（基于 `1.2.1` 纯 V5 协议基线，修复旧版 `settings.json` 升级启动迁移）为**纯 V5 协议**版本（`0xFADE`：`FAD0～FAD3`），已移除旧版 `0x02/0x03/0x04` 与 JSON 通道，须与 **1.2.1 固件**及 **1.2.1 配套平台**配合使用。尚未升级固件的存量旧版腕带请继续使用 [v1.1.4](https://github.com/ruansilver/emg-desktop-client/releases/tag/v1.1.4)。
 
 | 平台 | 应用包 | 启动方式 |
 | --- | --- | --- |
-| **Windows · x64** | [下载 Windows ZIP](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.2.1/emg-desktop-client-1.2.1-windows-x64.zip) | 解压完整目录，运行 `EMGDesktop/EMGDesktop.exe` |
-| **macOS · Apple Silicon** | [下载 Mac ARM64 ZIP](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.2.1/emg-desktop-client-1.2.1-darwin-arm64.zip) | 解压后打开 `EMGDesktop.app` |
+| **Windows · x64** | [下载 Windows ZIP](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.2.2/emg-desktop-client-1.2.2-windows-x64.zip) | 解压完整目录，运行 `EMGDesktop/EMGDesktop.exe` |
+| **macOS · Apple Silicon** | [下载 Mac ARM64 ZIP](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.2.2/emg-desktop-client-1.2.2-darwin-arm64.zip) | 解压后打开 `EMGDesktop.app` |
 
 Mac 面向 M4 等 Apple Silicon 设备，需要 macOS 13 或更高版本。Linux 当前使用源码运行。
 
@@ -69,7 +69,7 @@ Mac 面向 M4 等 Apple Silicon 设备，需要 macOS 13 或更高版本。Linux
 
 - **Linux（Ubuntu 24.04.5 × BlueZ `hci0`）**：已在 1.2.1 绿色测试板（固件 `ff00832a`）完成 `500 Hz` 与 `1000 Hz` 的 `30 s → 5 min → 30 min` 四进程真机稳态落盘验收（全程 `S == U == W` 零意外缺样、零断连、零溢出、零时序告警），并通过真实三模式包 × 平台 1.2.1 端到端闭环。
 - **Windows x64 / macOS ARM64**：原生应用包在 GitHub Actions 原生环境通过启动自检、真实手部模型 CPU 推理、四进程 smoke 与摄像头枚举检查；**目标机实体蓝牙腕带、多摄像头与 30 分钟稳态采集仍待现场验收**，暂不列入已验证支持矩阵。
-- Windows 应用尚未签名，Mac 采用 ad-hoc 签名且尚未完成 Apple 公证，首次打开时可能出现系统安全提示。每个版本的验证范围随发布记录提供。[查看 v1.2.1 说明](https://github.com/ruansilver/emg-desktop-client/releases/tag/v1.2.1)
+- Windows 应用尚未签名，Mac 采用 ad-hoc 签名且尚未完成 Apple 公证，首次打开时可能出现系统安全提示。每个版本的验证范围随发布记录提供。[查看 v1.2.2 说明](https://github.com/ruansilver/emg-desktop-client/releases/tag/v1.2.2)
 
 升级前请先确认配套平台已升级至 1.2.1，停止采集并保留原应用目录、配置与实验数据，再将新版本解压到独立目录。尚未升级固件的存量旧版腕带请保留并使用 [v1.1.4](https://github.com/ruansilver/emg-desktop-client/releases/tag/v1.1.4)。
 

@@ -611,10 +611,13 @@ class AppConfig:
         legacy_pre_v11 = "resampler" not in emg_raw
         if legacy_pre_v11 and emg_raw.get("enable_notch") and emg_raw.get("notch_strategy") is None:
             emg_raw.setdefault("notch_strategy", None)
+        upsampling_clamped = False
         if is_legacy_schema:
-            cls._migrate_legacy_emg_dict(emg_raw, legacy_pre_v11=legacy_pre_v11)
+            upsampling_clamped = cls._migrate_legacy_emg_dict(
+                emg_raw, legacy_pre_v11=legacy_pre_v11
+            )
         emg = EmgConfig(**emg_raw)
-        if legacy_pre_v11:
+        if legacy_pre_v11 or upsampling_clamped:
             cls._migrate_emg_bandpass(emg)
 
         vision_raw = dict(raw.get("vision", {}))
@@ -632,6 +635,8 @@ class AppConfig:
             discrete = DiscreteCollectionConfig(labels=labels, **discrete_raw)
         else:
             discrete = DiscreteCollectionConfig(**discrete_raw)
+        if is_legacy_schema:
+            cls._migrate_legacy_discrete(discrete)
 
         gc = GarbageCollectionConfig(**raw.get("gc", {}))
 
@@ -661,23 +666,40 @@ class AppConfig:
         return cfg
 
     @staticmethod
-    def _migrate_legacy_emg_dict(emg_raw: dict[str, Any], *, legacy_pre_v11: bool) -> None:
-        """Non-destructive migration from 1.0/1.1 factory defaults to 1.2.1 defaults.
+    def _migrate_legacy_emg_dict(emg_raw: dict[str, Any], *, legacy_pre_v11: bool) -> bool:
+        """Non-destructive migration from 1.0/1.1 configs to 1.2.1+ constraints.
 
-        Explicit user overrides (e.g. bandpass_high_hz=180 or target_sample_rate_hz=250)
-        are never overwritten.
+        Explicit user overrides within legal 1.2.1 bounds are never overwritten;
+        legacy values that were legal in 1.0/1.1 but tightened or prohibited in 1.2.1
+        (tick_unit='ms', reorder_window_seconds in (0.5, 5.0], allow_static_upsampling=True,
+        target_sample_rate_hz > sample_rate_hz) are migrated/clamped cleanly.
+
+        Returns True when legacy static upsampling target_sample_rate_hz was clamped down.
         """
-        hw_fs = emg_raw.get("sample_rate_hz", 1000)
-        if not isinstance(hw_fs, int) or isinstance(hw_fs, bool):
-            return
+        if emg_raw.get("tick_unit") == "ms":
+            emg_raw["tick_unit"] = "us"
+            _LOGGER.info("Migrated legacy emg.tick_unit from 'ms' to 'us' for pure V5 protocol")
 
-        if emg_raw.get("reorder_window_seconds") == _LEGACY_EMG_FACTORY_DEFAULTS[
-            "reorder_window_seconds"
-        ]:
+        raw_rw = emg_raw.get("reorder_window_seconds")
+        if raw_rw == _LEGACY_EMG_FACTORY_DEFAULTS["reorder_window_seconds"]:
             emg_raw["reorder_window_seconds"] = 0.15
             _LOGGER.info(
                 "Migrated legacy default reorder_window_seconds from 1.0s to 0.15s (DEC-017)"
             )
+        elif (
+            type(raw_rw) in (int, float)
+            and math.isfinite(raw_rw)
+            and 0.5 < raw_rw <= 5.0
+        ):
+            emg_raw["reorder_window_seconds"] = 0.5
+            _LOGGER.info(
+                "Clamped legacy custom reorder_window_seconds from %.3fs to 0.5s (DEC-017)",
+                float(raw_rw),
+            )
+
+        hw_fs = emg_raw.get("sample_rate_hz", 1000)
+        if not isinstance(hw_fs, int) or isinstance(hw_fs, bool):
+            return False
 
         if legacy_pre_v11:
             # 1.0.x config had no resampler section: default to 1:1 up to 1000 Hz (or hw_fs if
@@ -699,12 +721,18 @@ class AppConfig:
             emg_raw["resampler"] = {"enabled": True, "target_sample_rate_hz": target_fs}
             if "bandpass_high_hz" not in emg_raw and target_fs < 1000:
                 emg_raw["bandpass_high_hz"] = min(450.0, target_fs / 2.0 - 5.0)
-            return
+            return False
 
         raw_resampler = emg_raw.get("resampler")
         if not isinstance(raw_resampler, dict):
-            return
+            return False
         resampler_dict = dict(raw_resampler)
+
+        if resampler_dict.get("allow_static_upsampling") is True:
+            resampler_dict["allow_static_upsampling"] = False
+            _LOGGER.info(
+                "Migrated legacy emg.resampler.allow_static_upsampling from True to False (DEC-012)"
+            )
 
         # Legacy passthrough (enabled=False) migrates to lossless 1:1 V5 slot-direct grid.
         if resampler_dict.get("enabled") is False:
@@ -716,10 +744,25 @@ class AppConfig:
                 "Migrated legacy passthrough resampler to 1:1 slot-direct grid",
                 extra={"target_sample_rate_hz": hw_fs},
             )
-            return
+            return False
+
+        legacy_target = resampler_dict.get("target_sample_rate_hz")
+        upsampling_clamped = False
+        if (
+            isinstance(legacy_target, int)
+            and not isinstance(legacy_target, bool)
+            and legacy_target > hw_fs
+        ):
+            resampler_dict["target_sample_rate_hz"] = hw_fs
+            upsampling_clamped = True
+            _LOGGER.info(
+                "Clamped legacy upsampling target_sample_rate_hz from %d to %d Hz (DEC-012)",
+                legacy_target,
+                hw_fs,
+            )
+            legacy_target = hw_fs
 
         # Exact match of untouched 1.1.x factory defaults (1000 Hz -> 500 Hz grid, 20-200 Hz).
-        legacy_target = resampler_dict.get("target_sample_rate_hz")
         legacy_bp_low = emg_raw.get("bandpass_low_hz", 20.0)
         legacy_bp_high = emg_raw.get("bandpass_high_hz")
         if (
@@ -735,7 +778,7 @@ class AppConfig:
             _LOGGER.info(
                 "Migrated untouched 1.1.x EMG defaults (500Hz/200Hz) to 1.2.1 (1000Hz/450Hz)"
             )
-            return
+            return False
 
         # If a legacy config specified a custom low target_sample_rate_hz without bandpass_high_hz,
         # avoid failing Nyquist with the new 450 Hz default.
@@ -747,6 +790,7 @@ class AppConfig:
         ):
             emg_raw["bandpass_high_hz"] = min(200.0, legacy_target / 2.0 - 5.0)
         emg_raw["resampler"] = resampler_dict
+        return upsampling_clamped
 
     @staticmethod
     def _migrate_legacy_vision_dict(vision_raw: dict[str, Any]) -> None:
@@ -764,14 +808,37 @@ class AppConfig:
 
     @staticmethod
     def _migrate_legacy_gui_dict(gui_raw: dict[str, Any]) -> None:
-        if (
-            gui_raw.get("waveform_refresh_hz") == 60
-            and gui_raw.get("preview_unthrottled", True) is True
-        ):
+        hz = gui_raw.get("waveform_refresh_hz")
+        if hz == 60 and gui_raw.get("preview_unthrottled", True) is True:
             gui_raw["waveform_refresh_hz"] = 30
             gui_raw["preview_unthrottled"] = False
             _LOGGER.info(
                 "Migrated legacy default GUI refresh (60Hz/unthrottled) to 30Hz/throttled (DEC-021)"
+            )
+        elif type(hz) is int and MAX_GUI_WAVEFORM_REFRESH_HZ < hz <= 120:
+            gui_raw["waveform_refresh_hz"] = MAX_GUI_WAVEFORM_REFRESH_HZ
+            _LOGGER.info(
+                "Clamped legacy gui.waveform_refresh_hz from %d to %d Hz (DEC-021)",
+                hz,
+                MAX_GUI_WAVEFORM_REFRESH_HZ,
+            )
+
+    @staticmethod
+    def _migrate_legacy_discrete(discrete: DiscreteCollectionConfig) -> None:
+        max_sched = discrete.max_schedulable_actions
+        if (
+            max_sched >= 1
+            and type(discrete.max_actions_per_session) is int
+            and max_sched < discrete.max_actions_per_session <= 20
+        ):
+            old_max = discrete.max_actions_per_session
+            discrete.max_actions_per_session = max_sched
+            _LOGGER.info(
+                "Clamped legacy discrete.max_actions_per_session from %d to %d "
+                "for max_session_duration_sec=%ds",
+                old_max,
+                max_sched,
+                discrete.max_session_duration_sec,
             )
 
     @staticmethod
@@ -809,6 +876,15 @@ class AppConfig:
                        "target_sample_rate_hz": emg.effective_sample_rate_hz},
             )
 
+        if notch != "none" and emg.notch_freq_hz > nyquist_limit:
+            emg.enable_notch = False
+            emg.notch_strategy = "none"
+            _LOGGER.info(
+                "Disabled legacy EMG notch (%.1f Hz) above migrated Nyquist limit %.1f Hz",
+                emg.notch_freq_hz,
+                nyquist_limit,
+            )
+
     def save_json(self, path: Path) -> None:
         payload = self.to_dict()
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -816,7 +892,7 @@ class AppConfig:
 
     @classmethod
     def load_json(cls, path: Path) -> AppConfig:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(path.read_text(encoding="utf-8-sig"))
         if not isinstance(raw, dict):
             raise ConfigValidationError("Configuration root JSON must be an object")
         return cls.from_dict(raw)
