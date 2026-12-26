@@ -77,6 +77,7 @@ class EmgQualityStatus(QFrame):
         )
 
         self._preview = False
+        self._recording = False
         self._hardware_hz = config.sample_rate_hz
         self._output_hz = config.effective_sample_rate_hz
         self._window_s = config.rate_window_seconds
@@ -111,6 +112,7 @@ class EmgQualityStatus(QFrame):
         self._window_s = config.rate_window_seconds
         self._preprocessing_enabled = self._infer_preprocessing_enabled(config)
         self._preview = bool(preview)
+        self._recording = False
         self.arrival_text = "预览中" if self._preview else "待采集"
         self.arrival_ratio = None
         self.arrival_hz = None
@@ -119,7 +121,7 @@ class EmgQualityStatus(QFrame):
         self.repeated_warmup_active = False
         self.repeated_warmup_label.hide()
         self._render(
-            coverage_text="待结算",
+            coverage_text="—",
             write_drop_text="原始 0 点 / 标准 0 行",
             stability_text="预处理已停用" if not self._preprocessing_enabled else "未收首包",
             queue_text="",
@@ -153,6 +155,8 @@ class EmgQualityStatus(QFrame):
         self._output_hz = int(quality.get("target_sample_rate_hz", self._output_hz) or 1)
         self._window_s = float(quality.get("rate_window_seconds", self._window_s) or 0.5)
         self._preview = bool(preview)
+        t = telemetry or {}
+        self._recording = not preview and bool(t.get("session_active", True))
         if "preprocessing_enabled" in quality:
             self._preprocessing_enabled = bool(quality["preprocessing_enabled"])
 
@@ -160,14 +164,12 @@ class EmgQualityStatus(QFrame):
         if rate is None:
             self.arrival_hz = None
             self.arrival_ratio = None
-            self.arrival_text = "窗口未满"
+            self.arrival_text = "采集中 · 到达率统计中" if self._recording else "窗口未满"
         else:
             self.arrival_hz = float(rate)
             self.arrival_ratio = self.arrival_hz / max(1.0, float(self._hardware_hz))
             self.arrival_text = f"{self.arrival_ratio * 100.0:.1f}% ({self.arrival_hz:.0f} Hz)"
 
-        t = telemetry or {}
-        reorder = t.get("reorder_quality") if isinstance(t.get("reorder_quality"), dict) else {}
         link = (
             t.get("ble_link_diagnostics")
             if isinstance(t.get("ble_link_diagnostics"), dict)
@@ -193,52 +195,15 @@ class EmgQualityStatus(QFrame):
             queue_parts.append("槽停滞")
         queue_text = " · ".join(queue_parts)
 
-        # Core Metric 2: Session raw coverage W/S + write-queue drops (MON-01/02/04)
-        sample_acc = (
-            t.get("sample_accounting") if isinstance(t.get("sample_accounting"), dict) else {}
-        )
-        std_acc = (
-            t.get("standardized_accounting")
-            if isinstance(t.get("standardized_accounting"), dict)
-            else {}
-        )
-        raw_drops = int(
-            quality.get("raw_write_drop_samples", sample_acc.get("drop_overflow", 0)) or 0
-        )
-        std_drops = int(
-            quality.get("std_write_drop_rows", std_acc.get("drop_overflow", 0)) or 0
-        )
+        # P2 reports ingress and queue progress. P4 confirms W only at finalization,
+        # when the controller publishes the terminal coverage in last_session_label.
+        writes = t.get("session_write_accounting") or {}
+        raw_drops = writes.get("raw_write_drops", 0)
+        std_drops = writes.get("std_write_drops", 0)
         write_drop_text = f"原始 {raw_drops} 点 / 标准 {std_drops} 行"
-
-        written_raw = int(
-            quality.get(
-                "confirmed_written_raw_samples",
-                quality.get("raw_samples_received", sample_acc.get("enqueued", 0)),
-            )
-            or 0
-        )
-        missing_slots = int(
-            quality.get(
-                "confirmed_missing_slots",
-                reorder.get("confirmed_missing_slots", 0),
-            )
-            or 0
-        )
-        planned_slots = int(
-            quality.get("confirmed_planned_slots", written_raw + missing_slots) or 0
-        )
-        if planned_slots > 0 and written_raw > 0:
-            eff_sec = written_raw / max(1.0, float(self._hardware_hz))
-            cov_pct = 100.0 * written_raw / planned_slots
-            if wall_elapsed_sec is not None and wall_elapsed_sec > 0.0:
-                coverage_text = (
-                    f"{written_raw}/{planned_slots} ({cov_pct:.1f}% · "
-                    f"有效 {eff_sec:.1f}s / 墙钟 {wall_elapsed_sec:.1f}s)"
-                )
-            else:
-                coverage_text = f"{written_raw}/{planned_slots} ({cov_pct:.1f}% · {eff_sec:.1f}s)"
-        else:
-            coverage_text = "待结算"
+        coverage_text = "待结算" if self._recording else "—"
+        if self._recording and wall_elapsed_sec is not None:
+            coverage_text += f"（墙钟 {wall_elapsed_sec:.1f}s）"
 
         # Core Metric 3: Standardized stream stability & DEC-018 repeated warmup (MON-05)
         std_written = int(quality.get("standardized_samples_written", 0) or 0)
@@ -252,6 +217,9 @@ class EmgQualityStatus(QFrame):
         if not self._preprocessing_enabled:
             self.stability_state = "preprocessing_disabled"
             stability_text = "预处理已停用"
+        elif std_written <= 0 and quality.get("raw_samples_received"):
+            self.stability_state = "processing"
+            stability_text = "已收到原始数据，等待处理"
         elif std_written <= 0:
             self.stability_state = "no_first_packet"
             stability_text = "未收首包"
@@ -298,7 +266,7 @@ class EmgQualityStatus(QFrame):
         queue_text: str,
         rail_text: str,
     ) -> None:
-        stage = "预览" if self._preview else ("本场" if self.arrival_hz is not None else "待采集")
+        stage = "预览" if self._preview else ("本场" if self._recording else "待采集")
         parts = [
             f"[{stage}] 硬件 {self._hardware_hz} Hz · 网格 {self._output_hz} Hz",
             f"① 到达率（{self._window_s:g} s）{self.arrival_text}"

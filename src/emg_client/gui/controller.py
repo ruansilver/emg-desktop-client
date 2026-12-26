@@ -64,6 +64,41 @@ def _format_duration_clock(elapsed_sec: int, *, force_hours: bool = False) -> st
     return f"{mins:02d}:{secs:02d}"
 
 
+def _count(value: Any) -> int | None:
+    return value if type(value) is int and value >= 0 else None
+
+
+def _device_losses(
+    stop: dict[str, Any], missing: int | None,
+) -> tuple[int | None, int | None, int | None, int | None, int | None]:
+    """Attribute only gaps before the write queue and inside the recorded slot interval."""
+    unknown = (None, None, None, None, None)
+    if missing is None:
+        return unknown
+    # MARK does not freeze sampling. A later GET_STATS can include resumed preview.
+    for key, boundary in (
+        ("device_stats_start", stop.get("mark_start_slot", 0)),
+        ("device_stats_end", stop.get("mark_end_slot", stop.get("end_slot"))),
+    ):
+        snapshot = stop.get(key)
+        if snapshot and (
+            snapshot.get("stream_id") != stop.get("stream_id")
+            or (snapshot.get("page0") or {}).get("total_sched_slots") != boundary
+        ):
+            return unknown
+
+    missed = _count(stop.get("delta_missed"))
+    ring = _count(stop.get("delta_ring_drop"))
+    spi = _count(stop.get("delta_spi_err"))
+    tx = _count(stop.get("delta_tx_drop"))
+    losses = (missed, ring, spi, tx)
+    known = sum(n for n in losses if n is not None)
+    if known > missing:
+        return unknown
+    remainder = missing - known
+    return (*losses, remainder if not remainder or None not in losses else None)
+
+
 def build_session_stop_summary(
     *,
     session: dict[str, Any],
@@ -74,54 +109,75 @@ def build_session_stop_summary(
     save_error: str = "",
 ) -> dict[str, Any]:
     """Assemble structured post-stop quality summary and guardrail popup decision (07 §3.3)."""
-    mode = str(session.get("collection_mode") or "continuous")
+    sid = session.get("session_id") or emg_stop.get("session_id")
+    if sid and emg_stop.get("session_id", sid) != sid:
+        emg_stop = {}
+    mode = str(session.get("collection_mode") or emg_stop.get("collection_mode") or "continuous")
     hw_hz = max(1, int(emg_stop.get("sample_rate_hz") or session.get("sample_rate_hz") or 1000))
     resampling = emg_stop.get("resampling_quality") or {}
     reorder = emg_stop.get("reorder_quality") or {}
-    qmetrics = emg_stop.get("quality_metrics") or {}
-    sample_acc = emg_stop.get("sample_accounting") or {}
-    std_acc = emg_stop.get("standardized_accounting") or {}
-
-    written_raw = int(
-        resampling.get("raw_samples_received", sample_acc.get("enqueued", 0)) or 0
-    )
-    missing_slots = int(
-        reorder.get("confirmed_missing_slots", emg_stop.get("confirmed_missing_slots", 0)) or 0
-    )
-    planned_slots = max(written_raw + missing_slots, written_raw)
-    raw_gap_ratio = (missing_slots / planned_slots) if planned_slots > 0 else 0.0
-    effective_raw_sec = written_raw / float(hw_hz)
-    wall_duration_sec = float(
-        emg_stop.get("recording_duration_sec")
-        or (storage_payload or {}).get("recording_duration_sec")
-        or 0.0
-    )
-
-    raw_write_drops = int(sample_acc.get("drop_overflow", 0) or 0)
-    std_write_drops = int(std_acc.get("drop_overflow", 0) or 0)
+    stop = (emg_stop.get("quality_metrics") or {}).get("stop_command") or {}
+    writes = emg_stop.get("session_write_accounting") or {}
+    enqueued_raw = _count(writes.get("raw_enqueued"))
+    raw_write_drops = int(writes.get("raw_write_drops", 0))
+    std_write_drops = int(writes.get("std_write_drops", 0))
     total_write_drops = raw_write_drops + std_write_drops
+    received_raw = _count(reorder.get("emitted_samples", resampling.get("raw_samples_received")))
 
+    # Only the terminal bundle count excludes pending buffers and previous sessions.
+    storage = storage_payload or {}
+    bundle_summary = storage.get("bundle_summary") or {}
+    if sid and storage.get("session_id", sid) != sid:
+        storage = {}
+        bundle_summary = {}
+    save_failed = save_failed or bool(storage.get("save_failed"))
+    if (
+        save_failed or storage.get("session_active")
+        or (sid and bundle_summary.get("session_id", storage.get("session_id")) != sid)
+    ):
+        bundle_summary = {}
+    written_raw = _count(bundle_summary.get("emg_raw_rows"))
+    effective_raw_sec = written_raw / hw_hz if written_raw is not None else None
+    wall_duration_sec = float(
+        emg_stop.get("recording_duration_sec") or storage.get("recording_duration_sec") or 0.0
+    )
+    local_path = str(
+        bundle_summary.get("zip_path") or storage.get("recovery_path")
+        or storage.get("partial_dir") or storage.get("preserved_path") or ""
+    )
     stable_usable_sec = float(resampling.get("stable_usable_seconds", 0.0) or 0.0)
     repeated_warmup_no_stable = bool(resampling.get("repeated_warmup_no_stable", False))
     disconnect_count = int(emg_stop.get("disconnect_count", 0) or 0)
     disconnect_duration_sec = float(resampling.get("dropout_total_duration_s", 0.0) or 0.0)
-    dev_missed = int(qmetrics.get("device_missed_slots", 0) or 0)
-    dev_ring_drop = int(qmetrics.get("device_ring_overflow_drops", 0) or 0)
-    air_unknown = max(0, missing_slots - dev_missed - dev_ring_drop)
-
     tail_integrity = str(
-        emg_stop.get("tail_integrity")
-        or (storage_payload or {}).get("tail_integrity")
-        or "verified"
+        emg_stop.get("tail_integrity") or storage.get("tail_integrity") or "verified"
     )
     tail_reason = str(emg_stop.get("tail_integrity_reason") or "")
 
-    bundle_summary = (storage_payload or {}).get("bundle_summary") or {}
-    local_path = str(
-        bundle_summary.get("zip_path")
-        or (storage_payload or {}).get("recovery_path")
-        or (storage_payload or {}).get("preserved_path")
-        or ""
+    planned_slots = _count(stop.get("planned_slots_s"))
+    start = _count(stop.get("mark_start_slot", 0))
+    end = _count(stop.get("mark_end_slot", stop.get("end_slot")))
+    if (
+        disconnect_count or tail_integrity != "verified"
+        or (end is not None and (start is None or end - start != planned_slots))
+        or (planned_slots is not None and max(received_raw or 0, written_raw or 0) > planned_slots)
+    ):
+        planned_slots = None
+
+    # S-W is the saved deficit. Only S-U can be attributed to the device or link.
+    missing_slots = (
+        planned_slots - written_raw
+        if planned_slots is not None and written_raw is not None else None
+    )
+    raw_gap_ratio = (
+        missing_slots / planned_slots if planned_slots and missing_slots is not None else None
+    )
+    upstream_gap = (
+        planned_slots - received_raw
+        if planned_slots is not None and received_raw is not None else None
+    )
+    dev_missed, dev_ring_drop, spi_errors, tx_drops, air_unknown = _device_losses(
+        stop, upstream_gap,
     )
 
     # Evaluate unified upload eligibility from terminal metadata
@@ -152,10 +208,16 @@ def build_session_stop_summary(
     }
     if save_failed:
         eligibility_ok = False
-        eligibility_reason = f"保存失败（未封包，保留于本地）：{save_error or '封包异常'}"
+        disposition = "保存失败，无法上传"
+        eligibility_reason = save_error or storage.get("error") or "封包异常"
+    elif not bundle_summary:
+        eligibility_ok = False
+        disposition = "暂不可上传"
+        eligibility_reason = "尚未确认本场封包结果"
     else:
         elig = evaluate_upload_eligibility(manifest_hint)
         eligibility_ok = elig.eligible
+        disposition = "可上传" if eligibility_ok else "仅本地保存"
         eligibility_reason = elig.reason
 
     # Vision / discrete trial summary
@@ -168,25 +230,49 @@ def build_session_stop_summary(
     )
     valid_pose_ratio = vision_diag.get("valid_pose_ratio")
 
-    # DEC-006 + DEC-018 popup rule:
-    # Auto popup iff raw_gap_ratio > 2% OR write drops > 0 OR tail unknown OR save_failed.
-    # Pure repeated_warmup with <=2% gap and 0 drops does NOT auto-popup or block upload.
+    # Without device boundaries (e.g. Mock), retain the reorder gap warning for
+    # the observed span only. This is neither a device plan nor a storage count.
+    observed_missing = _count(reorder.get("confirmed_missing_slots"))
+    observed_gap_ratio = None
+    if not stop and not disconnect_count and received_raw is not None and observed_missing:
+        observed_gap_ratio = observed_missing / (received_raw + observed_missing)
     should_popup = bool(
         save_failed
         or tail_integrity == "unknown"
-        or raw_gap_ratio > 0.02
+        or (raw_gap_ratio is not None and raw_gap_ratio > 0.02)
+        or (observed_gap_ratio is not None and observed_gap_ratio > 0.02)
         or total_write_drops > 0
     )
 
+    def display(count: int | None) -> str:
+        return "未知" if count is None else str(count)
+
+    if written_raw is None:
+        write_status = "待结算" if storage_payload is None and not save_failed else "未知"
+        coverage = f"实写{write_status}"
+    else:
+        write_status = "已确认"
+        coverage = f"实写 {written_raw}"
+        if planned_slots is not None:
+            coverage += f"/{planned_slots}"
+        coverage += f" 点（{effective_raw_sec:.2f} s）"
+    gap = (
+        f"{missing_slots}/{planned_slots} 槽（{raw_gap_ratio:.2%}）"
+        if raw_gap_ratio is not None else "未知"
+    )
     lines = [
-        f"采集模式：{mode} · 硬件 {hw_hz} Hz",
-        f"实写原始折算时长：{effective_raw_sec:.2f} s / 墙钟时长：{wall_duration_sec:.2f} s",
-        f"原始缺口：{missing_slots}/{planned_slots} 槽（{raw_gap_ratio * 100.0:.2f}%）"
-        f" · 设备漏扫 {dev_missed} / 队满 {dev_ring_drop} / 空口未知差额 {air_unknown}",
+        f"采集模式：{mode} · 硬件 {hw_hz} Hz · 墙钟时长 {wall_duration_sec:.2f} s",
+        f"计划 {display(planned_slots)} 槽 · 唯一接收 {display(received_raw)} 点"
+        f" · 入队 {display(enqueued_raw)} 点 · {coverage}",
+        f"原始缺口：{gap} · 设备漏扫 {display(dev_missed)} / 队满 {display(dev_ring_drop)}"
+        f" / 空口未知差额 {display(air_unknown)}",
+        f"设备 SPI 错误 {display(spi_errors)} 槽 / 发送丢弃 {display(tx_drops)} 槽",
         f"写队列丢样：原始 {raw_write_drops} 点 / 标准 {std_write_drops} 行",
         f"标准流 ≥200 ms 稳定片段累计：{stable_usable_sec:.2f} s"
         + ("（滤波反复预热，暂无稳定输出）" if repeated_warmup_no_stable else ""),
     ]
+    if observed_gap_ratio is not None:
+        lines.append(f"已观测区间缺槽 {observed_missing} 槽（{observed_gap_ratio:.2%}）")
     if disconnect_count > 0:
         lines.append(
             f"断连记录：断连 {disconnect_count} 次"
@@ -200,26 +286,36 @@ def build_session_stop_summary(
         "已核实 (verified)" if tail_integrity == "verified" else "完整性未知 (unknown)"
     )
     lines.append(f"尾部完整性：{tail_label}" + (f"（{tail_reason}）" if tail_reason else ""))
-    lines.append(f"上传资格：{'可上传' if eligibility_ok else '仅本地保存'} — {eligibility_reason}")
+    lines.append(f"上传资格：{disposition} — {eligibility_reason}")
     if local_path:
         lines.append(f"本地路径：{local_path}")
 
     one_line = (
-        f"{mode} · 实写 {effective_raw_sec:.1f}s/墙钟 {wall_duration_sec:.1f}s · "
-        f"缺口 {raw_gap_ratio * 100.0:.2f}% · 写队列丢样 {raw_write_drops}/{std_write_drops} · "
+        f"{mode} · {coverage} · 墙钟 {wall_duration_sec:.1f}s · "
+        + (f"缺口 {raw_gap_ratio:.2%}" if raw_gap_ratio is not None else "缺口未知")
+        + f" · 写队列丢样 {raw_write_drops}/{std_write_drops} · "
         f"稳定段 {stable_usable_sec:.1f}s"
         + ("（反复预热无稳定输出）" if repeated_warmup_no_stable else "")
         + (f" · 断连 {disconnect_count} 次" if disconnect_count else "")
-        + f" · {'可上传' if eligibility_ok else '仅本地'}"
+        + f" · {disposition}"
     )
     return {
         "mode": mode,
         "effective_raw_sec": effective_raw_sec,
         "wall_duration_sec": wall_duration_sec,
+        "received_raw_samples": received_raw,
+        "enqueued_raw_samples": enqueued_raw,
         "written_raw_samples": written_raw,
+        "write_status": write_status,
+        "device_missed_slots": dev_missed,
+        "device_ring_overflow_drops": dev_ring_drop,
+        "device_spi_errors": spi_errors,
+        "device_tx_drops": tx_drops,
+        "air_unknown_slots": air_unknown,
         "missing_slots": missing_slots,
         "planned_slots": planned_slots,
         "raw_gap_ratio": raw_gap_ratio,
+        "observed_gap_ratio": observed_gap_ratio,
         "raw_write_drops": raw_write_drops,
         "std_write_drops": std_write_drops,
         "total_write_drops": total_write_drops,
@@ -1410,6 +1506,24 @@ class WorkbenchController(QObject):
         self.window.cloud_upload_manager.set_collection_active(False)
         self._refresh_controls()
 
+    def _update_emg_diagnostics(self, payload: dict[str, Any]) -> None:
+        # The panel accepts queue snapshots. Project the same session deltas as the
+        # quality bar without changing the producer totals forwarded to P4.
+        counts = payload.get("session_write_accounting")
+        if counts is not None:
+            raw = counts.get("raw_write_drops", 0)
+            std = counts.get("std_write_drops", 0)
+            self.window.drop_badge.set_value(
+                f"原始 {raw}/标准 {std}", "warning" if raw or std else "neutral",
+            )
+            self.window.drop_badge.setVisible(bool(raw or std))
+            payload = {
+                **payload,
+                "sample_accounting": {"drop_overflow": raw},
+                "standardized_accounting": {"drop_overflow": std},
+            }
+        self.window.ble_panel.update_quality(payload)
+
     def handle_status(self, status: StatusEvent) -> None:
         self.status_received.emit(status)
         role, event, payload = status.source_role, status.event_type, status.payload
@@ -1484,7 +1598,7 @@ class WorkbenchController(QObject):
                         self.window.emg_quality.arrival_alert_level,
                     )
             if quality_accepted:
-                self.window.ble_panel.update_quality(payload)
+                self._update_emg_diagnostics(payload)
         if event == Event.EMG_QUALITY:
             return
         request = self._pending.get(status.correlation_id)
@@ -1502,7 +1616,7 @@ class WorkbenchController(QObject):
         ):
             # P2 already cleared session_active, but its matched stop proof contains
             # the final flush counters rather than the resumed preview counters.
-            self.window.ble_panel.update_quality(payload)
+            self._update_emg_diagnostics(payload)
         if self._motion_request and status.correlation_id == self._motion_request:
             self._motion_timer.stop()
             panel = self.window.task_panel.motion_section
@@ -1597,14 +1711,6 @@ class WorkbenchController(QObject):
             self.window.ble_panel.update_status(
                 payload, include_quality=False, reset_quality=reset_quality,
             )
-            raw_drops = int(payload.get("sample_accounting", {}).get("drop_overflow", 0) or 0)
-            std_drops = int(payload.get("standardized_accounting", {}).get("drop_overflow", 0) or 0)
-            total_drops = raw_drops + std_drops
-            self.window.drop_badge.set_value(
-                f"原始 {raw_drops}/标准 {std_drops}",
-                "warning" if total_drops else "neutral",
-            )
-            self.window.drop_badge.setVisible(bool(total_drops))
             if (
                 self._state == "idle"
                 and self._emg_preview_request is None
@@ -1805,7 +1911,7 @@ class WorkbenchController(QObject):
                 and self._state in ("starting", "active")
             ):
                 # DEC-026: P2 ended session on disconnect -> stop remaining producers & pack.
-                self.window.ble_panel.update_quality(payload)
+                self._update_emg_diagnostics(payload)
                 self._finish_session(abort=False, pre_stopped={Role.P2_EMG: payload})
             elif request == Command.STOP_SESSION and self._state == "stopping":
                 self._stops[role] = payload

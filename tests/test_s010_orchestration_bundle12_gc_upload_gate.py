@@ -62,6 +62,7 @@ from emg_client.emg.contracts import (
 )
 from emg_client.emg.parser import encode_fad3_v5_packet
 from emg_client.emg.quality_status import BIT_AFTER_EPOCH_BREAK, decode_rle_status
+from emg_client.gui.controller import build_session_stop_summary
 from emg_client.processes.p2_emg import P2EmgRuntime
 from emg_client.processes.p3_vision import P3VisionRuntime
 from emg_client.processes.p4_storage import P4StorageRuntime
@@ -672,6 +673,19 @@ def test_fresh_ble_stream_preserves_planned_slots_and_exact_raw_rows(tmp_path: P
         raw = np.loadtxt(io.BytesIO(zf.read("emg_raw.csv")), delimiter=",", skiprows=1)
         rows = list(csv.DictReader(io.StringIO(zf.read(EMG_SLOT_GAPS_FILENAME).decode())))
     assert bundle["emg_raw_rows"] == quality["emg_raw_rows_written"] == len(slots)
+    summary = build_session_stop_summary(
+        session=info, emg_stop=stop, vision_stop={}, storage_payload={"bundle_summary": bundle},
+        save_failed=False,
+    )
+    assert summary["written_raw_samples"] == len(raw)
+    assert summary["planned_slots"] == end
+    assert summary["device_missed_slots"] == missed
+    assert summary["air_unknown_slots"] == end - len(slots) - missed
+    assert summary["should_popup"] == bool(gaps)
+    if case == "missing":
+        assert summary["raw_gap_ratio"] == 0.05
+        assert "114/120" in summary["one_line"] and "5.00%" in summary["one_line"]
+        assert "设备漏扫 6" in summary["detail_text"]
     assert [int(row["slot"]) for row in timing] == slots
     assert [int(row["seq"]) for row in timing] == list(range(len(slots)))
     expected = np.array([[1 + i / 1000, *[(33000 + i - 32768) * 0.195] * 16] for i in slots])
@@ -693,6 +707,40 @@ def test_fresh_ble_stream_preserves_planned_slots_and_exact_raw_rows(tmp_path: P
         assert (float(row["start_s"]), float(row["end_s"])) == pytest.approx(
             (1 + lo / 1000, 1 + hi / 1000)
         )
+
+
+@pytest.mark.parametrize("received", [0, 97, 98, 100])
+def test_s030_saved_coverage_and_strict_threshold(tmp_path, received):
+    p2, p4, source, transport, clock, cfg = _make_ble_p2_and_p4(tmp_path, mode="emg_only")
+    info = {"session_id": "threshold", "collection_mode": "emg_only", "config": cfg.to_dict()}
+    try:
+        _send_cmd(p4, ProcessRole.P4_STORAGE, ControlCommandType.START_SESSION, info)
+        _send_cmd(p2, ProcessRole.P2_EMG, ControlCommandType.START_SESSION, info)
+        transport.stop_stream_end_slot_override = 100
+        for slot in range(0, received, 6):
+            transport.push_fad3_packet(_make_v5_fad3_packet(
+                stream_id=source.active_stream_id, pkt_seq=slot // 6, start_slot=slot,
+                t0_us=1_000_000 + slot * 1000, count=min(6, received - slot),
+            ))
+            clock.sleep(0.006)
+            p2.acquire_and_process_once(0)
+            p4.drain_and_write_once()
+        stop = _send_cmd(p2, ProcessRole.P2_EMG, ControlCommandType.STOP_SESSION)[-1].payload
+        bundle = _stop_emg_only_storage(p4, info["session_id"], stop)
+    finally:
+        source.disconnect()
+
+    summary = build_session_stop_summary(
+        session=info, emg_stop=stop, vision_stop={}, storage_payload={"bundle_summary": bundle},
+        save_failed=False,
+    )
+    with zipfile.ZipFile(bundle["zip_path"]) as archive:
+        assert len(archive.read("emg_raw.csv").splitlines()) - 1 == received
+    assert summary["written_raw_samples"] == bundle["emg_raw_rows"] == received
+    assert summary["effective_raw_sec"] == received / 1000
+    assert f"实写 {received}/100" in summary["one_line"]
+    assert summary["raw_gap_ratio"] == (100 - received) / 100
+    assert summary["should_popup"] == (received < 98)
 
 
 def test_already_streaming_without_mark_does_not_infer_zero_or_verified_tail(tmp_path: Path):
@@ -820,6 +868,14 @@ def test_emg_only_auto_resume_across_device_reboot_is_monotonic_with_0x40_and_ze
     assert V5Opcode.CLOCK_PROBE not in transport.written_opcodes
 
     bundle = _stop_emg_only_storage(p4, sid, stop_payload)
+    summary = build_session_stop_summary(
+        session={"session_id": sid, "collection_mode": "emg_only"}, emg_stop=stop_payload,
+        vision_stop={}, storage_payload={"bundle_summary": bundle}, save_failed=False,
+    )
+    assert summary["written_raw_samples"] == 42 + 6 * len(resume_order)
+    assert summary["planned_slots"] is summary["raw_gap_ratio"] is None
+    assert summary["device_missed_slots"] is summary["air_unknown_slots"] is None
+    assert summary["should_popup"] and not summary["upload_eligible"]
     zip_path = Path(bundle["zip_path"])
 
     with zipfile.ZipFile(zip_path, "r") as zf:

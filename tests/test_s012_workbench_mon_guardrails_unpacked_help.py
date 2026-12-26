@@ -665,8 +665,9 @@ def test_mon_metrics_badge_navigation_dec018_and_camera_fps_latency(tmp_path: Pa
         },
         preview=False,
         telemetry={
-            "sample_accounting": {"enqueued": 1960, "drop_overflow": 2},
-            "standardized_accounting": {"enqueued": 2000, "drop_overflow": 1},
+            "sample_accounting": {"enqueued": 3960, "drop_overflow": 102},
+            "standardized_accounting": {"enqueued": 4000, "drop_overflow": 101},
+            "session_write_accounting": {"raw_write_drops": 2, "std_write_drops": 1},
         },
         wall_elapsed_sec=2.0,
     )
@@ -675,6 +676,8 @@ def test_mon_metrics_badge_navigation_dec018_and_camera_fps_latency(tmp_path: Pa
     assert "滤波反复预热，暂无稳定输出" in win.emg_quality.text()
     assert "写队列丢样 原始 2 点 / 标准 1 行" in win.emg_quality.text()
     assert "ADC 触端异常" in win.emg_quality.text()
+    assert "原始覆盖 待结算" in win.emg_quality.text()
+    assert "1960/" not in win.emg_quality.text()
 
     # MON-11: last session summary survives subsequent preview reset & updates
     win.emg_quality.set_last_session_summary("continuous · 实写 120.0s · 可上传")
@@ -891,6 +894,8 @@ def test_guardrails_prestart_soft_confirm_and_stop_summary_rules(tmp_path: Path)
         {"bundle_summary": {"zip_path": str(tmp_path / "gap.zip"), "session_id": "sess-guard"}},
     )
     assert summary_b["should_popup"] is True
+    assert summary_b["observed_gap_ratio"] == 0.03
+    assert summary_b["written_raw_samples"] is summary_b["planned_slots"] is None
     assert len(popups) == 1
 
     # Case C: tail_integrity == "unknown" -> auto popup, local path & upload blocked
@@ -913,6 +918,59 @@ def test_guardrails_prestart_soft_confirm_and_stop_summary_rules(tmp_path: Path)
     assert "disc.zip" in summary_c["detail_text"]
     assert len(popups) == 1
 
+    # A genuine final count, zero new drops, and exactly 2% missing despite old totals.
+    summary_d = _run_stop_case(
+        {
+            "tail_integrity": "verified",
+            "sample_accounting": {"enqueued": 198, "drop_overflow": 120},
+            "standardized_accounting": {"enqueued": 198, "drop_overflow": 120},
+            "session_write_accounting": {
+                "raw_enqueued": 98, "raw_write_drops": 0, "std_write_drops": 0,
+            },
+            "reorder_quality": {"emitted_samples": 98, "confirmed_missing_slots": 2},
+            "quality_metrics": {"stop_command": {
+                "planned_slots_s": 100, "mark_start_slot": 12, "mark_end_slot": 112,
+                "delta_missed": 0, "delta_ring_drop": 2, "delta_spi_err": 0, "delta_tx_drop": 0,
+            }},
+        },
+        {"bundle_summary": {
+            "zip_path": str(tmp_path / "exact.zip"), "session_id": "sess-guard", "emg_raw_rows": 98,
+        }},
+    )
+    assert summary_d["raw_gap_ratio"] == 0.02
+    assert summary_d["device_ring_overflow_drops"] == 2
+    assert summary_d["air_unknown_slots"] == 0
+    assert not summary_d["should_popup"] and not popups
+    assert "98/100" in win.emg_quality.last_session_label.text()
+    assert win.drop_badge.isHidden()
+
+    ctrl._emg_preview_active = True
+    ctrl.handle_status(StatusEvent(Event.EMG_QUALITY, Role.P2_EMG, 2, payload={
+        "preview_active": True, "session_active": False,
+        "resampling_quality": {"instant_rate_hz": 1000, "raw_samples_received": 30},
+        "session_write_accounting": {},
+    }))
+    assert win.emg_quality.is_preview
+    assert "98/100" in win.emg_quality.last_session_label.text()
+
+    ctrl._state = "active"
+    live = {
+        "session_id": "sess-guard", "session_active": True,
+        "resampling_quality": {"instant_rate_hz": None, "raw_samples_received": 6},
+        "sample_accounting": {"enqueued": 198, "drop_overflow": 120},
+        "session_write_accounting": {"raw_enqueued": 0, "raw_write_drops": 6, "std_write_drops": 1},
+    }
+    ctrl.handle_status(StatusEvent(Event.EMG_QUALITY, Role.P2_EMG, 2, payload=live))
+    assert "[本场]" in win.emg_quality.text() and "采集中" in win.emg_quality.text()
+    assert "待结算" in win.emg_quality.text() and "未收首包" not in win.emg_quality.text()
+    assert "原始 6 点 / 标准 1 行" in win.ble_panel.drops.text()
+    assert not win.drop_badge.isHidden()
+    assert live["sample_accounting"]["drop_overflow"] == 120
+    ctrl.handle_status(StatusEvent(Event.HEARTBEAT, Role.P2_EMG, 2, payload={
+        **live, "session_id": "old", "is_connected": True, "session_write_accounting": {},
+    }))
+    assert not win.drop_badge.isHidden()
+    ctrl._state = "idle"
     ctrl.close()
     _close_window(win)
 

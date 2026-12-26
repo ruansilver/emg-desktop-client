@@ -202,6 +202,8 @@ class P2EmgRuntime:
         self.data_accounting = QueueAccounting(queue_name="P2-EMG->P4.emg_data")
         self.sample_accounting = QueueAccounting(queue_name="P2-EMG->P4.emg_samples")
         self.gui_accounting = QueueAccounting(queue_name="P2-EMG->P1.emg_gui")
+        self._raw_write_base = replace(self.sample_accounting)
+        self._std_write_base = replace(self.standardized_accounting)
 
         self._session_active: bool = False
         self._preview_enabled: bool = False
@@ -1106,6 +1108,17 @@ class P2EmgRuntime:
         self._ingress_rate = SlidingRateMonitor(
             config.effective_sample_rate_hz, window_seconds=config.rate_window_seconds)
 
+    def _session_write_accounting(self) -> dict[str, int]:
+        return {
+            "raw_enqueued": self.sample_accounting.enqueued - self._raw_write_base.enqueued,
+            "raw_write_drops": (
+                self.sample_accounting.drop_overflow - self._raw_write_base.drop_overflow
+            ),
+            "std_write_drops": (
+                self.standardized_accounting.drop_overflow - self._std_write_base.drop_overflow
+            ),
+        }
+
     def build_telemetry_payload(
         self,
         *,
@@ -1170,6 +1183,9 @@ class P2EmgRuntime:
             "confirmed_missing_slots": reorder_quality["confirmed_missing_slots"],
             "data_accounting": asdict(self.data_accounting),
             "sample_accounting": asdict(self.sample_accounting),
+            "session_write_accounting": (
+                self._session_write_accounting() if self._session_active else {}
+            ),
             "standardized_rows": self.standardized_accounting.enqueued,
             "standardized_accounting": asdict(self.standardized_accounting),
             "resampling_quality": quality,
@@ -1221,6 +1237,8 @@ class P2EmgRuntime:
 
     def _session_stopped_payload(self, **extra: Any) -> dict[str, Any]:
         payload = self.build_telemetry_payload(live_rate=False, **extra)
+        # SESSION_STOPPED is built after session_active has already been cleared.
+        payload["session_write_accounting"] = self._session_write_accounting()
         if self._sealed_segments:
             # STOP validation and the final stats read can still invalidate the tail.
             self._sealed_segments[-1]["tail_verified"] = self._tail_integrity == "verified"
@@ -2162,6 +2180,9 @@ class P2EmgRuntime:
                 return True
             operation = "connect"
             self._session_id = str(cmd.payload.get("session_id", "default"))
+            # Snapshot before the START/MARK drain. P4 still needs the monotonic totals.
+            self._raw_write_base = replace(self.sample_accounting)
+            self._std_write_base = replace(self.standardized_accounting)
             self._session_errors = []
             self._recording_complete = True
             self._tail_integrity = "verified"
@@ -2640,6 +2661,9 @@ class P2EmgRuntime:
                     "preview_active": self.preview_active,
                     "source_kind": self._source.source_kind,
                     "reorder_quality": self._reorder.diagnostics_snapshot(full_audit=False),
+                    "session_write_accounting": (
+                        self._session_write_accounting() if self._session_active else {}
+                    ),
                     "resampling_quality": self._recording.live_quality_snapshot(
                         self._live_arrival_rate(now if now_mono is not None
                                                 else self._source.clock_mono_ns() / 1e9),
