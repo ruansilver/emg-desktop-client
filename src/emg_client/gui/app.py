@@ -236,6 +236,7 @@ class EmgZoomDialog(QDialog):
             refresh_hz=source.refresh_hz,
             model=source.model,
         )
+        self.monitor.set_per_channel_scale_control_visible(False)
         self.monitor.sync_from(source)
         card_layout.addWidget(self.monitor, 1)
         root.addWidget(card, 1)

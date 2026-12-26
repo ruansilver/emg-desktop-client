@@ -48,6 +48,9 @@ class WaveformRenderer:
         self._static_key = None
         self._layers: dict[str, QPixmap | QImage] = {}
         self._bounds = {}
+        self._secondary_bounds = {}
+        self._anomalies: dict[int, dict[str, str]] = {}
+        self._multi_layer = False
         self._style_key = None
         self.colors: dict[str, QColor] = {}
         self._fonts: dict[tuple[int, bool | None], QFont] = {}
@@ -160,7 +163,7 @@ class WaveformRenderer:
         self._style()
         painter.setFont(self.font)
         dpr = painter.device().devicePixelRatioF()
-        view = (width, height, dpr, self._style_key, m.current_unit,
+        view = (width, height, dpr, self._style_key, m.current_unit, m.is_mixed_units,
                 m.sample_rate_hz, m.model.raw_sample_rate_hz,
                 m._display_mode, m._effective_layers(), m.is_preprocessing_disabled,
                 m.stream_status_badge_text, m._rectify_mode, m._fixed_scale, m.empty_message,
@@ -265,15 +268,27 @@ class WaveformRenderer:
         x, y, w, h = m._plot_geometry(width, height)
         channels = m._channels_to_draw()
         envelopes = m.layer_envelopes(int(w), channels=channels)
-        minima, maxima = m._combine_layer_extrema(envelopes, channels)
-        finite = bool(minima.size and (np.isfinite(minima).any() or np.isfinite(maxima).any()))
-        bounds, scale = m._compute_layout_bounds(minima, maxima, channels) if finite else ({}, 0)
+        bounds, scale, sec_bounds, sec_scale, finite = m._compute_dual_layout_bounds(
+            envelopes, channels,
+        )
+        anomalies = m._detect_channel_anomalies(envelopes, channels) if finite else {}
         self._bounds = bounds
+        self._secondary_bounds = sec_bounds
+        self._anomalies = anomalies
+        m._channel_anomalies = anomalies
         m._last_y_bounds = {ch: (b[0], b[1]) for ch, b in bounds.items()}
-        m._last_bounds_symmetric = all(b[3] for b in bounds.values())
+        m._last_bounds_symmetric = all(b[3] for b in bounds.values()) if bounds else True
         m._last_scale_value = scale
+        m._last_secondary_y_bounds = {ch: (b[0], b[1]) for ch, b in sec_bounds.items()}
+        m._last_secondary_bounds_symmetric = (
+            all(b[3] for b in sec_bounds.values()) if sec_bounds else True
+        )
+        m._last_secondary_scale_value = sec_scale
         message = self._message_state() if not finite else None
-        static_key = (view, tuple(bounds.items()), finite, message)
+        anomaly_sig = tuple(sorted((ch, info["kind"]) for ch, info in anomalies.items()))
+        static_key = (
+            view, tuple(bounds.items()), tuple(sec_bounds.items()), anomaly_sig, finite, message,
+        )
         cached = dpr is not None
         static_dirty = not cached or static_key != self._static_key
         self.frame_builds += 1
@@ -304,6 +319,7 @@ class WaveformRenderer:
                 self.static_builds += 1
                 bg.fillRect(0, 0, width, height, c["surface"])
             if not finite:
+                self._multi_layer = False
                 if static_dirty:
                     self._message(bg, width, height, message)
                     m._draw_stream_status_overlay(
@@ -315,18 +331,28 @@ class WaveformRenderer:
                     m._visible_channels is not None or m._compare_layout == "overlay")
                 active_envs = list(envelopes.items())
                 multi_layer = len(active_envs) > 1
+                self._multi_layer = multi_layer
+                use_channel_color = compare and (
+                    not multi_layer or m._compare_layout == "overlay"
+                )
+                show_lane_scale = bool(m._per_channel_scale and m._fixed_scale is None)
+                show_right_axis = m._uses_right_y_axis(width, height) and bool(sec_bounds)
                 if static_dirty:
                     bg.setRenderHint(QPainter.RenderHint.Antialiasing, True)
                     bg.setPen(QPen(c["border_subtle"], 1))
                     bg.setBrush(c["surface_subtle"])
                     bg.drawRoundedRect(QRectF(x, y, w, h), 10, 10)
                     bg.setRenderHint(QPainter.RenderHint.Antialiasing, False)
-                    m._draw_y_axis_header(labels, x, y, c["text"], c["muted"])
+                    m._draw_y_axis_header(
+                        labels, x, y, c["text"], c["muted"],
+                        plot_w=w, canvas_width=width, canvas_height=height,
+                    )
                 inner_y, inner_h = y + 3, max(24., h - 6)
                 channel_clip = QRectF(0, inner_y, width, inner_h)
                 if compare and m._compare_layout == "overlay":
-                    self._overlay(guides, trace, labels, x, w, inner_y, inner_h,
-                                  active_envs, channels, bounds, static_dirty)
+                    self._overlay(guides, trace, labels, x, w, width, inner_y, inner_h,
+                                  active_envs, channels, bounds, sec_bounds,
+                                  show_right_axis, static_dirty)
                 else:
                     row_h = self._row_height(inner_h, len(channels))
                     single_ch = len(channels) == 1
@@ -337,12 +363,18 @@ class WaveformRenderer:
                         p.save()
                         p.setClipRect(channel_clip, Qt.ClipOperation.IntersectClip)
                     try:
+                        if static_dirty and cached:
+                            m._draw_vertical_time_grid(
+                                guides, x, inner_y, w, inner_h, c["border"],
+                            )
                         for i, ch in enumerate(channels):
                             top = inner_y + i * row_h
                             bottom, center = top + row_h, top + row_h/2
                             half = max(1., row_h * (.42 if single_ch else .39))
                             lo, hi, mid, sym = bounds[ch]
-                            gutter_color = m._channel_trace_color(ch, compare, c["signal"])
+                            gutter_color = m._channel_trace_color(
+                                ch, use_channel_color, c["signal"],
+                            )
                             if static_dirty:
                                 if not cached and m._hovered_channel == ch and len(channels) > 1:
                                     hover = QColor(c["accent_soft"])
@@ -350,17 +382,39 @@ class WaveformRenderer:
                                     bg.fillRect(QRectF(x+2, top, max(1., w-4), row_h), hover)
                                 elif not cached and i % 2 == 1 and len(channels) > 1:
                                     bg.fillRect(QRectF(x+2, top, max(1., w-4), row_h), c["surface"])
-                                self._guides(guides, x, w, center, half, lo, hi, mid, sym,
-                                             single_ch or (compare and row_h >= 54),
-                                             single_ch, single_ch or compare)
                                 if i < len(channels)-1:
                                     # The next alternating fill may cover this fractional edge,
                                     # as in the original per-row painter order.
                                     bg.setPen(QPen(c["border_subtle"], 1))
                                     bg.drawLine(QPointF(4, bottom), QPointF(x+w-2, bottom))
+                                if not cached:
+                                    guides.save()
+                                    guides.setClipRect(
+                                        QRectF(x, top, w, row_h), Qt.ClipOperation.IntersectClip,
+                                    )
+                                    m._draw_vertical_time_grid(
+                                        guides, x, inner_y, w, inner_h, c["border"],
+                                    )
+                                    guides.restore()
+                                self._guides(guides, x, w, center, half, lo, hi, mid, sym,
+                                             single_ch or (compare and row_h >= 54),
+                                             single_ch, single_ch or compare)
                                 if cached:
-                                    self._gutter(labels, x, top, bottom, center, len(channels),
-                                                 row_h, ch, False, compare, lo, hi, gutter_color)
+                                    self._gutter(
+                                        labels, x, top, bottom, center, len(channels),
+                                        row_h, ch, False, compare, lo, hi, gutter_color,
+                                        use_channel_color=use_channel_color,
+                                        show_lane_scale=show_lane_scale,
+                                        anomaly=anomalies.get(ch),
+                                    )
+                                    if show_right_axis and ch in sec_bounds and (
+                                        single_ch or (compare and row_h >= 56)
+                                    ):
+                                        s_lo, s_hi, _, _ = sec_bounds[ch]
+                                        m._draw_right_y_ticks(
+                                            labels, x + w, width, top, bottom, center, half,
+                                            s_lo, s_hi, m._layer_color("filtered"),
+                                        )
                             smooth = single_ch or (compare and row_h >= 40)
                             for layer_name, env in active_envs:
                                 m._draw_time_layer_markers(
@@ -373,17 +427,34 @@ class WaveformRenderer:
                                     compare=compare,
                                     single_channel=single_ch,
                                 )
+                                if sec_bounds and m._is_secondary_layer(layer_name):
+                                    l_lo, l_hi = sec_bounds[ch][0], sec_bounds[ch][1]
+                                else:
+                                    l_lo, l_hi = lo, hi
                                 m._draw_time_layer_trace(
-                                    trace, x, w, env, ch, center, half, lo, hi, color,
+                                    trace, x, w, env, ch, center, half, l_lo, l_hi, color,
                                     smooth=smooth,
                                     fill_alpha=fill_alpha,
                                     pen_width=pen_w,
                                     pen_style=pen_style,
                                 )
                             if not cached:
-                                self._gutter(labels, x, top, bottom, center, len(channels),
-                                             row_h, ch, m._hovered_channel == ch,
-                                             compare, lo, hi, gutter_color)
+                                self._gutter(
+                                    labels, x, top, bottom, center, len(channels),
+                                    row_h, ch, m._hovered_channel == ch,
+                                    compare, lo, hi, gutter_color,
+                                    use_channel_color=use_channel_color,
+                                    show_lane_scale=show_lane_scale,
+                                    anomaly=anomalies.get(ch),
+                                )
+                                if show_right_axis and ch in sec_bounds and (
+                                    single_ch or (compare and row_h >= 56)
+                                ):
+                                    s_lo, s_hi, _, _ = sec_bounds[ch]
+                                    m._draw_right_y_ticks(
+                                        labels, x + w, width, top, bottom, center, half,
+                                        s_lo, s_hi, m._layer_color("filtered"),
+                                    )
                     finally:
                         for p in clipped:
                             p.restore()
@@ -427,18 +498,34 @@ class WaveformRenderer:
             grid_color=c["border_subtle"], surface_color=c["surface"],
             text_color=c["text"], muted_color=c["muted"])
 
-    def _gutter(self, p, x, top, bottom, center, rows, row_h, ch, hover, compare, lo, hi, color):
+    def _gutter(
+        self, p, x, top, bottom, center, rows, row_h, ch, hover, compare, lo, hi, color,
+        *, use_channel_color: bool | None = None, show_lane_scale: bool = False,
+        anomaly: dict[str, str] | None = None,
+    ):
         c = self.colors
-        self.monitor._draw_gutter_labels(p, x, top, bottom, center, rows, row_h,
+        self.monitor._draw_gutter_labels(
+            p, x, top, bottom, center, rows, row_h,
             ch, hover, compare, lo, hi, color, c["accent"], c["accent_soft"],
-            c["border_subtle"], c["surface"], c["text"], c["muted"])
+            c["border_subtle"], c["surface"], c["text"], c["muted"],
+            use_channel_color=use_channel_color,
+            show_lane_scale=show_lane_scale,
+            anomaly=anomaly,
+            warning_color=c["warning"],
+            warning_bg=c["warning_bg"],
+            danger_color=c["danger"],
+            danger_bg=c["danger_bg"],
+        )
 
-    def _overlay(self, guides, trace, labels, x, w, y, h, active_envs,
-                 channels, bounds, static_dirty):
+    def _overlay(
+        self, guides, trace, labels, x, w, width, y, h, active_envs,
+        channels, bounds, sec_bounds, show_right_axis, static_dirty,
+    ):
         m, c = self.monitor, self.colors
         lo, hi, mid, sym = bounds[channels[0]]
         center, half = y + h/2, max(2., h*.42)
         if static_dirty:
+            m._draw_vertical_time_grid(guides, x, y, w, h, c["border"])
             self._guides(guides, x, w, center, half, lo, hi, mid, sym, True, False, True)
         for layer_name, env in active_envs:
             m._draw_time_layer_markers(trace, x, w, y, y+h, env, c["warning"])
@@ -446,19 +533,29 @@ class WaveformRenderer:
                 Qt.PenStyle.DashLine if layer_name == "unfiltered_grid"
                 else Qt.PenStyle.SolidLine
             )
+            if sec_bounds and m._is_secondary_layer(layer_name):
+                l_lo, l_hi = sec_bounds[channels[0]][0], sec_bounds[channels[0]][1]
+            else:
+                l_lo, l_hi = lo, hi
             for ch in channels:
                 base_col = m._channel_trace_color(ch, True, c["text"])
                 if len(active_envs) > 1 and layer_name != "filtered":
                     base_col = QColor(base_col)
                     base_col.setAlpha(155)
                 m._draw_time_layer_trace(
-                    trace, x, w, env, ch, center, half, lo, hi, base_col,
+                    trace, x, w, env, ch, center, half, l_lo, l_hi, base_col,
                     smooth=True, fill_alpha=24 if layer_name == "filtered" else 0,
                     pen_style=pen_style,
                 )
         if static_dirty:
             m._draw_overlay_labels(labels, x, w, y, h, channels,
                 lo, hi, c["surface"], c["text"], c["muted"], c["accent"], c["accent_soft"])
+            if show_right_axis and channels[0] in sec_bounds:
+                s_lo, s_hi, _, _ = sec_bounds[channels[0]]
+                m._draw_right_y_ticks(
+                    labels, x + w, width, y, y + h, center, half,
+                    s_lo, s_hi, m._layer_color("filtered"),
+                )
 
     def _message_state(self):
         m = self.monitor
@@ -619,10 +716,29 @@ class WaveformRenderer:
             for name in ("guides", "trace"):
                 p.drawPixmap(0, 0, self._layers[name])
             compare = m._visible_channels is not None
+            use_channel_color = compare and not self._multi_layer
+            show_lane_scale = bool(m._per_channel_scale and m._fixed_scale is None)
             lo, hi, _, _ = self._bounds[ch]
-            self._gutter(p, x, top, top+row_h, top+row_h/2, len(channels), row_h,
-                         ch, True, compare, lo, hi,
-                         m._channel_trace_color(ch, compare, c["signal"]))
+            self._gutter(
+                p, x, top, top+row_h, top+row_h/2, len(channels), row_h,
+                ch, True, compare, lo, hi,
+                m._channel_trace_color(ch, use_channel_color, c["signal"]),
+                use_channel_color=use_channel_color,
+                show_lane_scale=show_lane_scale,
+                anomaly=self._anomalies.get(ch),
+            )
+            if (
+                m._uses_right_y_axis(width, height)
+                and ch in self._secondary_bounds
+                and compare
+                and row_h >= 56
+            ):
+                s_lo, s_hi, _, _ = self._secondary_bounds[ch]
+                half = max(1., row_h * .39)
+                m._draw_right_y_ticks(
+                    p, x + w, width, top, top+row_h, top+row_h/2, half,
+                    s_lo, s_hi, m._layer_color("filtered"),
+                )
             p.restore()
 
     def _scrub(self, p, width, height, x, y, w, h):

@@ -238,8 +238,8 @@ def test_emg_waveform_scales_units_window_and_channel_focus(
     # Normalization updates displayed unit honestly without mutating raw ring
     workbench.processing_panel.normalize.setChecked(True)
     qapp.processEvents()
-    assert wf.current_unit == "归一化"
-    assert "归一化" in wf.scale_label.text()
+    assert wf.current_unit == "无量纲"
+    assert "无量纲" in wf.scale_label.text()
 
     # Window duration combo changes visible slice without shrinking capacity
     wf.window_combo.setCurrentIndex(wf.window_combo.findData(2.0))

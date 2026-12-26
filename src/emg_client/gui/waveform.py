@@ -36,7 +36,12 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from emg_client.emg.contracts import BleConstants, EmgBatch, EmgStandardizedBatch
+from emg_client.emg.contracts import (
+    RHS2116_LSB_UV,
+    BleConstants,
+    EmgBatch,
+    EmgStandardizedBatch,
+)
 from emg_client.emg.reorder import LatencyDistribution
 from emg_client.gui.components.controls import FlowLayout
 from emg_client.gui.theme import get_theme_tokens
@@ -59,19 +64,42 @@ _BOTTOM_AXIS_PX = 24
 _TRACE_RASTER_CHUNK_BINS = 64
 _UV_SCALE_STEPS = (10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0, 2000.0)
 _NORM_SCALE_STEPS = (0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 16.0, 32.0)
+_UV_SCALE_ITEMS: tuple[tuple[str, float | None], ...] = (
+    ("自动幅度", None),
+    ("±10 µV", 10.0),
+    ("±25 µV", 25.0),
+    ("±50 µV", 50.0),
+    ("±100 µV", 100.0),
+    ("±250 µV", 250.0),
+    ("±500 µV", 500.0),
+    ("±1000 µV", 1000.0),
+    ("±2000 µV", 2000.0),
+)
+_NORM_SCALE_ITEMS: tuple[tuple[str, float | None], ...] = (
+    ("自动幅度", None),
+    ("±0.1 无量纲", 0.1),
+    ("±0.25 无量纲", 0.25),
+    ("±0.5 无量纲", 0.5),
+    ("±1.0 无量纲", 1.0),
+    ("±2.0 无量纲", 2.0),
+    ("±4.0 无量纲", 4.0),
+    ("±8.0 无量纲", 8.0),
+    ("±16.0 无量纲", 16.0),
+    ("±32.0 无量纲", 32.0),
+)
 _VIEW_WINDOW_STEPS = (6.0, 4.0, 2.0, 1.0, 0.5, 0.25, 0.1, 0.05, 0.025)
 _DEFAULT_VISIBLE_LAYERS: tuple[str, ...] = ("raw_arrival", "filtered")
 _DEFAULT_STALL_THRESHOLD_MS = 300.0
 _CATCHUP_HOLD_NS = 600_000_000
 _LAYER_COLORS_LIGHT: dict[str, str] = {
-    "raw_arrival": "#2563EB",
-    "unfiltered_grid": "#D97706",
-    "filtered": "#1E6B7B",
+    "raw_arrival": "#5A65A8",
+    "unfiltered_grid": "#C96A09",
+    "filtered": "#0A8754",
 }
 _LAYER_COLORS_DARK: dict[str, str] = {
-    "raw_arrival": "#60A5FA",
-    "unfiltered_grid": "#FBBF24",
-    "filtered": "#4EB8CC",
+    "raw_arrival": "#8E9AD4",
+    "unfiltered_grid": "#F5B82E",
+    "filtered": "#2DD496",
 }
 _COMPARE_COLORS_LIGHT = (
     "#1E6B7B",
@@ -169,6 +197,39 @@ def _format_scale(value: float, unit: str) -> str:
             return f"±{value:.0f} µV"
         return f"±{value:.2g} µV"
     return f"±{value:.2f} {unit}"
+
+
+def _format_compact_mag(value: float, unit: str) -> str:
+    mag = abs(value)
+    if not math.isfinite(mag) or mag < 1e-6:
+        return "0"
+    if unit == "µV":
+        if mag >= 1000.0:
+            scaled = f"{mag / 1000.0:.1f}".rstrip("0").rstrip(".")
+            return f"{scaled}k"
+        if mag >= 10.0:
+            return f"{mag:.0f}"
+        return f"{mag:.1f}".rstrip("0").rstrip(".")
+    if mag >= 100.0:
+        return f"{mag:.0f}"
+    if mag >= 10.0:
+        return f"{mag:.1f}".rstrip("0").rstrip(".")
+    return f"{mag:.2f}".rstrip("0").rstrip(".")
+
+
+def _format_compact_lane_scale(y_low: float, y_high: float, is_sym: bool, unit: str) -> str:
+    if is_sym or abs(y_low + y_high) <= 1e-6 * max(1.0, abs(y_high)):
+        return f"±{_format_compact_mag(max(abs(y_low), abs(y_high)), unit)}"
+    if y_low <= 0.0 <= y_high:
+        return f"0~{_format_compact_mag(y_high, unit)}"
+    mid = 0.5 * (y_low + y_high)
+    half = 0.5 * (y_high - y_low)
+    sign = "-" if mid < 0.0 else ""
+    return f"{sign}{_format_compact_mag(mid, unit)}±{_format_compact_mag(half, unit)}"
+
+
+def _time_axis_tick_count(plot_w: float) -> int:
+    return 4 if plot_w >= 260 else 2
 
 
 @lru_cache(maxsize=128)
@@ -278,10 +339,13 @@ class EmgWaveformMonitor(QWidget):
         self._last_reported_preproc_disabled: bool = False
         self._view_seconds: float | None = None
         self._fixed_scale: float | None = None
+        self._saved_fixed_scale_by_unit: dict[str, float | None] = {"µV": None, "无量纲": None}
+        self._scale_combo_unit: str = ""
         self._focused_channel: int | None = None
         self._visible_channels: tuple[int, ...] | None = None
         self._compare_layout: str = "stacked"
         self._per_channel_scale: bool = False
+        self._show_per_channel_scale_control: bool = True
         self._hovered_channel: int | None = None
         self._signal_normalized = False
         self._rectify_mode = "none"
@@ -298,6 +362,10 @@ class EmgWaveformMonitor(QWidget):
         self._last_scale_value = 0.0
         self._last_y_bounds: dict[int, tuple[float, float]] = {}
         self._last_bounds_symmetric: bool = True
+        self._last_secondary_scale_value = 0.0
+        self._last_secondary_y_bounds: dict[int, tuple[float, float]] = {}
+        self._last_secondary_bounds_symmetric: bool = True
+        self._channel_anomalies: dict[int, dict[str, str]] = {}
         self._scrub_active = False
         self._pan_offset_samples = 0
         self._scrub_window_samples: int | None = None
@@ -382,26 +450,13 @@ class EmgWaveformMonitor(QWidget):
         )
         self.scale_combo.setMinimumContentsLength(6)
         self.scale_combo.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
-        for label, value in (
-            ("自动幅度", None),
-            ("±10 µV", 10.0),
-            ("±25 µV", 25.0),
-            ("±50 µV", 50.0),
-            ("±100 µV", 100.0),
-            ("±250 µV", 250.0),
-            ("±500 µV", 500.0),
-            ("±1000 µV", 1000.0),
-            ("±2000 µV", 2000.0),
-            ("±0.25 (归一化)", 0.25),
-            ("±0.5 (归一化)", 0.5),
-            ("±1.0 (归一化)", 1.0),
-            ("±2.0 (归一化)", 2.0),
-            ("±4.0 (归一化)", 4.0),
-            ("±8.0 (归一化)", 8.0),
-            ("±16.0 (归一化)", 16.0),
-        ):
-            self.scale_combo.addItem(label, userData=value)
         self.scale_combo.currentIndexChanged.connect(self._scale_changed)
+
+        self.per_channel_scale_button = QPushButton("各道独立", self)
+        self.per_channel_scale_button.setProperty("role", "compactGhost")
+        self.per_channel_scale_button.setCheckable(True)
+        self.per_channel_scale_button.setAccessibleName("各通道独立幅度刻度")
+        self.per_channel_scale_button.toggled.connect(self.set_per_channel_scale)
 
         self.zoom_out_button = QPushButton("－", self)
         self.zoom_out_button.setProperty("role", "compactGhost")
@@ -568,6 +623,9 @@ class EmgWaveformMonitor(QWidget):
         self._meta_timer.setSingleShot(True)
         self._meta_timer.setInterval(80)
         self._meta_timer.timeout.connect(self._refresh_meta_if_needed)
+        self.add_toolbar_widget(self.per_channel_scale_button)
+        self._sync_scale_combo_unit(preserve_scale=False)
+        self._refresh_per_channel_scale_button()
         self._update_combo_min_widths()
         self._refresh_processing_label()
         self._attach_history()
@@ -581,7 +639,22 @@ class EmgWaveformMonitor(QWidget):
         """Mount an extension instrument control (e.g., per-channel scale / freeze) on Row 2."""
         widget.setParent(self._extension_group)
         self._extension_layout.addWidget(widget)
-        self._extension_group.show()
+        self._sync_extension_group_visibility()
+        self._instrument_layout.invalidate()
+
+    def _sync_extension_group_visibility(self) -> None:
+        any_visible = any(
+            self._extension_layout.itemAt(i).widget() is not None
+            and not self._extension_layout.itemAt(i).widget().isHidden()
+            for i in range(self._extension_layout.count())
+        )
+        self._extension_group.setVisible(any_visible)
+
+    def set_per_channel_scale_control_visible(self, visible: bool) -> None:
+        """Show or hide the embedded Row-2 per-channel button (e.g. zoom dialog has its own)."""
+        self._show_per_channel_scale_control = bool(visible)
+        self.per_channel_scale_button.setVisible(self._show_per_channel_scale_control)
+        self._sync_extension_group_visibility()
         self._instrument_layout.invalidate()
 
     def _combo_chrome_width(self, combo: QComboBox) -> int:
@@ -622,11 +695,13 @@ class EmgWaveformMonitor(QWidget):
             changed = True
 
         scale_fm = self.scale_combo.fontMetrics()
+        item_widths = [
+            scale_fm.horizontalAdvance(self.scale_combo.itemText(i))
+            for i in range(self.scale_combo.count())
+        ]
         cur_scale_w = scale_fm.horizontalAdvance(self.scale_combo.currentText() or "自动幅度")
         base_scale_w = max(
-            scale_fm.horizontalAdvance("自动幅度"),
-            scale_fm.horizontalAdvance("±2000 µV"),
-            cur_scale_w,
+            [scale_fm.horizontalAdvance("自动幅度"), cur_scale_w, *item_widths]
         )
         scale_min = base_scale_w + self._combo_chrome_width(self.scale_combo) + 6
         if self.scale_combo.minimumWidth() != scale_min:
@@ -656,13 +731,7 @@ class EmgWaveformMonitor(QWidget):
             return True
         if "filtered" in self._visible_layers and self.is_preprocessing_disabled:
             return True
-        normalized = self._signal_normalized or self.model.output_unit == "dimensionless"
-        return bool(
-            len(self._visible_layers) > 1
-            and "filtered" in self._visible_layers
-            and not self.is_preprocessing_disabled
-            and normalized
-        )
+        return self.is_mixed_units
 
     def _update_responsive_toolbar(self) -> None:
         width = self.width()
@@ -815,13 +884,85 @@ class EmgWaveformMonitor(QWidget):
     def pan_offset_samples(self) -> int:
         return self._clamped_pan_offset()
 
+    def _is_filtered_normalized(self) -> bool:
+        return bool(
+            (self._signal_normalized or self.model.output_unit == "dimensionless")
+            and not self.is_preprocessing_disabled
+        )
+
+    def _is_secondary_layer(self, layer: str) -> bool:
+        return self.is_mixed_units and layer == "filtered"
+
+    @property
+    def is_mixed_units(self) -> bool:
+        if not self._is_filtered_normalized():
+            return False
+        eff = self._effective_layers()
+        return "filtered" in eff and any(
+            layer in ("raw_arrival", "unfiltered_grid") for layer in eff
+        )
+
+    @property
+    def primary_unit(self) -> str:
+        eff = self._effective_layers()
+        if eff == ("filtered",) and self._is_filtered_normalized():
+            return "无量纲"
+        return "µV"
+
+    @property
+    def secondary_unit(self) -> str | None:
+        return "无量纲" if self.is_mixed_units else None
+
     @property
     def current_unit(self) -> str:
-        eff = self._effective_layers()
-        normalized = self._signal_normalized or self.model.output_unit == "dimensionless"
-        if eff == ("filtered",) and not self.is_preprocessing_disabled and normalized:
-            return "归一化"
-        return "µV"
+        if self.is_mixed_units:
+            return "µV / 无量纲"
+        return self.primary_unit
+
+    def _sync_scale_combo_unit(self, *, preserve_scale: bool = True) -> None:
+        target_unit = self.primary_unit
+        if target_unit == self._scale_combo_unit:
+            return
+        if preserve_scale and self._scale_combo_unit:
+            self._saved_fixed_scale_by_unit[self._scale_combo_unit] = self._fixed_scale
+            restored = self._saved_fixed_scale_by_unit.get(target_unit)
+            self._fixed_scale = restored
+            self.auto_scale_button.setEnabled(self._fixed_scale is not None)
+            if self._fixed_scale is not None and self._per_channel_scale:
+                self._per_channel_scale = False
+                self.per_channel_scale_changed.emit(False)
+        items = _NORM_SCALE_ITEMS if target_unit == "无量纲" else _UV_SCALE_ITEMS
+        with QSignalBlocker(self.scale_combo):
+            self.scale_combo.clear()
+            for label, value in items:
+                self.scale_combo.addItem(label, userData=value)
+            if self._fixed_scale is None:
+                self.scale_combo.setCurrentIndex(0)
+            else:
+                idx = self.scale_combo.findData(self._fixed_scale)
+                self.scale_combo.setCurrentIndex(idx if idx >= 0 else 0)
+        self._scale_combo_unit = target_unit
+        self._update_combo_min_widths()
+        self._refresh_per_channel_scale_button()
+
+    def _refresh_per_channel_scale_button(self) -> None:
+        channels = self._channels_to_draw()
+        multi_stacked = len(channels) > 1 and self._compare_layout == "stacked"
+        self.per_channel_scale_button.setEnabled(multi_stacked)
+        effective_checked = bool(
+            self._per_channel_scale and multi_stacked and self._fixed_scale is None
+        )
+        with QSignalBlocker(self.per_channel_scale_button):
+            self.per_channel_scale_button.setChecked(effective_checked)
+        if not multi_stacked:
+            tip = "仅 16 通道总览或多道分行对比可用（单通道或同轴叠加不适用）"
+        elif self._fixed_scale is not None:
+            tip = "当前为固定幅度（同刻度）；点击恢复自动幅度并启用各道独立刻度"
+        elif effective_checked:
+            tip = "已启用各道独立刻度（各通道按自身有效波幅自适应居中）；点击切回同刻度"
+        else:
+            tip = "当前为同刻度（便于跨通道比较强弱）；点击切为各道独立，防止单道大偏置压平其余通道"
+        self.per_channel_scale_button.setToolTip(tip)
 
     def _layer_color(self, layer: str) -> QColor:
         palette = _LAYER_COLORS_DARK if self._theme == "dark" else _LAYER_COLORS_LIGHT
@@ -894,6 +1035,8 @@ class EmgWaveformMonitor(QWidget):
             with QSignalBlocker(self.mode_combo):
                 self.mode_combo.setCurrentIndex(combo_idx)
         self._last_y_bounds.clear()
+        self._last_secondary_y_bounds.clear()
+        self._sync_scale_combo_unit()
         if self.sample_count > 0:
             self.display_y_bounds()
         self._refresh_processing_label()
@@ -920,6 +1063,8 @@ class EmgWaveformMonitor(QWidget):
             return
         self._preprocessing_enabled = new_val
         self._last_y_bounds.clear()
+        self._last_secondary_y_bounds.clear()
+        self._sync_scale_combo_unit()
         self._refresh_processing_label()
         self._refresh_meta_labels()
         self._request_repaint()
@@ -973,6 +1118,8 @@ class EmgWaveformMonitor(QWidget):
         if normalized != self._signal_normalized:
             self._signal_normalized = normalized
             self._last_y_bounds.clear()
+            self._last_secondary_y_bounds.clear()
+            self._sync_scale_combo_unit()
             self._request_repaint()
             self._refresh_meta_labels()
             self._refresh_processing_label()
@@ -983,6 +1130,7 @@ class EmgWaveformMonitor(QWidget):
             return
         self._rectify_mode = mode
         self._last_y_bounds.clear()
+        self._last_secondary_y_bounds.clear()
         self._refresh_processing_label()
         self._refresh_meta_labels()
         self._request_repaint()
@@ -1018,7 +1166,9 @@ class EmgWaveformMonitor(QWidget):
         self.filtered_layer_check.setToolTip(filt_tip)
         if "filtered" in self._visible_layers:
             parts.append(filt_tip)
-        if not parts:
+        if self.is_mixed_units:
+            text = "双纵轴独立刻度：左轴 原始信号（µV） · 右轴 滤波输出（无量纲），各按独立量程显示"
+        elif not parts:
             text = NO_LAYERS
         else:
             text = " · ".join(parts)
@@ -1249,14 +1399,14 @@ class EmgWaveformMonitor(QWidget):
             self.scrub_state_changed.emit(False)
 
     def _scale_steps(self) -> tuple[float, ...]:
-        return _NORM_SCALE_STEPS if self.current_unit == "归一化" else _UV_SCALE_STEPS
+        return _NORM_SCALE_STEPS if self.primary_unit == "无量纲" else _UV_SCALE_STEPS
 
     def _effective_scale(self) -> float:
         if self._fixed_scale is not None:
             return self._fixed_scale
         if self._last_scale_value > 0:
             return self._last_scale_value
-        return 1.0 if self.current_unit == "归一化" else 250.0
+        return 1.0 if self.primary_unit == "无量纲" else 250.0
 
     def zoom_scale_in(self) -> float:
         """Halve/tighten amplitude range (magnify signal peaks)."""
@@ -1309,6 +1459,8 @@ class EmgWaveformMonitor(QWidget):
             with QSignalBlocker(self.mode_combo):
                 self.mode_combo.setCurrentIndex(index)
         self._last_y_bounds.clear()
+        self._last_secondary_y_bounds.clear()
+        self._sync_scale_combo_unit()
         if self.sample_count > 0:
             self.display_y_bounds()
         self._refresh_processing_label()
@@ -1340,6 +1492,11 @@ class EmgWaveformMonitor(QWidget):
 
     def set_fixed_scale(self, scale: float | None) -> None:
         self._fixed_scale = None if scale is None else max(1e-6, float(scale))
+        self._saved_fixed_scale_by_unit[self.primary_unit] = self._fixed_scale
+        per_ch_cleared = False
+        if self._fixed_scale is not None and self._per_channel_scale:
+            self._per_channel_scale = False
+            per_ch_cleared = True
         self.auto_scale_button.setEnabled(self._fixed_scale is not None)
         with QSignalBlocker(self.scale_combo):
             if self._fixed_scale is None:
@@ -1349,7 +1506,10 @@ class EmgWaveformMonitor(QWidget):
                 if idx >= 0:
                     self.scale_combo.setCurrentIndex(idx)
         self._update_combo_min_widths()
+        self._refresh_per_channel_scale_button()
         self._refresh_meta_labels()
+        if per_ch_cleared:
+            self.per_channel_scale_changed.emit(False)
         self._request_repaint()
 
     def set_focused_channel(self, channel: int | None) -> None:
@@ -1367,6 +1527,7 @@ class EmgWaveformMonitor(QWidget):
         self.prev_channel_button.setVisible(focused)
         self.next_channel_button.setVisible(focused)
         self.all_channels_button.setVisible(focused)
+        self._refresh_per_channel_scale_button()
         self._refresh_hint_visibility()
         self._refresh_meta_labels()
         self.channel_focus_changed.emit(channel)
@@ -1392,6 +1553,7 @@ class EmgWaveformMonitor(QWidget):
             self.next_channel_button.setVisible(False)
             self.all_channels_button.setVisible(False)
             self.channel_focus_changed.emit(None)
+        self._refresh_per_channel_scale_button()
         self._refresh_hint_visibility()
         self._refresh_meta_labels()
         self.visible_channels_changed.emit(self._visible_channels)
@@ -1403,17 +1565,30 @@ class EmgWaveformMonitor(QWidget):
             raise ValueError("compare_layout must be 'stacked' or 'overlay'")
         if layout != self._compare_layout:
             self._compare_layout = layout
+            self._refresh_per_channel_scale_button()
             self._refresh_meta_labels()
             self.compare_layout_changed.emit(layout)
             self._request_repaint()
 
     def set_per_channel_scale(self, enabled: bool) -> None:
-        """Toggle independent per-lane vertical scaling in stacked comparison mode."""
+        """Toggle independent per-lane vertical scaling in 16-ch overview & stacked compare."""
         enabled = bool(enabled)
-        if enabled != self._per_channel_scale:
+        cleared_fixed = False
+        if enabled and self._fixed_scale is not None:
+            self._fixed_scale = None
+            self._saved_fixed_scale_by_unit[self.primary_unit] = None
+            self.auto_scale_button.setEnabled(False)
+            with QSignalBlocker(self.scale_combo):
+                self.scale_combo.setCurrentIndex(0)
+            self._update_combo_min_widths()
+            cleared_fixed = True
+        if enabled != self._per_channel_scale or cleared_fixed:
+            changed = enabled != self._per_channel_scale
             self._per_channel_scale = enabled
+            self._refresh_per_channel_scale_button()
             self._refresh_meta_labels()
-            self.per_channel_scale_changed.emit(enabled)
+            if changed:
+                self.per_channel_scale_changed.emit(enabled)
             self._request_repaint()
 
     def _channels_to_draw(self) -> list[int]:
@@ -1512,6 +1687,11 @@ class EmgWaveformMonitor(QWidget):
         self._last_scale_value = 0.0
         self._last_y_bounds.clear()
         self._last_bounds_symmetric = True
+        self._last_secondary_scale_value = 0.0
+        self._last_secondary_y_bounds.clear()
+        self._last_secondary_bounds_symmetric = True
+        self._channel_anomalies.clear()
+        self._sync_scale_combo_unit()
         self._refresh_processing_label()
         self._meta_dirty = True
         self._request_repaint()
@@ -1533,6 +1713,10 @@ class EmgWaveformMonitor(QWidget):
         disabled_now = self.is_preprocessing_disabled
         if disabled_now != self._last_reported_preproc_disabled:
             self._last_reported_preproc_disabled = disabled_now
+            self._sync_scale_combo_unit()
+            self._refresh_processing_label()
+        elif self.primary_unit != self._scale_combo_unit:
+            self._sync_scale_combo_unit()
             self._refresh_processing_label()
         self._meta_dirty = True
         self._request_repaint()
@@ -1553,11 +1737,16 @@ class EmgWaveformMonitor(QWidget):
         self._last_scale_value = 0.0
         self._last_y_bounds.clear()
         self._last_bounds_symmetric = True
+        self._last_secondary_scale_value = 0.0
+        self._last_secondary_y_bounds.clear()
+        self._last_secondary_bounds_symmetric = True
+        self._channel_anomalies.clear()
         was_scrubbing = self._scrub_active
         self._scrub_active = False
         self._pan_offset_samples = 0
         self._scrub_window_samples = None
         self._scrub_cursor_frac = None
+        self._sync_scale_combo_unit()
         self._refresh_processing_label()
         self._request_repaint()
         self._refresh_meta_labels()
@@ -1620,34 +1809,83 @@ class EmgWaveformMonitor(QWidget):
                     f"{state} · {dur_text} · {total_samples:,} 样本{status_suffix}"
                 )
         channels = self._channels_to_draw()
+        per_ch_active = (
+            len(channels) > 1
+            and self._compare_layout == "stacked"
+            and self._per_channel_scale
+            and self._fixed_scale is None
+        )
         if self._focused_channel is not None:
             view_tag = f"CH{self._focused_channel + 1:02d} · "
         elif self._visible_channels:
             mode_txt = "同轴" if self._compare_layout == "overlay" else (
-                "分行·独立刻度" if self._per_channel_scale else "分行·同刻度"
+                "分行·独立刻度" if per_ch_active else "分行·同刻度"
             )
             view_tag = f"对比 {len(channels)} 道 ({mode_txt}) · "
         else:
             view_tag = f"{self.channels} 通道 · "
-        if self._fixed_scale is not None:
+        p_unit = self.primary_unit
+        if self.is_mixed_units:
+            if self._fixed_scale is not None:
+                p_txt = f"原始 固定 {_format_scale(self._fixed_scale, p_unit)}"
+            elif per_ch_active:
+                p_txt = f"原始 各道独立 ({p_unit})"
+            elif (
+                len(channels) == 1
+                and channels[0] in self._last_y_bounds
+                and not self._last_bounds_symmetric
+            ):
+                y_low, y_high = self._last_y_bounds[channels[0]]
+                p_txt = (
+                    f"原始 {_format_axis_value(y_low, p_unit)}~"
+                    f"{_format_axis_value(y_high, p_unit)} {p_unit}"
+                )
+            elif self._last_scale_value > 0:
+                p_txt = f"原始 {_format_scale(self._last_scale_value, p_unit)}"
+            else:
+                p_txt = f"原始 自动 ({p_unit})"
+            s_unit = "无量纲"
+            if (
+                len(channels) == 1
+                and channels[0] in self._last_secondary_y_bounds
+                and not self._last_secondary_bounds_symmetric
+            ):
+                s_lo, s_hi = self._last_secondary_y_bounds[channels[0]]
+                s_txt = (
+                    f"滤波 {_format_axis_value(s_lo, s_unit)}~"
+                    f"{_format_axis_value(s_hi, s_unit)} {s_unit}"
+                )
+            elif per_ch_active:
+                s_txt = f"滤波 各道独立 ({s_unit})"
+            elif self._last_secondary_scale_value > 0:
+                s_txt = f"滤波 {_format_scale(self._last_secondary_scale_value, s_unit)}"
+            else:
+                s_txt = f"滤波 自动 ({s_unit})"
+            self.scale_label.setText(f"{view_tag}{p_txt} · {s_txt}")
+        elif self._fixed_scale is not None:
             self.scale_label.setText(
-                f"{view_tag}固定 {_format_scale(self._fixed_scale, self.current_unit)}"
+                f"{view_tag}固定 {_format_scale(self._fixed_scale, p_unit)}"
             )
+        elif per_ch_active:
+            if self._visible_channels:
+                self.scale_label.setText(f"{view_tag}{p_unit}")
+            else:
+                self.scale_label.setText(f"{view_tag}各道独立 · {p_unit}")
         elif (
             len(channels) == 1
             and channels[0] in self._last_y_bounds
             and not self._last_bounds_symmetric
         ):
             y_low, y_high = self._last_y_bounds[channels[0]]
-            lo_txt = _format_axis_value(y_low, self.current_unit)
-            hi_txt = _format_axis_value(y_high, self.current_unit)
-            self.scale_label.setText(f"{view_tag}自动 {lo_txt}~{hi_txt} {self.current_unit}")
+            lo_txt = _format_axis_value(y_low, p_unit)
+            hi_txt = _format_axis_value(y_high, p_unit)
+            self.scale_label.setText(f"{view_tag}自动 {lo_txt}~{hi_txt} {p_unit}")
         elif self._last_scale_value > 0:
             self.scale_label.setText(
-                f"{view_tag}自动 {_format_scale(self._last_scale_value, self.current_unit)}"
+                f"{view_tag}自动 {_format_scale(self._last_scale_value, p_unit)}"
             )
         else:
-            self.scale_label.setText(f"{view_tag}自动 · {self.current_unit}")
+            self.scale_label.setText(f"{view_tag}自动 · {p_unit}")
         if self.header_title_label is not None:
             self.header_title_label.setToolTip(
                 f"{self.scale_label.text()} · {self.sample_label.text()}"
@@ -1676,9 +1914,26 @@ class EmgWaveformMonitor(QWidget):
         start = max(0, end - keep)
         return ordered[start:end]
 
+    def _uses_right_y_axis(self, width: int, height: int) -> bool:
+        if not self.is_mixed_units or width < 260:
+            return False
+        channels = self._channels_to_draw()
+        if len(channels) == 1 or self._compare_layout == "overlay":
+            return True
+        if self._visible_channels is not None:
+            plot_h = float(max(32, height - _TOP_PAD_PX - _BOTTOM_AXIS_PX))
+            inner_h = max(24.0, plot_h - 6.0)
+            return self._channel_row_height(inner_h, len(channels)) >= 56.0
+        return False
+
     def _plot_geometry(self, width: int, height: int) -> tuple[float, float, float, float]:
         plot_x0 = float(min(_LEFT_GUTTER_PX, max(54, width // 5)))
-        plot_w = float(max(20, width - plot_x0 - _RIGHT_PAD_PX))
+        right_pad = (
+            float(min(52, max(40, width // 11)))
+            if self._uses_right_y_axis(width, height)
+            else float(_RIGHT_PAD_PX)
+        )
+        plot_w = float(max(20, width - plot_x0 - right_pad))
         plot_y0 = float(_TOP_PAD_PX)
         plot_h = float(max(32, height - _TOP_PAD_PX - _BOTTOM_AXIS_PX))
         return plot_x0, plot_y0, plot_w, plot_h
@@ -1693,11 +1948,13 @@ class EmgWaveformMonitor(QWidget):
         maxima_slice: np.ndarray,
         *,
         allow_auto_center: bool,
+        use_fixed_scale: bool = True,
     ) -> tuple[float, float, float, bool]:
+        fixed_scale = self._fixed_scale if use_fixed_scale else None
         finite_min = minima_slice[np.isfinite(minima_slice)]
         finite_max = maxima_slice[np.isfinite(maxima_slice)]
         if not finite_min.size or not finite_max.size:
-            scale = self._fixed_scale if self._fixed_scale is not None else 1.0
+            scale = fixed_scale if fixed_scale is not None else 1.0
             return (-scale, scale, 0.0, True)
         v_min = float(np.min(finite_min))
         v_max = float(np.max(finite_max))
@@ -1710,8 +1967,8 @@ class EmgWaveformMonitor(QWidget):
         )
         if not allow_auto_center or is_zero_centered:
             max_abs = (
-                self._fixed_scale
-                if self._fixed_scale is not None
+                fixed_scale
+                if fixed_scale is not None
                 else _nice_scale(abs_peak)
             )
             return (-max_abs, max_abs, 0.0, True)
@@ -1719,8 +1976,8 @@ class EmgWaveformMonitor(QWidget):
         # For unipolar / low-offset signals (e.g. RMS & full_wave), keep an explicit zero axis
         # near the bottom (~12% headroom below 0) while letting peaks span upward cleanly.
         if v_min >= -1e-9 and v_min <= 1.5 * max(v_span, 1e-6):
-            if self._fixed_scale is not None:
-                scale = float(self._fixed_scale)
+            if fixed_scale is not None:
+                scale = float(fixed_scale)
                 y_high = max(1e-6, round(scale * 1.85, 6))
                 y_low = -max(1e-6, round(scale * 0.15, 6))
             else:
@@ -1729,8 +1986,8 @@ class EmgWaveformMonitor(QWidget):
             return (y_low, y_high, 0.5 * (y_low + y_high), False)
 
         # Pure high DC-offset signals center vertically around their midpoint.
-        if self._fixed_scale is not None:
-            half_span = float(self._fixed_scale)
+        if fixed_scale is not None:
+            half_span = float(fixed_scale)
         else:
             effective_half = (
                 max(1e-6, v_half * 1.15)
@@ -1743,7 +2000,12 @@ class EmgWaveformMonitor(QWidget):
         return (y_low, y_high, 0.5 * (y_low + y_high), False)
 
     def _compute_layout_bounds(
-        self, minima: np.ndarray, maxima: np.ndarray, channels_to_draw: list[int]
+        self,
+        minima: np.ndarray,
+        maxima: np.ndarray,
+        channels_to_draw: list[int],
+        *,
+        use_fixed_scale: bool = True,
     ) -> tuple[dict[int, tuple[float, float, float, bool]], float]:
         row_count = len(channels_to_draw)
         allow_center = (
@@ -1751,9 +2013,20 @@ class EmgWaveformMonitor(QWidget):
             or self._visible_channels is not None
             or self._compare_layout == "overlay"
         )
-        if row_count > 1 and self._compare_layout == "stacked" and self._per_channel_scale:
+        per_ch_active = (
+            row_count > 1
+            and self._compare_layout == "stacked"
+            and self._per_channel_scale
+            and not (use_fixed_scale and self._fixed_scale is not None)
+        )
+        if per_ch_active:
             bounds = {
-                ch: self._channel_y_bounds(minima[:, ch], maxima[:, ch], allow_auto_center=True)
+                ch: self._channel_y_bounds(
+                    minima[:, ch],
+                    maxima[:, ch],
+                    allow_auto_center=True,
+                    use_fixed_scale=False,
+                )
                 for ch in channels_to_draw
             }
             rep_scale = max(
@@ -1764,6 +2037,7 @@ class EmgWaveformMonitor(QWidget):
             minima[:, channels_to_draw],
             maxima[:, channels_to_draw],
             allow_auto_center=allow_center,
+            use_fixed_scale=use_fixed_scale,
         )
         rep_scale = 0.5 * (shared[1] - shared[0]) if not shared[3] else shared[1]
         return {ch: shared for ch in channels_to_draw}, rep_scale
@@ -1810,10 +2084,16 @@ class EmgWaveformMonitor(QWidget):
         self,
         envelopes: dict[str, TimeAxisLayerEnvelope],
         channels_to_draw: list[int],
+        *,
+        unit_group: str | None = None,
     ) -> tuple[np.ndarray, np.ndarray]:
         mins: list[np.ndarray] = []
         maxs: list[np.ndarray] = []
-        for env in envelopes.values():
+        for layer, env in envelopes.items():
+            if unit_group == "secondary" and not self._is_secondary_layer(layer):
+                continue
+            if unit_group == "primary" and self._is_secondary_layer(layer):
+                continue
             if env.minima.size:
                 mins.append(env.minima)
                 maxs.append(env.maxima)
@@ -1824,11 +2104,166 @@ class EmgWaveformMonitor(QWidget):
             return mins[0], maxs[0]
         return np.vstack(mins), np.vstack(maxs)
 
-    def display_y_bounds(self, channel: int | None = None) -> tuple[float, float]:
-        """Return currently active vertical bounds `(y_low, y_high)` for a channel."""
+    def _compute_dual_layout_bounds(
+        self,
+        envelopes: dict[str, TimeAxisLayerEnvelope],
+        channels_to_draw: list[int],
+    ) -> tuple[
+        dict[int, tuple[float, float, float, bool]],
+        float,
+        dict[int, tuple[float, float, float, bool]],
+        float,
+        bool,
+    ]:
+        if not self.is_mixed_units:
+            minima, maxima = self._combine_layer_extrema(envelopes, channels_to_draw)
+            finite = bool(minima.size and (np.isfinite(minima).any() or np.isfinite(maxima).any()))
+            if not finite:
+                return {}, 0.0, {}, 0.0, False
+            bounds, scale = self._compute_layout_bounds(minima, maxima, channels_to_draw)
+            return bounds, scale, {}, 0.0, True
+
+        p_min, p_max = self._combine_layer_extrema(
+            envelopes, channels_to_draw, unit_group="primary",
+        )
+        s_min, s_max = self._combine_layer_extrema(
+            envelopes, channels_to_draw, unit_group="secondary",
+        )
+        p_finite = bool(p_min.size and (np.isfinite(p_min).any() or np.isfinite(p_max).any()))
+        s_finite = bool(s_min.size and (np.isfinite(s_min).any() or np.isfinite(s_max).any()))
+        if not (p_finite or s_finite):
+            return {}, 0.0, {}, 0.0, False
+        if p_finite:
+            p_bounds, p_scale = self._compute_layout_bounds(
+                p_min, p_max, channels_to_draw, use_fixed_scale=True,
+            )
+        else:
+            fallback = self._fixed_scale if self._fixed_scale is not None else 250.0
+            p_bounds = {ch: (-fallback, fallback, 0.0, True) for ch in channels_to_draw}
+            p_scale = fallback
+        if s_finite:
+            s_bounds, s_scale = self._compute_layout_bounds(
+                s_min, s_max, channels_to_draw, use_fixed_scale=False,
+            )
+        else:
+            s_bounds = {ch: (-1.0, 1.0, 0.0, True) for ch in channels_to_draw}
+            s_scale = 1.0
+        return p_bounds, p_scale, s_bounds, s_scale, True
+
+    def _detect_channel_anomalies(
+        self,
+        envelopes: dict[str, TimeAxisLayerEnvelope],
+        channels_to_draw: list[int],
+    ) -> dict[int, dict[str, str]]:
+        """Detect per-channel ADC rail saturation and dominant-amplitude suppression in viewport."""
+        if not envelopes or not channels_to_draw:
+            return {}
+        uv_layers: list[TimeAxisLayerEnvelope] = []
+        for name in ("raw_arrival", "unfiltered_grid", "filtered"):
+            env = envelopes.get(name)
+            if env is None or not env.minima.size:
+                continue
+            if name == "filtered" and self._is_filtered_normalized():
+                continue
+            uv_layers.append(env)
+        is_uv = bool(uv_layers)
+        if uv_layers:
+            minima = (
+                uv_layers[0].minima
+                if len(uv_layers) == 1
+                else np.vstack([e.minima for e in uv_layers])
+            )
+            maxima = (
+                uv_layers[0].maxima
+                if len(uv_layers) == 1
+                else np.vstack([e.maxima for e in uv_layers])
+            )
+        else:
+            minima, maxima = self._combine_layer_extrema(envelopes, channels_to_draw)
+        if not minima.size:
+            return {}
+
+        anomalies: dict[int, dict[str, str]] = {}
+        abs_peaks: dict[int, float] = {}
+        for ch in channels_to_draw:
+            col_min = minima[:, ch]
+            col_max = maxima[:, ch]
+            f_min = col_min[np.isfinite(col_min)]
+            f_max = col_max[np.isfinite(col_max)]
+            if not f_min.size or not f_max.size:
+                continue
+            lo = float(np.min(f_min))
+            hi = float(np.max(f_max))
+            peak = max(abs(lo), abs(hi))
+            abs_peaks[ch] = peak
+            if is_uv:
+                mid_code = BleConstants.EMG_RAW_MIDPOINT
+                code_lo = int(np.clip(np.rint(lo / RHS2116_LSB_UV + mid_code), 0, 65535))
+                code_hi = int(np.clip(np.rint(hi / RHS2116_LSB_UV + mid_code), 0, 65535))
+                if code_lo <= 0 or code_hi >= 65535:
+                    anomalies[ch] = {
+                        "kind": "rail",
+                        "severity": "danger",
+                        "peak_text": f"{peak:.0f} µV",
+                        "detail": (
+                            f"CH{ch + 1:02d}：ADC 触端饱和（峰值 {peak:.0f} µV），"
+                            "请检查电极接触与佩戴压力"
+                        ),
+                    }
+
+        if len(channels_to_draw) >= 3 and len(abs_peaks) >= 3:
+            unit = "µV" if is_uv else "无量纲"
+            min_floor = 10.0 if is_uv else 0.2
+            abs_threshold = 250.0 if is_uv else 2.0
+            for ch in channels_to_draw:
+                if ch in anomalies or ch not in abs_peaks:
+                    continue
+                others = [abs_peaks[k] for k in channels_to_draw if k != ch and k in abs_peaks]
+                if len(others) < 2:
+                    continue
+                med = float(np.median(others))
+                peak = abs_peaks[ch]
+                if peak > 5.0 * max(med, min_floor) and peak >= abs_threshold:
+                    ratio = peak / max(med, 1e-6)
+                    peak_str = f"{peak:.0f} {unit}" if is_uv else f"{peak:.2f} {unit}"
+                    anomalies[ch] = {
+                        "kind": "outlier",
+                        "severity": "warning",
+                        "peak_text": peak_str,
+                        "detail": (
+                            f"CH{ch + 1:02d}：幅值异常偏高（{peak_str}，约为其余通道中位数的 "
+                            f"{ratio:.1f}×），同刻度下会压平其余通道；可启用“各道独立”排查"
+                        ),
+                    }
+        return anomalies
+
+    def channel_anomalies(self) -> dict[int, dict[str, str]]:
+        """Return viewport-detected channel anomaly map `{ch: {kind, severity, detail}}`."""
+        if not self._channel_anomalies and self.sample_count > 0:
+            self.display_y_bounds()
+        return {ch: dict(info) for ch, info in self._channel_anomalies.items()}
+
+    def secondary_y_bounds(self, channel: int | None = None) -> tuple[float, float] | None:
+        """Return secondary (dimensionless filtered) bounds in mixed-unit mode, else None."""
+        if not self.is_mixed_units:
+            return None
+        channels_to_draw = self._channels_to_draw()
+        ch = channels_to_draw[0] if channel is None else int(channel)
+        if not self._last_secondary_y_bounds and self.sample_count > 0:
+            self.display_y_bounds(ch)
+        if ch in self._last_secondary_y_bounds:
+            return self._last_secondary_y_bounds[ch]
+        return (-1.0, 1.0)
+
+    def display_y_bounds(
+        self, channel: int | None = None, *, layer: str | None = None,
+    ) -> tuple[float, float]:
+        """Return currently active vertical bounds `(y_low, y_high)` for a channel/layer."""
         channels_to_draw = self._channels_to_draw()
         ch = channels_to_draw[0] if channel is None else int(channel)
         if not self.sample_count:
+            if layer is not None and self._is_secondary_layer(layer):
+                return (-1.0, 1.0)
             scale = self._fixed_scale if self._fixed_scale is not None else 1.0
             return (-scale, scale)
         _x0, _y0, plot_w, _h = self._plot_geometry(
@@ -1836,18 +2271,42 @@ class EmgWaveformMonitor(QWidget):
         )
         requested = channels_to_draw if ch in channels_to_draw else [*channels_to_draw, ch]
         envelopes = self.layer_envelopes(int(plot_w), channels=requested)
-        minima, maxima = self._combine_layer_extrema(envelopes, channels_to_draw)
-        if not minima.size or not (np.isfinite(minima).any() or np.isfinite(maxima).any()):
+        p_bounds, p_scale, s_bounds, s_scale, finite = self._compute_dual_layout_bounds(
+            envelopes, channels_to_draw,
+        )
+        self._channel_anomalies = (
+            self._detect_channel_anomalies(envelopes, channels_to_draw) if finite else {}
+        )
+        if not finite:
+            if layer is not None and self._is_secondary_layer(layer):
+                return (-1.0, 1.0)
             scale = self._fixed_scale if self._fixed_scale is not None else 1.0
             return (-scale, scale)
-        bounds_map, rep_scale = self._compute_layout_bounds(minima, maxima, channels_to_draw)
-        self._last_y_bounds = {k: (v[0], v[1]) for k, v in bounds_map.items()}
-        self._last_bounds_symmetric = all(v[3] for v in bounds_map.values())
-        self._last_scale_value = rep_scale
-        if ch in bounds_map:
-            lo, hi, _mid, _sym = bounds_map[ch]
+        self._last_y_bounds = {k: (v[0], v[1]) for k, v in p_bounds.items()}
+        self._last_bounds_symmetric = all(v[3] for v in p_bounds.values())
+        self._last_scale_value = p_scale
+        self._last_secondary_y_bounds = {k: (v[0], v[1]) for k, v in s_bounds.items()}
+        self._last_secondary_bounds_symmetric = (
+            all(v[3] for v in s_bounds.values()) if s_bounds else True
+        )
+        self._last_secondary_scale_value = s_scale
+        if layer is not None and self._is_secondary_layer(layer):
+            if ch in s_bounds:
+                return (s_bounds[ch][0], s_bounds[ch][1])
+            s_min, s_max = self._combine_layer_extrema(
+                envelopes, requested, unit_group="secondary",
+            )
+            single = self._channel_y_bounds(
+                s_min[:, ch], s_max[:, ch], allow_auto_center=True, use_fixed_scale=False,
+            )
+            return (single[0], single[1])
+        if ch in p_bounds:
+            lo, hi, _mid, _sym = p_bounds[ch]
             return (lo, hi)
-        single = self._channel_y_bounds(minima[:, ch], maxima[:, ch], allow_auto_center=True)
+        p_min, p_max = self._combine_layer_extrema(
+            envelopes, requested, unit_group="primary" if self.is_mixed_units else None,
+        )
+        single = self._channel_y_bounds(p_min[:, ch], p_max[:, ch], allow_auto_center=True)
         return (single[0], single[1])
 
     def envelope(
@@ -1895,14 +2354,67 @@ class EmgWaveformMonitor(QWidget):
         plot_y0: float,
         text_color: QColor,
         muted_color: QColor,
+        *,
+        plot_w: float = 0.0,
+        canvas_width: int = 0,
+        canvas_height: int = 0,
     ) -> None:
-        unit_text = f"单位: {self.current_unit}" if plot_x0 >= 74 else self.current_unit
-        painter.setPen(text_color if self.current_unit == "µV" else muted_color)
+        header_h = max(14.0, plot_y0 - 3)
+        if not self.is_mixed_units:
+            unit = self.primary_unit
+            unit_text = f"单位: {unit}" if plot_x0 >= 74 else unit
+            painter.setPen(text_color if unit == "µV" else muted_color)
+            painter.drawText(
+                QRectF(2, 2, max(20.0, plot_x0 - 6), header_h),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                unit_text,
+            )
+            return
+
+        left_text = "左: µV" if plot_x0 >= 58 else "µV"
+        painter.setPen(self._layer_color("raw_arrival"))
         painter.drawText(
-            QRectF(2, 2, max(20.0, plot_x0 - 6), max(14.0, plot_y0 - 3)),
+            QRectF(2, 2, max(20.0, plot_x0 - 6), header_h),
             Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
-            unit_text,
+            left_text,
         )
+        right_edge = float(canvas_width - 4) if canvas_width > 0 else (plot_x0 + plot_w)
+        avail = max(40.0, right_edge - plot_x0 - 4.0)
+        filt_color = self._layer_color("filtered")
+        eff_h = canvas_height if canvas_height > 0 else max(160, self.canvas.height())
+        if self._uses_right_y_axis(canvas_width, eff_h):
+            right_label = "右: 无量纲"
+        else:
+            s_scale = self._last_secondary_scale_value
+            if s_scale > 0 and avail >= 220.0:
+                right_label = f"单位: 左 µV / 右 无量纲（滤波 {_format_scale(s_scale, '无量纲')}）"
+            else:
+                right_label = "单位: 左 µV / 右 无量纲"
+        painter.setPen(filt_color)
+        painter.drawText(
+            QRectF(plot_x0 + 4.0, 2, avail, header_h),
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            right_label,
+        )
+
+    def _draw_vertical_time_grid(
+        self,
+        painter: QPainter,
+        plot_x0: float,
+        inner_y: float,
+        plot_w: float,
+        inner_h: float,
+        grid_color: QColor,
+    ) -> None:
+        ticks = _time_axis_tick_count(plot_w)
+        v_col = QColor(grid_color)
+        v_col.setAlpha(120 if self._theme == "dark" else 115)
+        painter.setPen(_pen(v_col, 1.0, Qt.PenStyle.DotLine))
+        y_top = inner_y
+        y_bot = inner_y + inner_h
+        for i in range(1, ticks):
+            tx = plot_x0 + (i / ticks) * plot_w
+            painter.drawLine(QPointF(tx, y_top), QPointF(tx, y_bot))
 
     def _draw_guides(
         self,
@@ -1945,7 +2457,7 @@ class EmgWaveformMonitor(QWidget):
                 QPointF(plot_x0 + 2, y_zero), QPointF(plot_x0 + plot_w - 2, y_zero)
             )
         elif not is_sym and show_quarters and show_mid_badge and plot_w >= 200:
-            mid_label = f"偏置 {_format_axis_value(y_mid_val, self.current_unit)}"
+            mid_label = f"偏置 {_format_axis_value(y_mid_val, self.primary_unit)}"
             badge_rect = QRectF(plot_x0 + plot_w - 88, center - 19, 80, 16)
             badge_bg = QColor(surface_color)
             badge_bg.setAlpha(224)
@@ -2274,7 +2786,7 @@ class EmgWaveformMonitor(QWidget):
         text_color: QColor,
         muted_color: QColor,
     ) -> None:
-        unit = self.current_unit
+        unit = self.primary_unit
         tick_x0 = 42.0 if plot_x0 >= 76.0 else 3.0
         tick_w = max(20.0, plot_x0 - tick_x0 - 6.0)
         y_top_tick = center - half_height
@@ -2311,6 +2823,56 @@ class EmgWaveformMonitor(QWidget):
                 "0",
             )
 
+    def _draw_right_y_ticks(
+        self,
+        painter: QPainter,
+        right_x: float,
+        canvas_width: int,
+        top: float,
+        bottom: float,
+        center: float,
+        half_height: float,
+        y_low: float,
+        y_high: float,
+        accent_color: QColor,
+    ) -> None:
+        unit = "无量纲"
+        label_x = right_x + 6.0
+        label_w = max(18.0, float(canvas_width) - label_x - 2.0)
+        y_top_tick = center - half_height
+        y_bot_tick = center + half_height
+        y_zero: float | None = None
+        if y_low <= 0.0 <= y_high:
+            y_mid_val = 0.5 * (y_low + y_high)
+            y_half_val = max(1e-9, 0.5 * (y_high - y_low))
+            y_zero = center - ((0.0 - y_mid_val) / y_half_val) * half_height
+
+        tick_col = QColor(accent_color)
+        tick_col.setAlpha(215)
+        painter.setPen(_pen(tick_col, 1))
+        painter.drawLine(QPointF(right_x, y_top_tick), QPointF(right_x + 4.0, y_top_tick))
+        painter.drawText(
+            QRectF(label_x, max(top, y_top_tick - 8), label_w, 16),
+            Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+            _format_axis_value(y_high, unit),
+        )
+        show_bot_label = y_zero is None or abs(y_zero - y_bot_tick) >= 13.0
+        if show_bot_label:
+            painter.drawLine(QPointF(right_x, y_bot_tick), QPointF(right_x + 4.0, y_bot_tick))
+            painter.drawText(
+                QRectF(label_x, min(bottom - 16, y_bot_tick - 8), label_w, 16),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                _format_axis_value(y_low, unit),
+            )
+        if y_zero is not None and abs(y_zero - y_top_tick) >= 13.0:
+            painter.setPen(_pen(accent_color, 1))
+            painter.drawLine(QPointF(right_x, y_zero), QPointF(right_x + 4.0, y_zero))
+            painter.drawText(
+                QRectF(label_x, min(bottom - 16, y_zero - 8), label_w, 16),
+                Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter,
+                "0",
+            )
+
     def _draw_gutter_labels(
         self,
         painter: QPainter,
@@ -2332,11 +2894,25 @@ class EmgWaveformMonitor(QWidget):
         surface: QColor,
         text_color: QColor,
         muted_color: QColor,
+        *,
+        use_channel_color: bool | None = None,
+        show_lane_scale: bool = False,
+        anomaly: dict[str, str] | None = None,
+        warning_color: QColor | None = None,
+        warning_bg: QColor | None = None,
+        danger_color: QColor | None = None,
+        danger_bg: QColor | None = None,
     ) -> None:
+        color_by_channel = is_compare_multi if use_channel_color is None else use_channel_color
         show_bounds = row_count == 1 or (is_compare_multi and row_height >= 56)
+        has_lane_scale = bool(
+            show_lane_scale and not show_bounds and row_count > 1 and plot_x0 >= 76.0
+        )
         half_height = max(1.0, row_height * (0.42 if row_count == 1 else 0.39))
-        chip_w = min(38.0, max(26.0, plot_x0 - 46.0)) if (show_bounds and plot_x0 >= 76.0) else (
-            max(24.0, plot_x0 - 8.0)
+        chip_w = (
+            min(35.0 if has_lane_scale else 38.0, max(26.0, plot_x0 - 46.0))
+            if ((show_bounds or has_lane_scale) and plot_x0 >= 76.0)
+            else max(24.0, plot_x0 - 8.0)
         )
         v_pad = 1.0 if row_height < 12.0 else (2.0 if row_height < 15.0 else 3.0)
         chip_h = 22.0 if row_count == 1 else min(max(6.0, row_height - v_pad), 20.0)
@@ -2347,29 +2923,60 @@ class EmgWaveformMonitor(QWidget):
         )
         chip_rect = QRectF(3.0, chip_y, chip_w, chip_h)
         is_active = row_count == 1 or hovered
-        chip_border = (
-            trace_color if is_compare_multi else (accent_color if is_active else grid_color)
-        )
-        chip_fill = (
-            QColor(trace_color)
-            if is_compare_multi
-            else QColor(accent_soft if is_active else surface)
-        )
-        if is_compare_multi:
+        alert_fg: QColor | None = None
+        if anomaly is not None:
+            is_danger = anomaly.get("severity") == "danger"
+            alert_fg = (
+                (danger_color or accent_color)
+                if is_danger
+                else (warning_color or accent_color)
+            )
+            alert_bg = (
+                (danger_bg or accent_soft)
+                if is_danger
+                else (warning_bg or accent_soft)
+            )
+            chip_border = alert_fg
+            chip_fill = QColor(alert_bg)
+            border_w = 1.4
+            chip_pen = alert_fg
+        elif color_by_channel:
+            chip_border = trace_color
+            chip_fill = QColor(trace_color)
             chip_fill.setAlpha(32)
+            border_w = 1.0
+            chip_pen = trace_color
+        else:
+            chip_border = accent_color if is_active else grid_color
+            chip_fill = QColor(accent_soft if is_active else surface)
+            border_w = 1.0
+            chip_pen = accent_color if is_active else text_color
         radius = 3.0 if chip_h < 13.0 else 5.0
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-        painter.setPen(_pen(chip_border, 1))
+        painter.setPen(_pen(chip_border, border_w))
         painter.setBrush(chip_fill)
         painter.drawRoundedRect(chip_rect, radius, radius)
+        if alert_fg is not None:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(alert_fg)
+            if chip_w >= 54.0:
+                dot_r = min(2.6, max(1.6, chip_h * 0.22))
+                dot_center = QPointF(chip_rect.left() + 8.0, chip_rect.center().y())
+                painter.drawEllipse(dot_center, dot_r, dot_r)
+            else:
+                dot_r = min(2.1, max(1.4, chip_h * 0.18))
+                painter.drawEllipse(
+                    QPointF(chip_rect.right() - 3.6, chip_rect.top() + 3.6), dot_r, dot_r,
+                )
         painter.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         painter.setBrush(Qt.BrushStyle.NoBrush)
-        chip_pen = trace_color if is_compare_multi else (accent_color if is_active else text_color)
         painter.setPen(chip_pen)
         saved_font = painter.font()
         if row_count > 1 and row_height < 15.0:
             pt = 6 if row_height < 11.0 else (7 if row_height < 13.0 else 8)
             painter.setFont(self._renderer.text_font(pt))
+        elif has_lane_scale and chip_w <= 40.0:
+            painter.setFont(self._renderer.text_font(8, hovered or alert_fg is not None))
         painter.drawText(chip_rect, Qt.AlignmentFlag.AlignCenter, f"CH{channel + 1:02d}")
         painter.setFont(saved_font)
         if show_bounds:
@@ -2385,6 +2992,25 @@ class EmgWaveformMonitor(QWidget):
                 text_color,
                 muted_color,
             )
+        elif has_lane_scale:
+            is_sym_lane = abs(y_low + y_high) <= 1e-6 * max(1.0, abs(y_high))
+            lane_txt = _format_compact_lane_scale(
+                y_low, y_high, is_sym_lane, self.primary_unit,
+            )
+            avail_w = max(16.0, plot_x0 - chip_rect.right() - 5.0)
+            scale_pt = 6 if row_height < 13.0 else (7 if row_height < 22.0 else 8)
+            lane_font = self._renderer.text_font(scale_pt)
+            painter.setFont(lane_font)
+            if scale_pt > 6 and painter.fontMetrics().horizontalAdvance(lane_txt) > avail_w:
+                painter.setFont(self._renderer.text_font(scale_pt - 1))
+            base_lane_pen = text_color if hovered else muted_color
+            painter.setPen(alert_fg if alert_fg is not None else base_lane_pen)
+            painter.drawText(
+                QRectF(chip_rect.right() + 2.0, top, avail_w, row_height),
+                Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+                lane_txt,
+            )
+            painter.setFont(saved_font)
 
     def _draw_overlay_labels(
         self, painter: QPainter, plot_x0: float, plot_w: float, inner_y0: float,
@@ -2535,7 +3161,7 @@ class EmgWaveformMonitor(QWidget):
         sub_second = span_s < 1.0 - 1e-6 and offset_s < 1.0 - 1e-6
         font = self._renderer.text_font(9)
         painter.setFont(font)
-        ticks = 4 if plot_w >= 260 else 2
+        ticks = _time_axis_tick_count(plot_w)
         for i in range(ticks + 1):
             frac = i / ticks
             tx = x0 + frac * plot_w
@@ -2617,10 +3243,38 @@ class _WaveformCanvas(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
         self.setMinimumHeight(200)
         self.setMouseTracking(True)
-        self.setToolTip(
+        self._default_tooltip = (
             "点左侧 CHxx 或双击放大单道 · 按住左键拖动回顾历史，滚轮缩放，松开回最新"
             " · Ctrl+滚轮调幅"
         )
+        self._active_tooltip = self._default_tooltip
+        self.setToolTip(self._default_tooltip)
+
+    def _update_hover_tooltip(self, row: int | None) -> None:
+        tip = self._default_tooltip
+        if row is not None and self.monitor.sample_count > 0:
+            parts: list[str] = []
+            anomaly = self.monitor._channel_anomalies.get(row)
+            if anomaly is not None:
+                parts.append(anomaly["detail"])
+            if self.monitor.per_channel_scale and self.monitor._fixed_scale is None:
+                bounds = self.monitor._last_y_bounds.get(row)
+                if bounds is not None:
+                    p_unit = self.monitor.primary_unit
+                    lo_txt = _format_axis_value(bounds[0], p_unit)
+                    hi_txt = _format_axis_value(bounds[1], p_unit)
+                    parts.append(f"CH{row + 1:02d} 独立量程：{lo_txt}~{hi_txt} {p_unit}")
+            if self.monitor.is_mixed_units and row in self.monitor._last_secondary_y_bounds:
+                s_lo, s_hi = self.monitor._last_secondary_y_bounds[row]
+                parts.append(
+                    f"滤波右轴：{_format_axis_value(s_lo, '无量纲')}~"
+                    f"{_format_axis_value(s_hi, '无量纲')} 无量纲"
+                )
+            if parts:
+                tip = " · ".join(parts)
+        if tip != self._active_tooltip:
+            self._active_tooltip = tip
+            self.setToolTip(tip)
 
     def _hit_test(self, x: float, y: float) -> tuple[bool, int | None]:
         plot_x0, plot_y0, _plot_w, plot_h = self.monitor._plot_geometry(
@@ -2693,6 +3347,7 @@ class _WaveformCanvas(QWidget):
             if new_hover != self.monitor._hovered_channel:
                 self.monitor._hovered_channel = new_hover
                 self.monitor._request_repaint()
+            self._update_hover_tooltip(row)
             if in_gutter and row is not None:
                 self.setCursor(Qt.CursorShape.PointingHandCursor)
             elif not in_gutter and y >= _TOP_PAD_PX and y <= self.height() - _BOTTOM_AXIS_PX:
@@ -2705,6 +3360,7 @@ class _WaveformCanvas(QWidget):
         if self.monitor._hovered_channel is not None:
             self.monitor._hovered_channel = None
             self.monitor._request_repaint()
+        self._update_hover_tooltip(None)
         if not self._scrub_drag_active:
             self.unsetCursor()
         super().leaveEvent(event)

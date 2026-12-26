@@ -193,7 +193,7 @@ def test_single_channel_unipolar_and_dc_offset_are_vertically_centered() -> None
                 lower_hits += 1
     assert upper_hits >= 10 and lower_hits >= 10, (upper_hits, lower_hits)
 
-    # Top-left vertical Y-axis header must contain rendered ink (for "单位: 归一化").
+    # Top-left vertical Y-axis header must contain rendered ink (for "单位: 无量纲").
     bg_color = img.pixelColor(2, 2)
     header_ink = sum(
         1
