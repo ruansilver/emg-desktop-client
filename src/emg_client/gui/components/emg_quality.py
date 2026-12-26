@@ -118,12 +118,21 @@ class EmgQualityStatus(QFrame):
         self.arrival_hz = None
         self.arrival_alert_level = "neutral"
         self.stability_state = "no_first_packet"
+        stability_text = "未收首包"
+        if not self._preprocessing_enabled:
+            stability_text = "预处理已停用"
+        elif config.source_kind == "ble":
+            # The controller enters BLE preview only after the matching first packet.
+            stability_text = "—"
+            if preview:
+                self.stability_state = "processing"
+                stability_text = "已收到原始数据，等待处理"
         self.repeated_warmup_active = False
         self.repeated_warmup_label.hide()
         self._render(
             coverage_text="—",
             write_drop_text="原始 0 点 / 标准 0 行",
-            stability_text="预处理已停用" if not self._preprocessing_enabled else "未收首包",
+            stability_text=stability_text,
             queue_text="",
             rail_text="",
         )
@@ -217,7 +226,9 @@ class EmgQualityStatus(QFrame):
         if not self._preprocessing_enabled:
             self.stability_state = "preprocessing_disabled"
             stability_text = "预处理已停用"
-        elif std_written <= 0 and quality.get("raw_samples_received"):
+        elif (std_written <= 0 or (preview and t.get("preview_output_received") is False)) and (
+            quality.get("raw_samples_received") or t.get("first_packet_received") is True
+        ):
             self.stability_state = "processing"
             stability_text = "已收到原始数据，等待处理"
         elif std_written <= 0:

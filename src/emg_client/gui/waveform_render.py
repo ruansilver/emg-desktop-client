@@ -160,7 +160,7 @@ class WaveformRenderer:
         view = (width, height, dpr, self._style_key, m.current_unit,
                 m.sample_rate_hz, m.model.raw_sample_rate_hz,
                 m._display_mode, m._effective_layers(), m.is_preprocessing_disabled,
-                m.stream_status_badge_text, m._rectify_mode, m._fixed_scale,
+                m.stream_status_badge_text, m._rectify_mode, m._fixed_scale, m.empty_message,
                 tuple(m._channels_to_draw()), m._visible_channels, m._compare_layout,
                 m._per_channel_scale, m._visible_count(), m.pan_offset_samples)
         key = (id(m.model), m.model.generation, view)
@@ -441,11 +441,11 @@ class WaveformRenderer:
 
     def _message_state(self):
         m = self.monitor
+        if not m.visible_layers:
+            return "no_layers"
         if not m.sample_count:
             return "empty"
         eff_layers = m._effective_layers()
-        if not m.visible_layers:
-            return "no_layers"
         if eff_layers == ("filtered",) and m.is_preprocessing_disabled:
             return "preprocessing_disabled"
         if not m._count:
@@ -469,7 +469,9 @@ class WaveformRenderer:
 
     def _message(self, p, width, height, state):
         m, c = self.monitor, self.colors
-        if state == "empty":
+        if state == "empty" and m.empty_message:
+            title, subtitle, color = m.empty_message, "", c["text"]
+        elif state == "empty":
             title, subtitle, color = (
                 "等待 EMG 波形数据",
                 "连接 Mock 或蓝牙腕带后即在此实时预览 16 通道信号，无需先点击“开始采集”。",

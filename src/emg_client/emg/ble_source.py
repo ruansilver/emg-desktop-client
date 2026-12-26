@@ -56,6 +56,7 @@ from emg_client.emg.parser import (
     decode_ctrl_req,
     decode_fad0,
     decode_fad2_response,
+    decode_fad3_deltas,
     encode_clock_probe_req,
     encode_clock_probe_resp,
     encode_error_resp,
@@ -1769,6 +1770,7 @@ class BleakEmgSource(EmgDeviceSource):
         self._last_stream_id: int = 0
         self._effective_n_max: int = 0
         self._has_received_first_stream_packet: bool = False
+        self._stream_started_mono_ns: int | None = None
         self._epoch_stream_identities: dict[int, V5StreamIdentity] = {}
         self._active_stream_identity: V5StreamIdentity | None = None
         self._last_stop_response: V5StopStreamResponse | None = None
@@ -2055,9 +2057,45 @@ class BleakEmgSource(EmgDeviceSource):
                 ),
             }
 
-    def link_snapshot(self, *, full_audit: bool = True) -> dict[str, Any]:
+    def _invalidate_link_locked(self) -> None:
+        self._last_set_config_resp = None
+        self._has_received_first_stream_packet = False
+        self._stream_started_mono_ns = None
+        self._link_diagnostics.phase2_streaming = False
+
+    def link_snapshot(
+        self, *, full_audit: bool = True, preview_only: bool = False,
+    ) -> dict[str, Any]:
         with self._notification_lock:
-            snapshot = self._link_diagnostics.to_dict(full_audit=full_audit)
+            d = self._link_diagnostics
+            # FAD0 can report a previous connection's cfg_ver. Only our SET_CONFIG
+            # response proves this connection's effective rate.
+            cfg = self._last_set_config_resp
+            stamp = host_monotonic_ns()
+            # Expire queued UI events on the same deadline as the link watchdog.
+            # The source clock may be virtual in offline acceptance tests.
+            deadline = None
+            if self._has_received_first_stream_packet:
+                age_ns = max(0, self._clock_fn() - self._last_packet_mono_ns)
+                deadline = stamp + self._ble_config.stall_timeout_ms * 1_000_000 - age_ns
+            snapshot = {
+                "status_mono_ns": stamp,
+                "preview_deadline_ns": deadline,
+                "configured_rate_hz": cfg.sample_rate_hz if cfg is not None else None,
+                "stream_started_mono_ns": self._stream_started_mono_ns,
+                "first_packet_received": self._has_received_first_stream_packet,
+            }
+            if preview_only:
+                snapshot.update(
+                    phase=d.phase.value, connected=d.connected, phase1_ready=d.phase1_ready,
+                    phase2_streaming=d.phase2_streaming, active_stream_id=d.active_stream_id,
+                    conn_gen=d.conn_gen, negotiated_mtu=d.negotiated_mtu,
+                    unexpected_disconnect_count=d.unexpected_disconnect_count,
+                    reconnect_attempt_count=d.reconnect_attempt_count,
+                    reconnect_success_count=d.reconnect_success_count,
+                )
+                return snapshot
+            snapshot.update(d.to_dict(full_audit=full_audit))
         mtu = snapshot.get("negotiated_mtu")
         snapshot.update(
             wire_protocol=BleConstants.WIRE_PROTOCOL_V5,
@@ -2076,10 +2114,12 @@ class BleakEmgSource(EmgDeviceSource):
         if self._event_callback is not None:
             self._event_callback(event_name, self._clock_fn(), details)
 
-    def _on_fad2_notification(self, payload: bytes) -> None:
+    def _on_fad2_notification(self, payload: bytes, conn_gen: int) -> None:
         now_ns = self._clock_fn()
         raw = bytes(payload)
         with self._notification_lock:
+            if conn_gen != self._conn_gen:
+                return
             self._link_diagnostics.fad2_responses.append(raw.hex())
             self._record_event("fad2_response", payload_hex=raw.hex())
             try:
@@ -2104,7 +2144,15 @@ class BleakEmgSource(EmgDeviceSource):
         cutoff = now_ns - 500_000_000
         while self._ingress_window and self._ingress_window[0][0] < cutoff:
             self._ingress_window.popleft()
-        self._has_received_first_stream_packet = True
+        if not self._has_received_first_stream_packet:
+            # The fast header check does not validate timestamp deltas. Keep invalid
+            # packets in the normal parser/accounting path, but never arm preview.
+            try:
+                decode_fad3_deltas(raw, count, int.from_bytes(raw[12:20], "big"))
+            except ValueError:
+                pass
+            else:
+                self._has_received_first_stream_packet = True
         self._last_packet_mono_ns = now_ns
         try:
             self._packet_queue.put_nowait((now_ns, raw))
@@ -2113,11 +2161,13 @@ class BleakEmgSource(EmgDeviceSource):
         except queue.Full:
             self._link_diagnostics.notification_overflow_count += 1
 
-    def _on_fad3_notification(self, payload: bytes) -> None:
+    def _on_fad3_notification(self, payload: bytes, conn_gen: int) -> None:
         """Minimal callback: read mono_ns, O(1) V5 header check, meter, enqueue non-blocking."""
         now_ns = self._clock_fn()
         ok, count, stream_id = validate_fad3_header_fast(payload)
         with self._notification_lock:
+            if conn_gen != self._conn_gen:
+                return
             self._link_diagnostics.fad3_notification_count += 1
             self._link_diagnostics.ingress_bytes += len(payload)
             if len(payload) > self._link_diagnostics.max_notification_bytes:
@@ -2141,8 +2191,11 @@ class BleakEmgSource(EmgDeviceSource):
                 return
             self._enqueue_valid_fad3_locked(now_ns, count, raw)
 
-    def _on_transport_disconnected(self) -> None:
+    def _on_transport_disconnected(self, conn_gen: int) -> None:
         with self._notification_lock:
+            if conn_gen != self._conn_gen:
+                return
+            self._invalidate_link_locked()
             was_connected = self._connected
             self._conn_gen += 1
             self._link_diagnostics.conn_gen = self._conn_gen
@@ -2323,6 +2376,8 @@ class BleakEmgSource(EmgDeviceSource):
             max_pkt_n=self._ble_config.max_pkt_n if max_pkt_n is None else int(max_pkt_n),
         )
         with self._notification_lock:
+            conn_gen = self._conn_gen
+            self._last_set_config_resp = None
             self._link_diagnostics.set_config_sent_count += 1
         resp, _ = self._execute_ctrl_txn(V5Opcode.SET_CONFIG, payload, tid)
         if not isinstance(resp, V5SetConfigResponse):
@@ -2332,9 +2387,11 @@ class BleakEmgSource(EmgDeviceSource):
                 f"V5 SET_CONFIG effective rate mismatch: requested code={rc} ({rate_hz} Hz), "
                 f"got code={resp.rate_code}"
             )
-        self._active_cfg_ver = resp.cfg_ver
-        self._last_set_config_resp = resp
         with self._notification_lock:
+            if not self._connected or conn_gen != self._conn_gen:
+                raise ConnectionError("BLE disconnected during SET_CONFIG")
+            self._active_cfg_ver = resp.cfg_ver
+            self._last_set_config_resp = resp
             self._link_diagnostics.active_cfg_ver = resp.cfg_ver
             self._link_diagnostics.last_configured_rate_hz = rate_hz
         return resp
@@ -2439,7 +2496,9 @@ class BleakEmgSource(EmgDeviceSource):
         rate_hz_to_v5_code(self._sample_rate_hz)
         self._check_control_cancelled()
         with self._notification_lock:
+            self._invalidate_link_locked()
             self._conn_gen += 1
+            conn_gen = self._conn_gen
             self._next_txn_id = 1
             self._link_diagnostics.conn_gen = self._conn_gen
             self._link_diagnostics.phase = BleConnectionPhase.CONNECTING
@@ -2457,7 +2516,7 @@ class BleakEmgSource(EmgDeviceSource):
                 else self._ble_config.connect_timeout_ms / 1000.0
             ),
             services=(BleConstants.SERVICE_UUID_PRIMARY,),
-            disconnect_cb=self._on_transport_disconnected,
+            disconnect_cb=lambda: self._on_transport_disconnected(conn_gen),
         )
 
         try:
@@ -2498,7 +2557,9 @@ class BleakEmgSource(EmgDeviceSource):
                     )
 
             # 2. Subscribe 0xFAD2 and serially fetch GET_INFO_PAGE(0..2)
-            self._transport.subscribe_fad2(self._on_fad2_notification)
+            self._transport.subscribe_fad2(
+                lambda data: self._on_fad2_notification(data, conn_gen)
+            )
             with self._notification_lock:
                 self._link_diagnostics.fad2_subscribed = True
             self.read_info_pages()
@@ -2516,9 +2577,11 @@ class BleakEmgSource(EmgDeviceSource):
             raise
 
         self._check_control_cancelled()
-        self._connected = True
-        self._unexpected_disconnect_pending = False
         with self._notification_lock:
+            if conn_gen != self._conn_gen:
+                raise ConnectionError("BLE disconnected during phase 1")
+            self._connected = True
+            self._unexpected_disconnect_pending = False
             self._link_diagnostics.connected = True
             self._link_diagnostics.phase1_ready = True
             self._link_diagnostics.phase = BleConnectionPhase.CONNECTED_PHASE1
@@ -2543,10 +2606,11 @@ class BleakEmgSource(EmgDeviceSource):
             )
 
         with self._notification_lock:
+            start_conn_gen = self._conn_gen
+            self._invalidate_link_locked()
             self._link_diagnostics.phase = BleConnectionPhase.STARTING_PHASE2
             self._clear_packet_queue_locked()
             self._early_packets.clear()
-            self._has_received_first_stream_packet = False
 
         with self._parser_lock:
             self._parser.begin_clock_epoch(
@@ -2559,7 +2623,9 @@ class BleakEmgSource(EmgDeviceSource):
         try:
             # 1. FW-08 mandatory: subscribe FAD3 BEFORE SET_CONFIG / START_STREAM
             if not self._link_diagnostics.fad3_subscribed:
-                self._transport.subscribe_fad3(self._on_fad3_notification)
+                self._transport.subscribe_fad3(
+                    lambda data: self._on_fad3_notification(data, start_conn_gen)
+                )
                 with self._notification_lock:
                     self._link_diagnostics.fad3_subscribed = True
 
@@ -2570,7 +2636,8 @@ class BleakEmgSource(EmgDeviceSource):
             # 3. Arm early-packet buffer (<= 64 packets, tagged with conn_gen) -> START_STREAM
             stage = "V5 START_STREAM"
             with self._notification_lock:
-                start_conn_gen = self._conn_gen
+                if start_conn_gen != self._conn_gen:
+                    raise ConnectionError("BLE disconnected before START_STREAM")
                 self._early_packets.clear()
                 self._awaiting_start_ack = True
                 self._link_diagnostics.start_stream_sent_count += 1
@@ -2584,6 +2651,9 @@ class BleakEmgSource(EmgDeviceSource):
             )
             if not isinstance(start_resp, V5StartStreamResponse):
                 raise RuntimeError(f"Unexpected response to START_STREAM: {start_resp!r}")
+
+            if not start_resp.stream_id or start_resp.active_cfg_ver != cfg_resp.cfg_ver:
+                raise RuntimeError("START_STREAM stream ID or active configuration mismatch")
 
             # 4. Reconcile early FAD3 packets received before START_STREAM FAD2 ACK
             with self._parser_lock:
@@ -2608,6 +2678,8 @@ class BleakEmgSource(EmgDeviceSource):
                 start_t_us=start_resp.start_t_us,
             )
             with self._notification_lock:
+                if start_conn_gen != self._conn_gen or not self._connected:
+                    raise ConnectionError("BLE disconnected during START_STREAM")
                 self._active_stream_id = start_resp.stream_id
                 self._last_stream_id = start_resp.stream_id
                 self._active_stream_identity = started_identity
@@ -2659,8 +2731,11 @@ class BleakEmgSource(EmgDeviceSource):
         self._stream_start_mono_ns = now_ns
         if self._last_packet_mono_ns < now_ns:
             self._last_packet_mono_ns = now_ns
-        self._streaming = True
         with self._notification_lock:
+            if start_conn_gen != self._conn_gen or not self._connected:
+                raise ConnectionError("BLE disconnected after START_STREAM")
+            self._streaming = True
+            self._stream_started_mono_ns = host_monotonic_ns()
             self._link_diagnostics.phase2_streaming = True
             self._link_diagnostics.phase = BleConnectionPhase.STREAMING
         self._record_event("phase2_started", stream_id=self._active_stream_id)
@@ -2798,6 +2873,8 @@ class BleakEmgSource(EmgDeviceSource):
                 self._active_stream_id = 0
                 self._active_stream_identity = None
                 self._link_diagnostics.active_stream_id = 0
+                self._has_received_first_stream_packet = False
+                self._stream_started_mono_ns = None
                 self._link_diagnostics.phase2_streaming = False
                 self._link_diagnostics.phase = (
                     BleConnectionPhase.CONNECTED_PHASE1
@@ -2821,6 +2898,7 @@ class BleakEmgSource(EmgDeviceSource):
             self.stop_stream()
         with self._notification_lock:
             self._clear_packet_queue_locked()
+            self._invalidate_link_locked()
             self._sample_rate_hz = resolved_rate
             self._ble_config = replace(
                 self._ble_config, sampling_rate=resolved_rate, tick_unit="us"
@@ -2895,6 +2973,7 @@ class BleakEmgSource(EmgDeviceSource):
         with self._notification_lock:
             self._conn_gen += 1
             self._link_diagnostics.conn_gen = self._conn_gen
+            self._invalidate_link_locked()
             self._link_diagnostics.phase = BleConnectionPhase.DISCONNECTING
         try:
             self._transport.unsubscribe_fad2()
@@ -2981,6 +3060,7 @@ class BleakEmgSource(EmgDeviceSource):
     def _prepare_reconnect(self) -> None:
         self._check_control_cancelled()
         with self._notification_lock:
+            self._invalidate_link_locked()
             self._link_diagnostics.phase = BleConnectionPhase.RECONNECTING
             self._accept_fad3 = False
             self._awaiting_start_ack = False

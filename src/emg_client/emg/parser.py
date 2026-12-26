@@ -964,6 +964,29 @@ def encode_fad3_v5_packet(
 encode_fad3_packet = encode_fad3_v5_packet
 
 
+def decode_fad3_deltas(
+    view: bytes | memoryview, count: int, t0_us: int,
+) -> tuple[int, ...]:
+    """Validate timing after the fixed header/length check, without decoding ADC values."""
+    pos = BleConstants.FAD3_HDR_LEN
+    deltas: tuple[int, ...]
+    if count > 1:
+        deltas = struct.unpack_from(f">{count - 1}H", view, pos)
+        prev = 0
+        for d in deltas:
+            if d <= prev:
+                raise V5ParseError(
+                    "non_monotonic_delta",
+                    f"FAD3 delta_us not strictly increasing: {deltas}",
+                )
+            prev = d
+        if t0_us + deltas[-1] > _UINT64_MASK:
+            raise V5ParseError("non_monotonic_delta", "FAD3 t0_us + delta_us overflows uint64")
+    else:
+        deltas = ()
+    return deltas
+
+
 def decode_fad3_v5_frame(
     payload: bytes | bytearray | memoryview,
     *,
@@ -1004,24 +1027,8 @@ def decode_fad3_v5_frame(
             f"FAD3 packet length {n_bytes} B != expected {expected_len} B for N={count}",
         )
 
-    pos = BleConstants.FAD3_HDR_LEN
-    deltas: tuple[int, ...]
-    if count > 1:
-        deltas = struct.unpack_from(f">{count - 1}H", view, pos)
-        prev = 0
-        for d in deltas:
-            if d <= prev:
-                raise V5ParseError(
-                    "non_monotonic_delta",
-                    f"FAD3 delta_us not strictly increasing: {deltas}",
-                )
-            prev = d
-        if t0_us + deltas[-1] > _UINT64_MASK:
-            raise V5ParseError("non_monotonic_delta", "FAD3 t0_us + delta_us overflows uint64")
-        pos += 2 * (count - 1)
-    else:
-        deltas = ()
-
+    deltas = decode_fad3_deltas(view, count, t0_us)
+    pos = BleConstants.FAD3_HDR_LEN + 2 * (count - 1)
     adc = (
         np.frombuffer(view[pos:], dtype=">u2")
         .reshape(count, BleConstants.EMG_CHANNEL_COUNT)

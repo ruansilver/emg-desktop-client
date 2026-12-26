@@ -1142,6 +1142,47 @@ def _preview_session(tmp_path, clock):
     return runtime, source, transport, data, command
 
 
+def test_s031_preview_proof_requires_valid_timing_and_same_stream_at_mark(tmp_path):
+    runtime, source, transport, _, command = _preview_session(tmp_path, VirtualClock())
+    try:
+        waiting = runtime.build_telemetry_payload()
+        link = waiting["ble_link_diagnostics"]
+        assert link["configured_rate_hz"] == 1000 and link["phase2_streaming"]
+        assert not waiting["first_packet_received"]
+        start = {
+            "session_id": "s031", "collection_mode": "emg_only",
+            "required_ble_preview_ns": link["stream_started_mono_ns"],
+        }
+        from emg_client.emg.parser import encode_fad3_v5_packet
+
+        packet = encode_fad3_v5_packet(
+            source.active_stream_id, 0, 0, timestamps_us=[1000, 2000],
+            raw_adc=np.zeros((2, 16), dtype=np.uint16),
+        )
+        transport.push_fad3_packet(packet[:20] + bytes(2) + packet[22:])
+        assert not source.has_received_first_stream_packet
+        command(ControlCommandType.START_SESSION, StatusEventType.ERROR, **start)
+        assert runtime.preview_active and not runtime.session_active
+        transport.push_fad3_packet(packet)
+        assert runtime.build_telemetry_payload()["first_packet_received"]
+
+        # The user clicked Start, then the stream changed while storage was preparing.
+        source.stop_stream()
+        assert not source.has_received_first_stream_packet
+        source.send_set_config()
+        configured = runtime.build_telemetry_payload()["ble_link_diagnostics"]
+        assert configured["configured_rate_hz"] == 1000
+        assert not configured["phase2_streaming"] and not configured["stream_started_mono_ns"]
+        source.start_stream()
+        transport.push_fad3_v5_samples(np.zeros((2, 16), dtype=np.uint16))
+        assert source.has_received_first_stream_packet
+        command(ControlCommandType.START_SESSION, StatusEventType.ERROR, **start)
+        assert runtime.preview_active and not runtime.session_active
+        assert V5Opcode.MARK not in transport.written_opcodes
+    finally:
+        source.disconnect()
+
+
 @pytest.mark.parametrize("rate,fh_code", [(250, 16), (500, 14), (1000, 11), (1200, 11), (2000, 11)])
 def test_s027_ble_hardware_rates_round_trip(rate: int, fh_code: int) -> None:
     transport = SimulatedBleGattTransport()

@@ -382,7 +382,14 @@ def test_gui_scan_result_can_connect_before_timeout_and_cancel_idle_recovery(tmp
                 },
             )
         )
-        assert panel.connection_ready and window.task_panel.start_button.isEnabled()
+        assert not panel.connection_ready and not window.task_panel.start_button.isEnabled()
+        assert panel.summary.text() == "已连接"
+        assert "尚未设置采样率" in panel.link_summary.text()
+        assert "尚未设置采样率" in window.task_panel.readiness_label.text()
+        assert "已连接" in window.emg_badge.text()
+        assert panel.connect_button.isEnabled() and panel.connect_button.text() == "断开"
+        controller.start_session({"collection_mode": "emg_only"})
+        assert not any(item[1] == Command.START_SESSION for item in sent)
         controller.handle_status(
             StatusEvent(
                 Event.HEARTBEAT,

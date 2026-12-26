@@ -40,6 +40,8 @@ from emg_client.gui.components import (
 from emg_client.gui.panels.ble_scan_dialog import BleScanDialog
 from emg_client.gui.panels.controls import combo
 from emg_client.gui.panels.emg_processing import constrain_sampling_filters
+from emg_client.platform_adapters.base import normalize_ble_device_id
+from emg_client.platform_adapters.clock import host_monotonic_ns
 
 _BLE_RATES_HINT = "可选 " + "、".join(map(str, V5_SUPPORTED_RATES_HZ)) + " Hz。"
 
@@ -147,6 +149,10 @@ class BleDevicePanel(CollapsibleSectionCard):
         self._locked = False
         self._scanning = False
         self.connection_ready = False
+        self.preview_stream_ns = None
+        self.preview_deadline_ns = None
+        self.configured_rate_hz = None
+        self.preview_hint = "请连接腕带。"
         self._maintaining = False
         self._previewing = False
         self._wire_protocol: str | None = None
@@ -566,6 +572,10 @@ class BleDevicePanel(CollapsibleSectionCard):
         self.config.target_device_id = None
         self._connected = False
         self.connection_ready = False
+        self.preview_stream_ns = None
+        self.preview_deadline_ns = None
+        self.configured_rate_hz = None
+        self.preview_hint = "请连接腕带。"
         self._maintaining = False
         self._previewing = False
         self._reset_link_display()
@@ -756,6 +766,57 @@ class BleDevicePanel(CollapsibleSectionCard):
             tone="warning",
         )
 
+    @property
+    def connected(self) -> bool:
+        return self._connected
+
+    def invalidate_preview(self, message: str) -> None:
+        self.connection_ready = False
+        self.preview_stream_ns = None
+        self.preview_deadline_ns = None
+        self.preview_hint = message
+        self.summary.set_status(message, "neutral")
+        self.link_summary.setText(message)
+        self.link_status.setText(message)
+
+    def _ble_phase(self, link: dict, payload: dict) -> tuple[str, str]:
+        self.preview_stream_ns = None
+        self.preview_deadline_ns = None
+        self.configured_rate_hz = link.get("configured_rate_hz") if self._connected else None
+        if not self._connected:
+            if self._maintaining:
+                return "正在重连", "连接中断，等待腕带重新连接。"
+            if link.get("phase") == "connecting":
+                return "正在连接", "正在连接腕带。"
+            return "未连接", "请连接腕带。"
+
+        rate = self.configured_rate_hz
+        if not link.get("phase1_ready") or rate is None:
+            return "已连接", "已连接，尚未设置采样率。"
+        if rate != self.config.sample_rate_hz or ble_rate_error(self.config):
+            return "待重新配置", "采样率与当前设置不符，请重新连接腕带。"
+        target = self.config.target_device_id
+        if target and payload.get("device_id") != normalize_ble_device_id(target):
+            return "设备不符", "请重新连接所选腕带。"
+        started = link.get("stream_started_mono_ns")
+        if not (
+            payload.get("is_streaming") and link.get("phase2_streaming")
+            and link.get("active_stream_id") and started
+        ):
+            return "配置已回读", f"采样率已设为 {rate} Hz，等待开流确认。"
+        if payload.get("session_active"):
+            return "采集中", "采集中"
+        if not self._previewing:
+            return "预览未启动", "预览未启动，请重新连接腕带。"
+        if payload.get("first_packet_received") is not True:
+            return "等待首包", f"采样率已设为 {rate} Hz，正在等待腕带数据。"
+        deadline = link.get("preview_deadline_ns")
+        if not deadline or deadline <= host_monotonic_ns():
+            return "预览已停更", "预览已停更，请检查腕带连接。"
+        self.preview_deadline_ns = deadline
+        self.preview_stream_ns = started
+        return "预览就绪", "正在预览"
+
     def update_status(
         self, payload: dict, *, include_quality: bool = True, reset_quality: bool = True,
     ) -> None:
@@ -768,10 +829,6 @@ class BleDevicePanel(CollapsibleSectionCard):
             self._diagnostic_connected = self._connected
         link = payload.get("ble_link_diagnostics", {})
         self._maintaining = bool(payload.get("connection_requested", self._connected))
-        self.connection_ready = (
-            self._connected and bool(link.get("phase1_ready", True))
-            and not ble_rate_error(self.config)
-        )
         streaming = bool(payload.get("is_streaming"))
         session_active = bool(payload.get("session_active"))
         preview_active = bool(payload.get("preview_active")) or (
@@ -787,42 +844,13 @@ class BleDevicePanel(CollapsibleSectionCard):
             self.connect_button.style().unpolish(self.connect_button)
             self.connect_button.style().polish(self.connect_button)
 
-        if session_active:
-            summary_text = "采集中"
-        elif preview_active:
-            summary_text = "预览就绪" if payload.get("first_packet_received", True) else "等待首包"
-        elif streaming:
-            summary_text = "采集中"
-        elif self.connection_ready:
-            summary_text = "配置已生效"
-        elif self._busy:
-            summary_text = "正在连接"
-        else:
-            summary_text = "未连接"
-        self.summary.set_status(
-            summary_text,
-            "positive" if self._connected else "neutral",
-        )
-        if link:
-            phase = {
-                "idle": "未连接",
-                "connecting": "正在连接",
-                "reconnecting": "正在重连",
-                "read_fad0": "已读 FAD0 能力",
-                "subscribed": "已订阅控制/数据",
-                "configured": "配置已回读生效",
-                "connected_phase1": "配置已回读生效",
-                "waiting_first_packet": "等待首包",
-                "streaming": "预览就绪（有数据）" if preview_active else "采集中",
-                "starting_phase2": "正在开流",
-                "disconnecting": "正在断开",
-            }.get(link.get("phase"), link.get("phase", ""))
-            if (
-                link.get("unexpected_disconnect_count")
-                and not self._connected
-                and self._maintaining
-            ):
-                phase = "连接中断／等待恢复"
+        if self.config.source_kind == "ble":
+            summary_text, phase = self._ble_phase(link, payload)
+            self.preview_hint = phase
+            self.connection_ready = self.preview_stream_ns is not None
+            self.summary.set_status(
+                summary_text, "positive" if self.connection_ready or session_active else "neutral",
+            )
             mtu = link.get("negotiated_mtu") or "未知"
             self.link_summary.setText(f"状态：{phase} · MTU {mtu}")
             self.link_status.setText(
@@ -830,13 +858,17 @@ class BleDevicePanel(CollapsibleSectionCard):
                 f"重连 {link.get('reconnect_success_count', 0)} / "
                 f"{link.get('reconnect_attempt_count', 0)}"
             )
-        elif self._connected and preview_active:
-            self.link_summary.setText("状态：Mock 实时预览中")
-        elif self._connected and session_active:
-            self.link_summary.setText("状态：Mock 采集中")
-        elif not self._connected:
-            self.link_summary.setText("连接后自动预览并保活，停止采集保持长连接。")
-        if not link:
+        else:
+            self.connection_ready = self._connected
+            if self._connected and preview_active:
+                self.summary.set_status("预览就绪", "positive")
+                self.link_summary.setText("状态：Mock 实时预览中")
+            elif self._connected:
+                self.summary.set_status("采集中" if session_active else "已连接", "positive")
+                self.link_summary.setText("状态：Mock 采集中" if session_active else "Mock 已连接")
+            else:
+                self.summary.set_status("未连接", "neutral")
+                self.link_summary.setText("连接后自动预览并保活，停止采集保持长连接。")
             self.link_status.setText(
                 self.link_summary.text() if self._connected else "尚未建立连接。"
             )

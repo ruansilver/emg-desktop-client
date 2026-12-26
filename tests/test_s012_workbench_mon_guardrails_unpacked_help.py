@@ -498,6 +498,55 @@ def test_s027_downgrade_preview_matches_confirmed_snapshot(tmp_path):
         _close_window(win)
 
 
+def test_s031_ble_recheck_after_soft_confirmation_and_terminal_disconnect(tmp_path):
+    from tests.test_p2_emg_and_ble_source import VirtualClock, _preview_session
+
+    p2, source, transport, _, _ = _preview_session(tmp_path, VirtualClock())
+    win = _make_window(tmp_path, emg=p2.config.emg)
+    supervisor = _FakeSupervisor()
+    confirmations = []
+
+    def confirm(ratio, hz, target):
+        confirmations.append((ratio, hz, target))
+        transport.simulate_unexpected_disconnect()
+        ctrl.handle_status(StatusEvent(
+            Event.HEARTBEAT, Role.P2_EMG, 2, payload=p2.build_telemetry_payload(),
+        ))
+        return True
+
+    ctrl = WorkbenchController(
+        win, supervisor, None, prepare_camera_on_start=False, low_arrival_confirmer=confirm,
+    )
+    try:
+        ctrl._ready = True
+        transport.push_fad3_v5_samples(np.zeros((2, 16), dtype=np.uint16))
+        payload = p2.build_telemetry_payload()
+        payload["resampling_quality"]["instant_rate_hz"] = 850.0
+        ctrl.handle_status(StatusEvent(Event.HEARTBEAT, Role.P2_EMG, 2, payload=payload))
+        assert win.task_panel.start_button.isEnabled()
+        ctrl.start_session({"collection_mode": "continuous"})
+        assert confirmations == [(0.85, 850.0, 1000)]
+        assert not supervisor.sent and not win.task_panel.start_button.isEnabled()
+        assert not win.ble_panel.connection_ready
+
+        # An unsolicited terminal stop belongs to this recording even after a later
+        # snapshot. It must still cause the remaining producer to drain.
+        ctrl._state = "active"
+        ctrl._session = {"session_id": "live", "collection_mode": "continuous"}
+        terminal = dict(p2.build_telemetry_payload(), session_id="live", session_terminal=True)
+        ctrl.handle_status(StatusEvent(
+            Event.HEARTBEAT, Role.P2_EMG, 2, payload=p2.build_telemetry_payload(),
+        ))
+        ctrl.handle_status(StatusEvent(Event.SESSION_STOPPED, Role.P2_EMG, 2, payload=terminal))
+        assert ctrl._state == "stopping" and ctrl._stops[Role.P2_EMG] is terminal
+        assert supervisor.sent[-1][:2] == (Role.P3_VISION, Command.STOP_SESSION)
+    finally:
+        ctrl._state = "idle"
+        ctrl._ready = False
+        source.disconnect()
+        _close_window(win)
+
+
 def test_s027_downgrade_dialog_cancel_and_confirm(tmp_path):
     win = _make_window(tmp_path, emg=EmgConfig(source_kind="ble", bandpass_low_hz=220))
     panel = win.ble_panel

@@ -260,6 +260,7 @@ class EmgZoomDialog(QDialog):
         source.processing_changed.connect(self._sync_processing)
         source.acquisition_active_changed.connect(self.monitor.set_acquisition_active)
         source.preview_active_changed.connect(self.monitor.set_preview_active)
+        source.empty_message_changed.connect(self.monitor.set_empty_message)
         source.refresh_hz_changed.connect(self.monitor.set_refresh_hz)
         source.preprocessing_enabled_changed.connect(self.monitor.set_preprocessing_enabled)
 
@@ -357,6 +358,7 @@ class EmgZoomDialog(QDialog):
             (self._source.processing_changed, self._sync_processing),
             (self._source.acquisition_active_changed, self.monitor.set_acquisition_active),
             (self._source.preview_active_changed, self.monitor.set_preview_active),
+            (self._source.empty_message_changed, self.monitor.set_empty_message),
             (self._source.refresh_hz_changed, self.monitor.set_refresh_hz),
             (self._source.preprocessing_enabled_changed, self.monitor.set_preprocessing_enabled),
         ):

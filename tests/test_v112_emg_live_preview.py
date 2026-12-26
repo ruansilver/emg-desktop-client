@@ -845,7 +845,10 @@ def test_workbench_ble_starts_blank_connect_previews_and_clean_session_zip(
     )
     out_events: queue.Queue = queue.Queue()
 
+    starts = []
+
     class InlineBleSupervisor:
+        vision_polls = 0
         enable_gui_streams = True
         preview_ready_event = None
         workers: dict = {}
@@ -853,6 +856,8 @@ def test_workbench_ble_starts_blank_connect_previews_and_clean_session_zip(
         def send_command(self, role, kind, payload=None, **kwargs):
             cmd_id = uuid.uuid4().hex
             cmd = ControlCommand(kind, role, cmd_id, payload or {})
+            if kind == Command.START_SESSION:
+                starts.append(cmd)
             if role == Role.P2_EMG:
                 runtime.handle_command(cmd)
                 while not p2_status.empty():
@@ -904,6 +909,7 @@ def test_workbench_ble_starts_blank_connect_previews_and_clean_session_zip(
             return reader.read_std()
 
         def drain_vision_gui_updates(self):
+            self.vision_polls += 1
             return []
 
         def shutdown_all(self):
@@ -928,6 +934,22 @@ def test_workbench_ble_starts_blank_connect_previews_and_clean_session_zip(
         controller._drain_monitor_updates()
         app.processEvents()
 
+    def heartbeat() -> StatusEvent:
+        status = StatusEvent(Event.HEARTBEAT, Role.P2_EMG, 2,
+                             payload=runtime.build_telemetry_payload(full_audit=False))
+        controller.handle_status(status)
+        return status
+
+    def assert_blocked(summary: str, hint: str) -> None:
+        assert not ble.connection_ready and ble.summary.text() == summary
+        assert summary in window.emg_badge.text()
+        assert hint in window.task_panel.readiness_label.text()
+        assert hint in ble.link_summary.text()
+        assert not window.task_panel.start_button.isEnabled()
+        assert not wf._preview_active
+        controller.start_session({"collection_mode": "emg_only"})
+        assert controller._state == "idle" and not starts
+
     try:
         ble = window.ble_panel
         wf = window.waveform_monitor
@@ -943,13 +965,46 @@ def test_workbench_ble_starts_blank_connect_previews_and_clean_session_zip(
             [{"name": "wristband2-s019", "device_id": "AA:BB:CC:DD:EE:01", "rssi": -48}]
         )
         ble.device_row.device.setCurrentIndex(ble.device_row.device.findData("AA:BB:CC:DD:EE:01"))
+        transport.reject_opcodes[V5Opcode.SET_CONFIG] = V5ErrCode.INVALID_PARAM
+        ble.connect_button.click()
+        pump()
+        assert "腕带拒绝" in window.notice.text()
+        assert_blocked("未连接", "连接腕带")
+        assert ble.connect_button.isEnabled()
+        transport.reject_opcodes.clear()
+
+        # A timeout keeps the connection intent. Idle recovery sees the previous
+        # FAD0 cfg_ver, which is not a successful readback on this connection.
+        controller._configure_device({"connect": True, "preview": False})
+        pump()
+        assert_blocked("已连接", "尚未设置采样率")
+        transport.drop_next_fad2_acks = 1 + max(1, source.ble_config.query_txn_retries)
+        controller._start_emg_preview()
+        pump()
+        assert source.connection_requested and not source.is_connected
+        assert "超时" in window.notice.text() and "TimeoutError" in window.notice.toolTip()
+        runtime.maintain_idle_connection()
+        recovered = heartbeat().payload["ble_link_diagnostics"]
+        assert recovered["active_cfg_ver"] and recovered["configured_rate_hz"] is None
+        assert_blocked("已连接", "尚未设置采样率")
+        assert "超时" in window.notice.text()
+        source.send_set_config()
+        heartbeat()
+        assert_blocked("配置已回读", "等待开流确认")
+        assert ble.connect_button.isEnabled() and ble.connect_button.text() == "断开"
+        ble.connect_button.click()
+        pump()
         ble.connect_button.click()
         pump()
         assert source.is_connected and source.is_streaming
-        assert ble.connection_ready and ble.summary.text() in ("预览就绪", "预览中")
-        assert window.task_panel.start_button.isEnabled()
+        assert_blocked("等待首包", "1000 Hz，正在等待腕带数据")
+        assert "正在等待腕带数据" in wf.empty_message
 
         sid = source.active_stream_id
+        transport.push_fad3_packet(_constant_fad3_packet(0, 2, 1, stream_id=sid + 1))
+        transport.push_fad3_packet(b"bad")
+        assert not heartbeat().payload["first_packet_received"]
+        assert_blocked("等待首包", "正在等待腕带数据")
         for idx in range(6):
             transport.push_fad3_packet(
                 _constant_fad3_packet(
@@ -962,7 +1017,23 @@ def test_workbench_ble_starts_blank_connect_previews_and_clean_session_zip(
                     first_slot=idx * 10,
                 )
             )
+        # Live event before the micro-batch reaches the pipeline.
+        runtime._last_heartbeat_mono = runtime._last_live_quality_mono
+        assert runtime.maybe_emit_heartbeat(runtime._last_live_quality_mono + 0.11)
+        first = p2_status.get_nowait()
+        assert first.event_type == Event.EMG_QUALITY and first.payload["first_packet_received"]
+        assert not first.payload["resampling_quality"]["standardized_samples_written"]
+        assert not first.payload["preview_output_received"]
+        controller.handle_status(first)
+        assert ble.connection_ready and ble.summary.text() == "预览就绪"
+        assert "预览" in window.emg_badge.text()
+        assert window.emg_quality.stability_state == "processing"
+        assert "等待处理" in wf.empty_message and "未收首包" not in window.emg_quality.text()
+        assert window.task_panel.start_button.isEnabled()
+        assert "就绪" in window.task_panel.readiness_label.text()
         runtime.acquire_and_process_once(0.0)
+        old = heartbeat()
+        assert old.payload["preview_output_received"]
         pump()
         wf._refresh_meta_if_needed()
         assert wf.sample_count > 0
@@ -980,6 +1051,8 @@ def test_workbench_ble_starts_blank_connect_previews_and_clean_session_zip(
 
         # 4) Adjust hardware rate (1000 -> 500 Hz) during preview: STOP -> SET_CONFIG -> START.
         ble.sample_rate.spinbox.setValue(500)
+        controller.handle_status(old)
+        assert_blocked("正在更新预览", "正在更新预览")
         controller._emg_sampling_timer.stop()
         controller._send_emg_preview_refresh()
         pump()
@@ -988,12 +1061,39 @@ def test_workbench_ble_starts_blank_connect_previews_and_clean_session_zip(
         assert source.link_diagnostics.last_configured_rate_hz == 500
         assert source.is_streaming
 
+        controller.handle_status(first)
+        controller.handle_status(replace(old, created_mono_ns=time.monotonic_ns()))
+        assert_blocked("等待首包", "500 Hz，正在等待腕带数据")
+        assert wf.sample_count == 0
+        sid2 = source.active_stream_id
+        transport.push_fad3_packet(_constant_fad3_packet(4_996_000, 2, 40, tick_step=2000,
+                                                        stream_id=sid2))
+        # Reverse the earlier race: the waveform is available before telemetry.
+        runtime.acquire_and_process_once(0.0)
+        before = supervisor.vision_polls
+        pump()
+        assert supervisor.vision_polls > before and wf.sample_count == 0
+        current = heartbeat()
+        pump()
+        assert wf.sample_count == 2
+        missing = runtime.build_telemetry_payload()
+        del missing["first_packet_received"]
+        controller.handle_status(replace(current, payload=missing,
+                                         created_mono_ns=time.monotonic_ns()))
+        assert_blocked("等待首包", "正在等待腕带数据")
+        heartbeat()
+        assert window.task_panel.start_button.isEnabled()
+
         # 5) Start collection -> seamless cutover (no extra SET_CONFIG), record +40 uV samples.
         cfg_pre_session = source.link_diagnostics.set_config_sent_count
         window.task_panel.start_button.click()
         for _ in range(5):
             pump()
         assert controller._state == "active"
+        assert [c.target_role for c in starts] == [Role.P4_STORAGE, Role.P2_EMG, Role.P3_VISION]
+        assert starts[1].payload["required_ble_preview_ns"] == (
+            current.payload["ble_link_diagnostics"]["stream_started_mono_ns"]
+        )
         assert source.link_diagnostics.set_config_sent_count == cfg_pre_session
 
         sid2 = source.active_stream_id
@@ -1005,8 +1105,8 @@ def test_workbench_ble_starts_blank_connect_previews_and_clean_session_zip(
                     40.0,
                     tick_step=2000,
                     stream_id=sid2,
-                    packet_seq=idx,
-                    first_slot=idx * 10,
+                    packet_seq=idx + 1,
+                    first_slot=2 + idx * 10,
                 )
             )
         runtime.acquire_and_process_once(0.0)
@@ -1035,12 +1135,40 @@ def test_workbench_ble_starts_blank_connect_previews_and_clean_session_zip(
             assert int(timing_rows[0]["seq"]) == 0
             assert all(abs(float(r["emg_ch0"]) - 40.0) < 1.0 for r in raw_rows)
 
+        # Same window and retained terminal values, even if a reboot reuses the ID.
+        starts.clear()
+        terminal = window.emg_quality.last_session_label.text()
+        assert terminal
+        delayed = transport._fad3_cb
+        delayed_disconnect = transport._disconnect_cb
+        transport.simulate_unexpected_disconnect()
+        heartbeat()
+        assert_blocked("正在重连", "等待腕带重新连接")
+        assert ble.connect_button.text() == "取消重连"
+        transport._last_stream_id = sid2 - 1
+        runtime.acquire_and_process_once(0.0)
+        assert source.active_stream_id == sid2
+        packet = _constant_fad3_packet(6_000_000, 2, 2, stream_id=sid2)
+        delayed(packet)
+        delayed_disconnect()
+        assert not heartbeat().payload["first_packet_received"]
+        controller.handle_status(current)
+        assert_blocked("等待首包", "正在等待腕带数据")
+        transport.push_fad3_packet(packet)
+        assert heartbeat().payload["first_packet_received"]
+        assert ble.connection_ready and window.task_panel.start_button.isEnabled()
+        assert window.emg_quality.last_session_label.text() == terminal
+        # An event too old for the existing BLE watchdog must not authorize a start.
+        _clock.sleep(source.ble_config.stall_timeout_ms / 1000 + 0.01)
+        heartbeat()
+        assert_blocked("预览已停更", "预览已停更")
+
         # 6) Disconnect -> STOP_STREAM + GATT disconnect + waveform cleared to blank.
         ble.connect_button.click()
         pump()
         assert not source.is_connected and not source.is_streaming
         assert wf.sample_count == 0
-        assert ble.summary.text() == "未连接"
+        assert_blocked("未连接", "连接腕带")
         assert source.link_diagnostics.stop_stream_sent_count == 2
     finally:
         controller._ready = False
@@ -1094,7 +1222,8 @@ def test_p2_update_config_in_preview_and_gui_rejection_notice(
         assert ev[-1].event_type == Event.DEVICE_CONFIGURED
         controller.handle_status(ev[-1])
         assert controller._emg_preview_active is True
-        assert window.ble_panel.summary.text() in ("预览就绪", "预览中")
+        assert window.ble_panel.summary.text() == "等待首包"
+        assert not window.task_panel.start_button.isEnabled()
 
         # UPDATE_CONFIG with target rate change only keeps BLE stream running (no V5 restart).
         cfg_before = source.link_diagnostics.set_config_sent_count

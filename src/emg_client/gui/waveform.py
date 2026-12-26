@@ -234,6 +234,7 @@ class EmgWaveformMonitor(QWidget):
     processing_changed = Signal(str, bool)
     acquisition_active_changed = Signal(bool)
     preview_active_changed = Signal(bool)
+    empty_message_changed = Signal(str)
     layers_changed = Signal(tuple)
     refresh_hz_changed = Signal(int)
     preprocessing_enabled_changed = Signal(bool)
@@ -281,6 +282,7 @@ class EmgWaveformMonitor(QWidget):
         self._rectify_mode = "none"
         self._acquisition_active = False
         self._preview_active = False
+        self.empty_message: str = ""
         self._has_received_data = self.model.has_any_data
         self._last_data_arrival_ns: int | None = None
         self._stall_threshold_ms: float = _DEFAULT_STALL_THRESHOLD_MS
@@ -852,6 +854,13 @@ class EmgWaveformMonitor(QWidget):
             self._refresh_meta_labels()
             self._request_repaint()
 
+    def set_empty_message(self, message: str) -> None:
+        if self.empty_message != message:
+            self.empty_message = message
+            self.empty_message_changed.emit(message)
+            self._refresh_meta_labels()
+            self._request_repaint()
+
     @Slot(bool)
     def set_preview_active(self, active: bool) -> None:
         active = bool(active)
@@ -1243,6 +1252,7 @@ class EmgWaveformMonitor(QWidget):
         self.set_signal_normalized(source._signal_normalized)
         self.set_rectify_mode(source._rectify_mode)
         self.set_acquisition_active(source._acquisition_active)
+        self.set_empty_message(source.empty_message)
         self.set_preview_active(source._preview_active)
         self.set_visible_layers(source._visible_layers)
         self.set_view_seconds(source._view_seconds)
@@ -1370,7 +1380,7 @@ class EmgWaveformMonitor(QWidget):
         if total_samples:
             self.display_y_bounds()
         if not total_samples:
-            base_msg = "等待 EMG 数据"
+            base_msg = self.empty_message or "等待 EMG 数据"
             if self._stream_status_badge:
                 base_msg = f"{base_msg} · {self._stream_status_badge}"
             self.sample_label.setText(base_msg)

@@ -56,6 +56,7 @@ from emg_client.emg.contracts import (
     V5DeviceStatsSnapshot,
     V5MarkKind,
     V5MarkResponse,
+    V5Opcode,
     ble_rate_error,
     rate_hz_to_v5_code,
 )
@@ -207,6 +208,7 @@ class P2EmgRuntime:
 
         self._session_active: bool = False
         self._preview_enabled: bool = False
+        self._preview_output_epoch: int | None = None
         self._shutting_down: bool = False
         self._session_id: str | None = None
         self._collection_mode: str = config.collection_mode
@@ -1119,6 +1121,26 @@ class P2EmgRuntime:
             ),
         }
 
+    def _ble_status(self, *, full_audit: bool = False, preview_only: bool = False) -> dict:
+        source = self._source
+        if not isinstance(source, BleakEmgSource):
+            return {}
+        link = source.link_snapshot(full_audit=full_audit, preview_only=preview_only)
+        first = link.pop("first_packet_received")
+        return {
+            "device_id": source.device_id,
+            "is_connected": link["connected"],
+            "is_streaming": source.is_streaming,
+            "connection_requested": source.connection_requested,
+            "ble_link_diagnostics": link,
+            "first_packet_received": first,
+            "preview_output_received": (
+                first and self._preview_output_epoch is not None
+                and self._reorder.source_epoch_id == source.clock_epoch_id
+                and self._preview_output_epoch == self._reorder.clock_epoch_id
+            ),
+        }
+
     def build_telemetry_payload(
         self,
         *,
@@ -1202,11 +1224,10 @@ class P2EmgRuntime:
             payload["quality_metrics"].pop("clock_epochs", None)
             payload["reorder_quality"].pop("clock_epochs", None)
         if isinstance(self._source, BleakEmgSource):
-            payload["ble_link_diagnostics"] = self._source.link_snapshot(full_audit=full_audit)
+            payload.update(self._ble_status(full_audit=full_audit))
             if full_audit:
                 # P4 persists this exact terminal audit in quality.json.
                 payload["quality_metrics"]["ble_link_diagnostics"] = payload["ble_link_diagnostics"]
-            payload["connection_requested"] = self._source.connection_requested
             payload["notification_accounting"] = self._source.notification_accounting()
             if self._acceptance_single_connection and full_audit:
                 payload["acceptance_transport_errors"] = self._source.transport.async_errors
@@ -1333,6 +1354,7 @@ class P2EmgRuntime:
                     intervals = ()
                     slot_gaps = ()
                 else:
+                    self._preview_output_epoch = standard.clock_epoch_id
                     self._enqueue_recording(
                         EmgRecordedPacket(None, standard), record_to_storage=False,
                     )
@@ -1526,10 +1548,10 @@ class P2EmgRuntime:
         }
         if isinstance(exc, BleCommandRejected):
             detail["device_response"] = exc.response
-            reason = str(exc.response.get("error") or exc.response.get("status") or "未知原因")
             detail["user_message"] = (
-                f"腕带拒绝预览配置命令：{reason}。预览已停止，自动重连已暂停。"
-                "请确认采样率设置与腕带状态后重新连接；若再次出现，请检查错误报告。"
+                "腕带拒绝了这组设置。请检查采样率后重新连接。"
+                if exc.error_response.orig_opcode == V5Opcode.SET_CONFIG
+                else "腕带拒绝了预览请求。请检查腕带状态后重新连接。"
             )
         payload = self.build_telemetry_payload(live_rate=False, **detail)
         self._write_error_report(payload)
@@ -1695,6 +1717,7 @@ class P2EmgRuntime:
         self._recording = EmgRecordingStream(
             capture, self._source.sample_rate_hz, self._pipeline,
         )
+        self._preview_output_epoch = None
         if reset_reorder:
             floor = (self._reorder.max_seen_tick if self._reorder_source is self._source
                      and self._reorder.source_epoch_id == self._source.clock_epoch_id
@@ -2093,6 +2116,14 @@ class P2EmgRuntime:
                 operation=cmd.command_type.value, error_type=type(exc).__name__,
                 traceback=traceback.format_exc(),
             )
+            if cmd.payload.get("preview") and isinstance(self._source, BleakEmgSource):
+                cause = exc.__cause__ or exc
+                if isinstance(cause, TimeoutError):
+                    payload["user_message"] = "等待腕带响应超时。请重新连接腕带。"
+                elif isinstance(cause, ConnectionError):
+                    payload["user_message"] = "腕带连接已断开。请重新连接腕带。"
+                elif not isinstance(exc, (NonV5FirmwareError, V5HardwareFaultError)):
+                    payload["user_message"] = "预览启动失败。请重新连接腕带。"
             self._write_error_report(payload)
         self.emit_status(event, correlation_id=cmd.command_id, payload=payload)
 
@@ -2175,6 +2206,21 @@ class P2EmgRuntime:
                         raise ConfigValidationError("config must be an application configuration")
                     session_app_cfg = AppConfig.from_dict(cmd.payload["config"])
                 _validate_device_config(session_app_cfg.emg)
+                # Only the workbench requires the same live preview across P4 startup.
+                # Explicit headless callers may still start a cold stream.
+                if "required_ble_preview_ns" in cmd.payload:
+                    required = cmd.payload["required_ble_preview_ns"]
+                    status = self._ble_status(preview_only=True)
+                    link = status.get("ble_link_diagnostics", {})
+                    if not (
+                        self.preview_active and self._hardware_matches(session_app_cfg.emg)
+                        and link.get("connected") and link.get("phase2_streaming")
+                        and status.get("first_packet_received")
+                        and link["preview_deadline_ns"] > link["status_mono_ns"]
+                        and link["configured_rate_hz"] == session_app_cfg.emg.sample_rate_hz
+                        and required and link["stream_started_mono_ns"] == required
+                    ):
+                        raise ConfigValidationError("腕带预览已变化，请确认有数据后再开始采集。")
             except (ValueError, TypeError) as exc:
                 self._reject_config(cmd, exc)
                 return True
@@ -2238,6 +2284,8 @@ class P2EmgRuntime:
                     and self._source.is_streaming
                     and self._hardware_matches(requested_emg)
                 )
+                if "required_ble_preview_ns" in cmd.payload and not seamless:
+                    raise ConfigValidationError("腕带已断开，请重新连接并确认预览。")
                 self._micro_batcher.clear()
                 start_probe = None
                 if seamless:
@@ -2660,6 +2708,7 @@ class P2EmgRuntime:
                     "session_active": self._session_active,
                     "preview_active": self.preview_active,
                     "source_kind": self._source.source_kind,
+                    **self._ble_status(preview_only=True),
                     "reorder_quality": self._reorder.diagnostics_snapshot(full_audit=False),
                     "session_write_accounting": (
                         self._session_write_accounting() if self._session_active else {}
