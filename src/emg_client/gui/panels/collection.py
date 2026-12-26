@@ -168,11 +168,12 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         self.motion_mode = self.motion_section.mode
         self.catalog_section = self._build_catalog_section()
 
-        max_sched = max(1, config.max_schedulable_actions)
+        # Timing edits that fit no trials must stay out of the shared AppConfig.
+        self._pending_timing: dict[str, str | float | int] = {}
+        self._preferred_count = config.max_actions_per_session
         self.trial_count = QSpinBox()
         self.trial_count.setAccessibleName("试次数")
-        self.trial_count.setRange(1, max_sched)
-        self.trial_count.setValue(min(config.max_actions_per_session, max_sched))
+        self.trial_count.setKeyboardTracking(False)
         self.trial_count.setAlignment(Qt.AlignmentFlag.AlignRight)
         self.trial_count.setMinimumWidth(84)
         self.strategy = combo(
@@ -234,6 +235,8 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         self.mode.currentIndexChanged.connect(self._mode_changed)
         self.emg_only_auto_resume.toggled.connect(self._auto_resume_toggled)
         self.trial_list.order_changed.connect(self.changed)
+        self.trial_count.valueChanged.connect(self._set_trial_count)
+        self.strategy.currentIndexChanged.connect(self._plan_changed)
         self._sync_discrete_bounds()
         self._mode_changed()
         self.set_active(False)
@@ -310,20 +313,33 @@ class CollectionTaskPanel(CollapsibleSectionCard):
             section.body_layout.addWidget(control)
         return section
 
-    def _sync_discrete_bounds(self) -> int:
-        max_sched = max(1, int(self.config.max_schedulable_actions))
-        self.config.max_actions_per_session = min(
-            max(1, int(self.config.max_actions_per_session)), max_sched
-        )
+    def _sync_discrete_bounds(self) -> None:
+        maximum = replace(self.config, **self._pending_timing).max_schedulable_actions
+        # A temporary restriction must not erase the last explicit selection.
+        count = min(self._preferred_count, maximum)
         with QSignalBlocker(self.trial_count):
-            self.trial_count.setRange(1, max_sched)
-            if self.trial_count.value() > max_sched:
-                self.trial_count.setValue(max_sched)
-        return max_sched
+            self.trial_count.setRange(1 if maximum else 0, maximum)
+            self.trial_count.setValue(count)
+        self.trial_count.setEnabled(maximum > 0)
+        self.generate_button.setEnabled(maximum > 0)
+        if maximum:
+            for key, value in self._pending_timing.items():
+                setattr(self.config, key, value)
+            self._pending_timing.clear()
+            self.config.max_actions_per_session = count
 
     def _set_timing(self, key: str, value: str | float | int) -> None:
-        setattr(self.config, key, value)
+        self._pending_timing[key] = value
         self._sync_discrete_bounds()
+        self._plan_changed()
+
+    def _set_trial_count(self, count: int) -> None:
+        self._preferred_count = count
+        self.config.max_actions_per_session = count
+        self._plan_changed()
+
+    def _plan_changed(self) -> None:
+        self.error.hide()
         self._show_plan_status()
         self.changed.emit()
 
@@ -444,7 +460,6 @@ class CollectionTaskPanel(CollapsibleSectionCard):
     def _apply_catalog_change(self, selected: int | None = None) -> None:
         self.catalog.apply_to_config(self.config)
         self._refresh_labels(selected)
-        max_sched = self._sync_discrete_bounds()
         plan = self.trial_list.plan
         if plan is not None:
             labels = {label.code: label for label in self.catalog.active_labels()}
@@ -461,33 +476,31 @@ class CollectionTaskPanel(CollapsibleSectionCard):
                 DiscreteTrialPlan(
                     updated,
                     strategy=plan.strategy,
-                    max_actions_per_session=max_sched,
+                    max_actions_per_session=len(updated),
                 )
                 if updated
                 else None
             )
-            if updated:
-                self.trial_count.setValue(min(len(updated), max_sched))
-        self.error.hide()
-        self._show_plan_status()
-        self.changed.emit()
+            if updated and len(updated) != len(plan):
+                self._preferred_count = len(updated)
+                self._sync_discrete_bounds()
+        self._plan_changed()
 
     def generate_trials(self) -> None:
+        if not self.trial_count.maximum():
+            return
         if not self.catalog.active_labels():
             self._show_error("请先新增手势标签。")
             return
-        max_sched = self._sync_discrete_bounds()
+        self._preferred_count = self.trial_count.value()
         self.trial_list.set_plan(
             DiscreteTrialPlan.generate(
-                self.catalog,
-                num_trials=self.trial_count.value(),
+                self.config,
+                num_trials=self._preferred_count,
                 strategy=self.strategy.currentData(),
-                max_actions_per_session=max_sched,
             )
         )
-        self.error.hide()
-        self._show_plan_status()
-        self.changed.emit()
+        self._plan_changed()
 
     def _duration_estimate(self, plan: DiscreteTrialPlan) -> float:
         per_trial = self.config.prepare_countdown_sec + self.config.action_window_sec
@@ -495,15 +508,38 @@ class CollectionTaskPanel(CollapsibleSectionCard):
             per_trial += self.config.fast_transition_delay_sec
         return self.config.start_pause_sec + len(plan) * per_trial
 
+    @property
+    def discrete_plan_error(self) -> str:
+        if not self.trial_count.maximum():
+            return "当前可排 0 个试次，请延长单场时长或缩短停顿、准备和动作窗口。"
+        plan = self.trial_list.plan
+        if plan is None:
+            return "离散模式需先生成试次列表"
+        if self._duration_estimate(plan) > self.config.max_session_duration_sec + 1e-9:
+            return "列表超时，请延长单场时长或减少试次数后重新生成。"
+        if (
+            len(plan) != self.config.max_actions_per_session
+            or plan.strategy != self.strategy.currentData()
+        ):
+            return "试次数或生成顺序已更改，请重新生成列表。"
+        return ""
+
+    def _update_start_button(self) -> None:
+        can_start = self.current_mode != "discrete" or not self.discrete_plan_error
+        self.start_button.setEnabled(self.task_fields.isEnabled() and can_start)
+
     def _show_plan_status(self) -> None:
-        max_sched = self.config.max_schedulable_actions
-        limit = self.config.max_session_duration_sec
-        limit_text = _format_mmss(limit)
+        self._update_start_button()
+        max_sched = self.trial_count.maximum()
+        error = self.discrete_plan_error
+        if not max_sched:
+            self.plan_status.setText(error)
+            return
+        limit_text = _format_mmss(self.config.max_session_duration_sec)
         plan = self.trial_list.plan
         if plan is None:
             self.plan_status.setText(
-                f"离散模式需先生成试次列表"
-                f"（当前上限 {limit_text}，动态最多可排 {max_sched} 个试次）。"
+                f"{error}（当前上限 {limit_text}，动态最多可排 {max_sched} 个试次）。"
             )
             return
         duration = self._duration_estimate(plan)
@@ -512,8 +548,8 @@ class CollectionTaskPanel(CollapsibleSectionCard):
             f"{strategy} · {len(plan)}/{max_sched} 个试次 · "
             f"最长约 {duration:g} s / 上限 {limit_text}"
         )
-        if duration > limit + 1e-9:
-            feedback += f"，超过 {limit} s 上限"
+        if error:
+            feedback += f"。{error}"
         self.plan_status.setText(feedback)
 
     def _auto_resume_toggled(self, _checked: bool) -> None:
@@ -553,12 +589,8 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         }
         if mode == "discrete":
             plan = self.trial_list.plan
-            if plan is None:
-                self._show_error("请先生成离散试次列表。")
-                self.readiness_action_requested.emit("open_task")
-                return
-            if self._duration_estimate(plan) > self.config.max_session_duration_sec + 1e-9:
-                self._show_error("请缩短动作时序或减少试次数，再开始采集。")
+            if error := self.discrete_plan_error:
+                self._show_error(error)
                 self.readiness_action_requested.emit("open_task")
                 return
             payload.update(trial_plan=plan.to_list(), trial_strategy=plan.strategy)
@@ -571,7 +603,7 @@ class CollectionTaskPanel(CollapsibleSectionCard):
         self.emg_only_auto_resume.setEnabled(editable and self.current_mode == "emg_only")
         self.discrete_section.setEnabled(editable)
         self.motion_section.setEnabled(not pending and self.current_mode != "emg_only")
-        self.start_button.setEnabled(editable)
+        self._update_start_button()
         self.stop_button.setEnabled(active and not pending)
         if pending:
             self.summary.set_status("处理中", "warning")

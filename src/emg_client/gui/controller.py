@@ -1279,9 +1279,10 @@ class WorkbenchController(QObject):
             else:
                 text, tone = "摄像头预览未就绪", "danger"
                 action_label, action_key = "重试预览", "retry_camera"
-        elif selected_mode == "discrete" and task.trial_list.plan is None:
-            text, tone = "离散模式需先生成试次列表", "warning"
-            action_label, action_key = "生成试次", "open_task"
+        elif selected_mode == "discrete" and (error := task.discrete_plan_error):
+            text, tone = error, "warning"
+            action_label = "生成试次" if task.trial_count.maximum() else "调整时序"
+            action_key = "open_task"
         elif selected_mode == "discrete" and task.trial_list.plan is not None:
             text, tone = f"就绪 · {len(task.trial_list.plan)} 个离散试次", "positive"
         elif selected_mode == "emg_only":
@@ -1338,6 +1339,16 @@ class WorkbenchController(QObject):
             not self._ble_preview_ready() or preview_ns != self.window.ble_panel.preview_stream_ns
         ):
             return
+        if mode == "discrete":
+            error = self.window.task_panel.discrete_plan_error
+            trials = payload.get("trial_plan")
+            if (
+                error or not isinstance(trials, list)
+                or len(trials) != self.config.discrete.max_actions_per_session
+            ):
+                self.window.show_notice(error or "试次列表与当前设置不符，请重新生成。", error=True)
+                self.window.open_drawer_section("task")
+                return
         self.window.show_notice("")
         self.window.set_disconnect_warning("")
         # The start snapshot includes all idle edits, even those still being debounced.

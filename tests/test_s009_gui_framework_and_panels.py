@@ -16,6 +16,7 @@ from emg_client.emg.filter_config import EmgPipelineConfig
 from emg_client.gui.app import EmgMainWindow
 from emg_client.gui.components.trial_list import DraggableTrialListWidget
 from emg_client.platform_adapters.base import CameraDeviceInfo
+from emg_client.platform_adapters.clock import host_monotonic_ns
 
 
 @pytest.fixture
@@ -171,12 +172,31 @@ def test_ble_selection_accepts_opaque_core_bluetooth_id(window: EmgMainWindow) -
     assert requests[-1]["connect"] is True
     assert requests[-1]["emg_config"]["target_device_id"] == device_id
 
-    panel.update_status({
+    status = {
         "is_connected": True,
         "is_streaming": True,
         "quality_metrics": {"effective_hz": 1994.5, "non_positive_tick_count": 2},
         "sample_accounting": {"drop_overflow": 3},
+    }
+    panel.update_status(status)
+    assert panel.summary.property("tone") == "neutral"
+    assert not panel.connection_ready
+    now = host_monotonic_ns()
+    panel.update_status({
+        **status,
+        "device_id": device_id,
+        "preview_active": True,
+        "first_packet_received": True,
+        "ble_link_diagnostics": {
+            "phase1_ready": True,
+            "configured_rate_hz": panel.config.sample_rate_hz,
+            "phase2_streaming": True,
+            "active_stream_id": 1,
+            "stream_started_mono_ns": now,
+            "preview_deadline_ns": now + 2_000_000_000,
+        },
     })
+    assert panel.connection_ready
     assert panel.summary.property("tone") == "positive"
     assert panel.drops.property("tone") == "warning"
     assert panel.ticks.text().endswith(" 2")
