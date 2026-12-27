@@ -32,6 +32,9 @@ def test_default_app_config_validates_and_roundtrips(tmp_path: Path) -> None:
     assert cfg.gui.theme == "light"
     assert cfg.gui.waveform_refresh_hz == 30
     assert cfg.gui.preview_unthrottled is False
+    assert cfg.cloud.base_url == "https://oemg.ruansilver.com/api/v1"
+    example = Path(__file__).resolve().parents[1] / "config/example.json"
+    assert AppConfig.load_json(example).cloud.base_url == cfg.cloud.base_url
     assert cfg.cloud.source == "desktop"
     assert cfg.collection_mode == "continuous"
     assert cfg.emg_only_auto_resume_on_disconnect is False

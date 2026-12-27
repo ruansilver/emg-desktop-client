@@ -6,7 +6,8 @@ import re
 from functools import partial
 
 import httpx
-from PySide6.QtCore import QObject, Qt, Signal, Slot
+from PySide6.QtCore import QObject, Qt, QUrl, Signal, Slot
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
     QDialog,
     QFrame,
@@ -17,7 +18,6 @@ from PySide6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QScrollArea,
-    QTextEdit,
     QVBoxLayout,
     QWidget,
 )
@@ -46,25 +46,6 @@ def password_strength(password: str) -> int:
                 bool(re.search(r"[^A-Za-z0-9]", password))))
 
 
-def validate_registration(*, username: str, password: str, confirmation: str,
-                          email: str = "", real_name: str = "", reason: str = "") -> dict[str, str]:
-    errors = {}
-    if not 3 <= len(username) <= 50 or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]+", username):
-        errors["username"] = "用户名须为 3–50 位，字母开头，仅含字母、数字、_、.、-"
-    error = validate_password(password, password)
-    if error:
-        errors["password"] = error
-    if password != confirmation:
-        errors["confirmation"] = "两次输入的密码不一致"
-    if email and (len(email) > 120 or not re.fullmatch(r"[^\s@]+@[^\s@]+\.[^\s@]+", email)):
-        errors["email"] = "请输入有效邮箱（不超过 120 字符）"
-    if len(real_name) > 100:
-        errors["real_name"] = "真实姓名不能超过 100 字符"
-    if len(reason) > 500:
-        errors["reason"] = "申请理由不能超过 500 字符"
-    return errors
-
-
 def account_error(error: Exception, operation: str) -> str:
     if isinstance(error, ApiError):
         if error.status_code == 401:
@@ -76,7 +57,7 @@ def account_error(error: Exception, operation: str) -> str:
         if error.status_code == 403 or error.status_code in (0, 400, 409):
             return str(error)
         if error.status_code >= 500:
-            return "平台服务暂不可用，请稍后重试"
+            return f"平台服务暂不可用（HTTP {error.status_code}），请稍后重试"
         return str(error)
     if isinstance(error, httpx.HTTPError):
         return "无法连接平台，请检查网络、代理或证书设置后重试"
@@ -183,6 +164,13 @@ class AccountController(QObject):
 
     def restore_profile(self) -> None:
         client = self.client
+        # A slow keyring read may return the new manual session. The login job
+        # fetches its own profile, possibly before this callback reaches Qt.
+        if isinstance(self.dialog, LoginRegisterDialog) and self.dialog.busy:
+            return
+        profile = client.profile
+        if profile and profile.username:
+            return
 
         def fetch() -> None:
             try:
@@ -290,135 +278,68 @@ class LoginRegisterDialog(_AccountDialog):
     def __init__(self, client: AuthClient, parent: QWidget | None = None) -> None:
         super().__init__(client, parent)
         self.setWindowTitle("平台账号")
-        self.body.addWidget(_label("系统访问", "caption"))
-        self.title = _label("研究员登录", "pageTitle")
-        self.body.addWidget(self.title)
-        self._registering = False
-        login = QWidget()
-        form = QVBoxLayout(login)
-        form.setContentsMargins(0, 0, 0, 0)
-        form.setSpacing(10)
-        self.username = _field(form, "用户名")
-        self.password = _field(form, "密码", password=True)
+        self.registration_url = QUrl(client.base_url)
+        self.registration_url.setUserInfo(None)
+        self.registration_url.setQuery(None)
+        self.registration_url.setFragment(None)
+        root = self.registration_url.path().removesuffix("/api/v1").rstrip("/")
+        self.registration_url.setPath(f"{root}/register")
+        self.body.addWidget(_label(f"EMG 平台 · {self.registration_url.authority()}", "caption"))
+        self.body.addWidget(_label("研究员登录", "pageTitle"))
+        self.username = _field(self.body, "用户名")
+        self.password = _field(self.body, "密码", password=True)
         self.password.returnPressed.connect(self.submit)
-        form.addStretch(1)
-        self.login_page = login
-        self.body.addWidget(login)
-        registration = QWidget()
-        form = QVBoxLayout(registration)
-        form.setContentsMargins(0, 0, 0, 0)
-        form.setSpacing(6)
-        form.addWidget(_label("提交后由管理员人工审批，审批通过后将通过邮件通知。", "caption"))
-        self.fields: dict[str, QLineEdit | QTextEdit] = {}
-        self.field_errors: dict[str, QLabel] = {}
-        for key, title in (("username", "用户名 *"), ("password", "密码 *"),
-                           ("confirmation", "确认密码 *"), ("email", "邮箱（选填）"),
-                           ("real_name", "真实姓名（选填）"), ("reason", "申请理由（选填）")):
-            if key == "reason":
-                form.addWidget(_label(title))
-                field = QTextEdit()
-                field.setAcceptRichText(False)
-                field.setAccessibleName(title)
-                field.setFixedHeight(66)
-                form.addWidget(field)
-            else:
-                field = _field(form, title, password=key in ("password", "confirmation"))
-            self.fields[key] = field
-            error = _label("", "danger")
-            error.hide()
-            form.addWidget(error)
-            self.field_errors[key] = error
-        self.registration_page = registration
-        self.body.addWidget(registration)
-        self.switch_button = _button("没有账号？申请注册", self.switch_view, "ghost")
-        self.footer.insertWidget(0, self.switch_button)
+        self.body.addStretch(1)
+        self.register_button = _button("在浏览器中注册", self.open_registration, "ghost")
+        self.footer.insertWidget(0, self.register_button)
         self.submit_button = _button("登录", self.submit, "accent")
         self.footer.addWidget(self.submit_button)
-        self._set_view(0)
         self.username.setFocus()
 
     @Slot()
-    def switch_view(self) -> None:
-        if self.busy:
+    def open_registration(self) -> None:
+        if self.busy or self.jobs.closed:
             return
-        self._set_view(1 - int(self._registering))
-
-    def _set_view(self, index: int) -> None:
-        self._registering = bool(index)
-        self.login_page.setVisible(not self._registering)
-        self.registration_page.setVisible(self._registering)
-        self.title.setText("申请注册" if index else "研究员登录")
-        self.submit_button.setText("提交申请" if index else "登录")
-        self.switch_button.setText("返回登录" if index else "没有账号？申请注册")
-        self.password.clear()
         self.error.hide()
-        self.resize(540 if index else 500, 760 if index else 420)
+        if not QDesktopServices.openUrl(self.registration_url):
+            self.error.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+            self.error.setText(
+                f"无法打开默认浏览器，请复制以下网址注册：\n{self.registration_url.toString()}"
+            )
+            self.error.show()
 
     @Slot()
     def submit(self) -> None:
         if self.busy or self.jobs.closed:
             return
         client = self.client
-        if not self._registering:
-            username, password = self.username.text().strip(), self.password.text()
-            if not username or not password:
-                self.error.setText("请输入用户名和密码")
-                self.error.show()
-                return
+        username, password = self.username.text().strip(), self.password.text()
+        if not username or not password:
+            self.error.setText("请输入用户名和密码")
+            self.error.show()
+            return
 
-            def login():
-                client.login(username, password)
-                try:
-                    client.me()
-                except (ApiError, httpx.HTTPError):
-                    if not client.access_token:
-                        raise
-                return client.profile
+        def login():
+            client.login(username, password)
+            try:
+                client.me()
+            except (ApiError, httpx.HTTPError):
+                if not client.access_token:
+                    raise
+            return client.profile
 
-            self.submit_button.setText("登录中…")
-            self.switch_button.setEnabled(False)
-            self._run("login", login)
-        else:
-            values = {key: field.toPlainText() if isinstance(field, QTextEdit) else field.text()
-                      for key, field in self.fields.items()}
-            for key in ("username", "email", "real_name", "reason"):
-                values[key] = values[key].strip()
-            errors = validate_registration(**values)
-            for key, label in self.field_errors.items():
-                label.setText(errors.get(key, ""))
-                label.setVisible(key in errors)
-            if errors:
-                self.fields[next(iter(errors))].setFocus()
-                return
-            values.pop("confirmation")
-            self._registered_username = values["username"]
-            self.submit_button.setText("提交中…")
-            self.switch_button.setEnabled(False)
-            self._run("register", partial(client.register, **values))
+        self.submit_button.setText("登录中…")
+        self.register_button.setEnabled(False)
+        self._run("login", login)
 
     def completed(self, operation: str, result) -> None:
-        self.failed(operation)
-        if operation == "login":
-            self.password.clear()
-            self.authenticated.emit()
-            self.accept()
-        elif operation == "register":
-            self._notice = self._message(result["message"])
-            self._notice.finished.connect(self._registered)
-
-    @Slot(int)
-    def _registered(self, _result: int) -> None:
-        if self.jobs.closed:
-            return
-        self._set_view(0)
-        self.username.setText(self._registered_username)
-        for key in ("password", "confirmation"):
-            self.fields[key].clear()
-        self.password.setFocus()
+        self.password.clear()
+        self.authenticated.emit()
+        self.accept()
 
     def failed(self, operation: str) -> None:
-        self.switch_button.setEnabled(True)
-        self.submit_button.setText("提交申请" if self._registering else "登录")
+        self.register_button.setEnabled(True)
+        self.submit_button.setText("登录")
 
 
 class ChangePasswordDialog(_AccountDialog):

@@ -26,6 +26,18 @@ hardware acceptance. For operator-run Linux product diagnostics, combine
 without an unbounded upload/UI wait. This requires the existing `sudo -v`
 authorization for `btmon` and never changes PHY, drivers, or controller defaults.
 
+The default `cloud.base_url` is `https://oemg.ruansilver.com/api/v1`. At GUI
+startup, only the exact previous default `http://127.0.0.1:8080/api/v1` in
+automatically loaded `settings.json` is upgraded in memory, and only if the
+data directory has no cloud history. Existing upload jobs, uploaded records,
+mirror or sync state, or an unreadable ledger keep the old address. Passing
+a file with `--config` preserves its URL, including a local development server.
+Use a separate `data_root_dir` for each platform to keep experiment IDs distinct.
+Registration opens the same platform's `/register` page in the default browser.
+Saved sessions are now scoped to the platform URL. Sign in again after upgrading.
+Device labels outside printable ASCII keep their original keyring identity
+and use `emg-desktop-client` in the HTTP device header.
+
 The cloud HTTP client is created on first network use, so proxy or certificate
 configuration errors cannot block local acquisition. Cloud operations retain
 HTTPX's environment proxy/TLS handling and report initialization failures in

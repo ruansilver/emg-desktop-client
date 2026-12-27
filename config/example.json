@@ -70,7 +70,7 @@
     "preview_unthrottled": true
   },
   "cloud": {
-    "base_url": "http://127.0.0.1:8080/api/v1",
+    "base_url": "https://oemg.ruansilver.com/api/v1",
     "source": "desktop",
     "chunk_size_bytes": 5242880,
     "freeze_upload_during_collection": true,

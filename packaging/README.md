@@ -1,6 +1,6 @@
 # 源码交付与运行说明
 
-1.2.3 提供 Windows x64 和 macOS ARM64 原生应用包。Mac 用户解压原生包后打开 `EMGDesktop.app`。如需自行构建，可下载另附的源码构建包，解压后在包内运行 `bash BUILD-MAC.command`。构建条件和验证方式见[原生打包说明](README-native.md)。下文保留源码包的运行方式及 1.0.0 历史验收背景，当前平台状态以[发布清单](release-manifest.json)和每份制品的构建记录为准。
+1.2.4 提供 Windows x64 和 macOS ARM64 原生应用包。Mac 用户解压原生包后打开 `EMGDesktop.app`。如需自行构建，可下载另附的源码构建包，解压后在包内运行 `bash BUILD-MAC.command`。构建条件和验证方式见[原生打包说明](README-native.md)。下文保留源码包的运行方式及 1.0.0 历史验收背景，当前平台状态以[发布清单](release-manifest.json)和每份制品的构建记录为准。
 
 1.0.0 本地交付是含模型的源码包，使用 Python 3.12 运行。
 当前 Ubuntu 主机与绿联 B 的产品场景和扫描修复已通过真机验证。
@@ -16,8 +16,8 @@ PYTHONPATH=src python -m emg_client
 
 首次无用户配置时默认使用 Mock/合成源；已有用户默认配置时会加载保存的配置。
 要始终以独立的 Mock 配置启动，可将 `config/example.json` 复制为自己的配置后使用
-`--config "/absolute/path/my-settings.json"`，不要覆盖已有配置。示例配置的云端地址是
-本地占位地址，真实上传前在平台面板填写自己的目标地址。
+`--config "/absolute/path/my-settings.json"`，不要覆盖已有配置。示例配置默认连接
+`https://oemg.ruansilver.com/api/v1`。如需连接本地或自建平台，请在独立配置中填写 `cloud.base_url`。
 
 本项目当前开发机可直接使用既有入口（由用户执行，会预加载真实相机）：
 

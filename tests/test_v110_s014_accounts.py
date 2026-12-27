@@ -8,9 +8,10 @@ from concurrent.futures import ThreadPoolExecutor
 
 import httpx
 import pytest
-from PySide6.QtCore import QCoreApplication, QEvent, QTimer
+from PySide6.QtCore import QCoreApplication, QEvent, Qt, QTimer
+from PySide6.QtGui import QDesktopServices
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QMessageBox
+from PySide6.QtWidgets import QApplication, QLabel, QLineEdit, QMessageBox, QScrollArea, QTextEdit
 
 from emg_client.cloud.auth_client import ApiError, AuthClient, AuthTokens, UserProfile
 from emg_client.config.models import AppConfig
@@ -20,7 +21,6 @@ from emg_client.gui.account_dialogs import (
     LoginRegisterDialog,
     password_strength,
     validate_password,
-    validate_registration,
 )
 from emg_client.gui.app import EmgMainWindow
 from tests.test_s013_cloud_integration import MemoryCredentials
@@ -62,28 +62,44 @@ def dispose(widget):
     QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
 
 
-@pytest.mark.parametrize("status", [200, 202])
-def test_register_is_anonymous_and_uses_exact_contract(status):
-    requests = []
-
+@pytest.mark.parametrize("label", ["实验室 B", "lab\nB"])
+def test_custom_device_label_preserves_keyring_identity_and_valid_http_headers(label):
     def handler(request):
-        requests.append(request)
-        return httpx.Response(status, json={"message": "等待审批"})
+        assert request.headers["X-Device-Label"] == "emg-desktop-client"
+        return httpx.Response(200, json=TOKENS)
 
-    client = authenticated_client(handler)
-    result = client.register(username="researcher", password="Password1", email="", reason="  ")
-    assert result["message"] == "等待审批"
-    request = requests[-1]
-    assert request.url.path == "/api/v1/registration"
-    assert "Authorization" not in request.headers
-    assert json.loads(request.content) == {"username": "researcher", "password": "Password1"}
-    client.register(username="researcher", password="Password1", email="a@b.org",
-                    real_name="真实姓名", reason="科研采集")
-    assert json.loads(requests[-1].content) == {
-        "username": "researcher", "password": "Password1", "email": "a@b.org",
-        "realName": "真实姓名", "reason": "科研采集",
-    }
-    client.close()
+    credentials = MemoryCredentials()
+    client = AuthClient("https://lab.invalid", device_label=label, credentials=credentials,
+                        transport=httpx.MockTransport(handler))
+    try:
+        client.login("researcher", "Password1")
+        assert credentials.get_password(client.credential_service, label)
+        client.refresh()
+        client.request("GET", "/probe")
+        client.logout()
+        assert not credentials.values
+    finally:
+        client.close()
+
+
+def test_saved_session_is_scoped_to_the_normalized_platform():
+    credentials = MemoryCredentials()
+    credentials.set_password("emg-desktop-client", "desktop-client-01", json.dumps(TOKENS))
+
+    def client_for_url(url):
+        return AuthClient(url, device_label="desktop-client-01", credentials=credentials)
+
+    production = client_for_url(AppConfig().cloud.base_url)
+    local = client_for_url("http://127.0.0.1:8080/api/v1")
+    reopened = client_for_url("https://oemg.ruansilver.com/")
+    try:
+        assert production.load_saved_session() is None
+        production._persist(AuthTokens(**TOKENS))
+        assert local.load_saved_session() is None
+        assert reopened.load_saved_session() == AuthTokens(**TOKENS)
+    finally:
+        for client in (production, local, reopened):
+            client.close()
 
 
 def test_profile_model_and_me_contract():
@@ -236,16 +252,6 @@ def test_logout_offline_and_slow_keyring_never_blocks_state_read():
     client.close()
 
 
-@pytest.mark.parametrize(("username", "valid"), [
-    ("ab", False), ("abc", True), ("a" * 50, True), ("a" * 51, False),
-    ("1abc", False), ("中abc", False), ("a.-_1", True), ("a b", False),
-])
-def test_registration_username_boundaries(username, valid):
-    errors = validate_registration(
-        username=username, password="Password1", confirmation="Password1")
-    assert ("username" not in errors) == valid
-
-
 @pytest.mark.parametrize("password,valid", [
     ("Aa12345", False), ("Aa123456", True), ("A1" + "a" * 126, True),
     ("A1" + "a" * 127, False), ("abcde123", False), ("ABCDE123", False), ("Abcdefgh", False),
@@ -255,28 +261,41 @@ def test_password_policy_boundaries(password, valid):
     assert validate_password("Password1", "different")
 
 
-@pytest.mark.parametrize("key,value,valid", [
-    ("email", "", True), ("email", "a@b.org", True), ("email", "a@b", False),
-    ("email", "a" * 114 + "@b.org", True), ("email", "a" * 115 + "@b.org", False),
-    ("real_name", "名" * 100, True), ("real_name", "名" * 101, False),
-    ("reason", "理" * 500, True), ("reason", "理" * 501, False),
-])
-def test_optional_field_boundaries(key, value, valid):
-    errors = validate_registration(username="abc", password="Password1", confirmation="Password1",
-                                   **{key: value})
-    assert (key not in errors) == valid
+def test_password_strength():
     assert password_strength("") == 0
     assert password_strength("StrongPassword1!") == 4
 
 
-def test_login_updates_shared_header_and_lazy_management(qapp, tmp_path, monkeypatch):
-    monkeypatch.setattr(AuthClient, "load_saved_session", lambda self: None)
+@pytest.mark.parametrize("restore_timing", ["before_login", "during_profile", "after_login"])
+def test_login_updates_shared_header_and_lazy_management(qapp, tmp_path, restore_timing):
+    reading, release_read = threading.Event(), threading.Event()
+    fetching, release_profile = threading.Event(), threading.Event()
+
+    def read(*_args):
+        reading.set()
+        assert release_read.wait(3)
+        return None
+
     window = EmgMainWindow(AppConfig(data_root_dir=str(tmp_path)))
     window.cloud_client.credentials = MemoryCredentials()
-    window.cloud_client._transport = httpx.MockTransport(lambda r: httpx.Response(
-        200, json=TOKENS if r.url.path.endswith("/login") else PROFILE))
+    window.cloud_client.credentials.get_password = read
+    requests = []
+
+    def handler(request):
+        requests.append((request.method, str(request.url)))
+        if request.url.path.endswith("/login"):
+            return httpx.Response(200, json=TOKENS)
+        fetching.set()
+        assert release_profile.wait(3)
+        return httpx.Response(200, json=PROFILE)
+
+    window.cloud_client._transport = httpx.MockTransport(handler)
     try:
         window.show()
+        wait_for(reading.is_set)
+        if restore_timing == "before_login":
+            release_read.set()
+            wait_for(lambda: window._credential_restore_finished)
         window.account_button.click()
         dialog = window.account_controller.dialog
         assert isinstance(dialog, LoginRegisterDialog)
@@ -284,17 +303,33 @@ def test_login_updates_shared_header_and_lazy_management(qapp, tmp_path, monkeyp
         dialog.password.setText("Password1")
         dialog.submit()
         assert not dialog.username.isEnabled()
+        assert not dialog.register_button.isEnabled()
+        wait_for(fetching.is_set)
+        if restore_timing == "during_profile":
+            release_read.set()
+            wait_for(lambda: window._credential_restore_finished)
+        release_profile.set()
         wait_for(lambda: window.account_controller.dialog is None)
+        release_read.set()
+        wait_for(lambda: window._credential_restore_finished)
+        # Drain any profile refresh enqueued by a late credential callback.
+        window.account_controller.jobs.queue.submit("barrier", lambda: None)[1].result(2)
+        assert requests == [
+            ("POST", "https://oemg.ruansilver.com/api/v1/auth/login"),
+            ("GET", "https://oemg.ruansilver.com/api/v1/auth/me"),
+        ]
         assert window.account_button.text() == "林研究员"
         assert not window.session_panel_created
         assert window.session_panel.account_pill.text() == "林研究员"
         assert not hasattr(window.session_panel, "account_panel")
     finally:
+        release_read.set()
+        release_profile.set()
         dispose(window)
 
 
 @pytest.mark.parametrize("status,message", [(401, "用户名或密码错误"), (403, "账号审批中"),
-                                            (429, "操作过于频繁"), (503, "暂不可用")])
+                                            (429, "操作过于频繁"), (503, "HTTP 503")])
 def test_login_error_messages(qapp, status, message):
     client = client_for(lambda r: httpx.Response(status, json={"detail": "账号审批中"}))
     dialog = LoginRegisterDialog(client)
@@ -305,36 +340,63 @@ def test_login_error_messages(qapp, status, message):
     wait_for(lambda: not dialog.busy)
     assert message in dialog.error.text()
     assert dialog.username.isEnabled()
+    assert dialog.register_button.isEnabled()
     dispose(dialog)
     client.close()
 
 
-def test_registration_validation_and_202_confirmation(qapp):
-    requests = []
+@pytest.mark.parametrize(("base_url", "expected"), [
+    (None, "https://oemg.ruansilver.com/register"),
+    ("https://lab.invalid:8443/emg/api/v1/", "https://lab.invalid:8443/emg/register"),
+    ("https://user:secret@lab.invalid/api/v1?key=secret#test", "https://lab.invalid/register"),
+    ("http://127.0.0.1:8080", "http://127.0.0.1:8080/register"),
+])
+def test_registration_only_opens_the_platform_in_the_browser(qapp, monkeypatch, base_url, expected):
+    opened = []
 
-    def handler(request):
-        requests.append(request)
-        return httpx.Response(202, json={"message": "申请已进入审批队列"})
+    def open_url(url):
+        opened.append(url.toString())
+        return True
 
-    client = client_for(handler)
+    monkeypatch.setattr(QDesktopServices, "openUrl", open_url)
+    client = AuthClient(base_url or AppConfig().cloud.base_url, credentials=MemoryCredentials())
     dialog = LoginRegisterDialog(client)
-    dialog.open()
-    dialog.switch_view()
-    dialog.submit()
-    assert not requests
-    assert dialog.field_errors["username"].isVisible()
-    for key, value in {"username": "researcher", "password": "Password1",
-                       "confirmation": "Password1"}.items():
-        dialog.fields[key].setText(value)
-    dialog.submit()
-    wait_for(lambda: not dialog.busy)
-    assert dialog._notice.text() == "申请已进入审批队列"
-    assert dialog._registering
-    dialog._notice.accept()
-    assert not dialog._registering
-    assert dialog.username.text() == "researcher"
-    dispose(dialog)
-    client.close()
+    try:
+        dialog.open()
+        dialog.username.setText("researcher")
+        dialog.password.setText("Password1")
+        dialog.register_button.click()
+        assert opened == [expected]
+        assert client._http is None
+        assert dialog.isVisible() and dialog.submit_button.text() == "登录"
+        assert dialog.username.text() == "researcher"
+        assert set(dialog.findChildren(QLineEdit)) == {dialog.username, dialog.password}
+        assert not dialog.findChildren(QTextEdit)
+        assert not dialog.findChild(QScrollArea).verticalScrollBar().isVisible()
+        assert any(expected.split("/")[2] in label.text() for label in dialog.findChildren(QLabel))
+    finally:
+        dispose(dialog)
+        client.close()
+
+
+def test_registration_browser_failure_shows_copyable_url_and_allows_retry(qapp, monkeypatch):
+    monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: False)
+    client = client_for(lambda request: httpx.Response(200, json=TOKENS))
+    dialog = LoginRegisterDialog(client)
+    try:
+        dialog.open()
+        dialog.register_button.click()
+        assert dialog.error.isVisible()
+        assert "http://platform.invalid/register" in dialog.error.text()
+        assert dialog.error.textInteractionFlags() & Qt.TextInteractionFlag.TextSelectableByMouse
+        assert dialog.submit_button.isEnabled() and not dialog.busy
+        monkeypatch.setattr(QDesktopServices, "openUrl", lambda url: True)
+        dialog.register_button.click()
+        assert not dialog.error.isVisible()
+        assert client._http is None
+    finally:
+        dispose(dialog)
+        client.close()
 
 
 def test_account_center_devices_confirmation_password_and_logout(qapp):
@@ -603,38 +665,6 @@ def test_login_network_error_and_offline_profile_fallback(qapp):
     wait_for(lambda: not dialog.busy)
     assert "网络" in dialog.error.text()
     dispose(dialog)
-    client.close()
-
-
-def test_login_does_not_scroll_for_hidden_registration_form(qapp):
-    from PySide6.QtWidgets import QScrollArea
-
-    client = client_for(lambda r: httpx.Response(200, json={}))
-    dialog = LoginRegisterDialog(client)
-    dialog.open()
-    QTest.qWait(20)
-    assert not dialog.findChild(QScrollArea).verticalScrollBar().isVisible()
-    dialog.switch_view()
-    dialog.resize(500, 480)
-    QTest.qWait(20)
-    assert dialog.findChild(QScrollArea).verticalScrollBar().isVisible()
-    assert dialog.submit_button.isVisible()
-    assert dialog.cancel_button.isVisible()
-    dispose(dialog)
-    client.close()
-
-
-def test_registration_strips_http_client_default_auth():
-    def handler(request):
-        assert "authorization" not in request.headers
-        return httpx.Response(202, json={})
-
-    http = httpx.Client(headers={"Authorization": "Bearer default-token"},
-                        auth=("default-user", "default-password"),
-                        transport=httpx.MockTransport(handler))
-    client = AuthClient("http://platform.invalid", http_client=http,
-                        credentials=MemoryCredentials())
-    assert "message" in client.register(username="user", password="Password1")
     client.close()
 
 

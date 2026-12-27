@@ -1,10 +1,13 @@
 {
   "application": "emg-desktop-client",
-  "version": "1.2.3",
+  "version": "1.2.4",
   "delivery_kind": "native_windows_x64_and_macos_arm64",
   "acceptance_as_of": "2026-12-27",
   "acceptance_status": "see_per_artifact_validation",
   "changes": [
+    "Default to https://oemg.ruansilver.com/api/v1 and migrate the exact legacy loopback URL only for automatically loaded GUI settings with no cloud history. Preserve explicit --config profiles and keep the previous server when the ledger cannot be checked",
+    "Show the target platform in the login dialog, open its registration page in the default browser and provide a copyable URL if opening fails",
+    "Scope saved credentials to the normalized platform URL, handle non-ASCII device labels in HTTP headers and avoid duplicate profile requests during sign-in",
     "Restrict BLE hardware rates to 250, 500, 1000, 1200 and 2000 Hz, confirm dependent changes before downgrading, and require configuration readback and a valid first packet on the current stream before recording",
     "Track each gap deadline, preserve stream origins and MARK boundaries, and check raw coverage against the current bundle while separating device gaps from writer drops",
     "Offer interactive repair with a backup for legacy bandpass and trial timing conflicts, and keep the selected discrete plan consistent through recording start",
@@ -30,7 +33,7 @@
   "platforms": {
     "ubuntu": {
       "adapter": "v4l2/bluez",
-      "validation": "Offline regression for 1.2.3. Historical 1.2.1 hardware baseline on Ubuntu 24.04.5 x86_64 with BlueZ hci0 and test board ff00832a passed 500 Hz and 1000 Hz steady-state runs of 30 s, 5 min and 30 min (S == U == W), the 720p vs 1080p load comparison and three-mode platform verification."
+      "validation": "Offline regression for 1.2.4. Historical 1.2.1 hardware baseline on Ubuntu 24.04.5 x86_64 with BlueZ hci0 and test board ff00832a passed 500 Hz and 1000 Hz steady-state runs of 30 s, 5 min and 30 min (S == U == W), the 720p vs 1080p load comparison and three-mode platform verification."
     },
     "windows": {
       "adapter": "msmf/winrt",
@@ -43,7 +46,7 @@
       "architecture": "arm64",
       "minimum_os": "13",
       "packaging_qt": "6.11.0",
-      "validation": "Native ARM64 build passed ad-hoc signature verification, startup self-check, CPU model inference, headless smoke and camera discovery. Apple notarization was not performed. Physical BLE, camera switching and Keychain persistence remain unverified on target hardware."
+      "validation": "Native ARM64 build, ad-hoc signature verification, startup self-check, CPU model inference, headless smoke and camera discovery recorded alongside each artifact. Apple notarization was not performed. Physical BLE, camera switching and Keychain persistence remain unverified on target hardware."
     }
   },
   "dependency_constraints": "packaging/constraints-runtime.txt",

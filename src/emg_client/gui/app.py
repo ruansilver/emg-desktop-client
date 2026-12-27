@@ -626,7 +626,9 @@ class EmgMainWindow(QMainWindow):
             time.perf_counter() - started
         ) * 1000)
         self._apply_restored_session_status()
-        self.account_controller.restore_profile()
+        # A manual login may have finished while this startup callback was queued.
+        if tokens is not None and tokens is self.cloud_client.tokens:
+            self.account_controller.restore_profile()
 
     def _apply_restored_session_status(self) -> None:
         self._sync_account_state()
@@ -644,7 +646,9 @@ class EmgMainWindow(QMainWindow):
             metrics.elidedText(name, Qt.TextElideMode.ElideRight, 130)
             if logged_in else "登录 / 未登录"
         )
-        self.account_button.setToolTip(f"账号中心 · {name}" if logged_in else "登录或申请注册")
+        self.account_button.setToolTip(
+            f"账号中心 · {name}" if logged_in else "登录或在浏览器中注册"
+        )
         if self._session_panel is not None:
             self._session_panel.sync_account_state()
 

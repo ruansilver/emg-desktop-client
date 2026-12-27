@@ -527,7 +527,7 @@ class GuiConfig:
 class CloudPlatformConfig:
     """Configuration for EMG Data Management Platform integration (DEC-003)."""
 
-    base_url: str = "http://127.0.0.1:8080/api/v1"
+    base_url: str = "https://oemg.ruansilver.com/api/v1"
     source: str = "desktop"
     chunk_size_bytes: int = 5 * 1024 * 1024
     freeze_upload_during_collection: bool = True

@@ -94,7 +94,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.config or config_path.exists():
             from emg_client.gui.config_repair import load_startup_config
 
-            config = load_startup_config(config_path)
+            config = load_startup_config(config_path, default_settings=args.config is None)
             if config is None:
                 return 1
         else:

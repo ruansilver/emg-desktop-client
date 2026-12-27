@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 import os
+import sys
 from dataclasses import replace
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -22,26 +23,39 @@ from PySide6.QtWidgets import (
 from emg_client.config.models import (
     DISCRETE_MAX_SESSION_DURATION_SEC,
     AppConfig,
+    CloudPlatformConfig,
     ConfigValidationError,
     LegacyConfigConflict,
 )
 from emg_client.emg.filter_config import EmgPipelineConfig
 from emg_client.gui.controller import _save_settings
 from emg_client.gui.theme import apply_widget_theme
+from emg_client.platform_adapters.packaged_runtime import packaged_data_root
+from emg_client.storage.sqlite_repo import can_migrate_platform
 
 
-def load_startup_config(path: Path) -> AppConfig | None:
+def load_startup_config(path: Path, *, default_settings: bool = False) -> AppConfig | None:
     """Keep the bytes that produced the draft until the operator confirms or cancels."""
     try:
         original = path.read_bytes()
-        return AppConfig.from_json_bytes(original)
+        config = AppConfig.from_json_bytes(original)
     except LegacyConfigConflict as conflict:
         dialog = ConfigRepairDialog(path, original, conflict)
-        if dialog.exec() == QDialog.DialogCode.Accepted:
-            return dialog.saved_config
+        if dialog.exec() != QDialog.DialogCode.Accepted or dialog.saved_config is None:
+            return None
+        config = dialog.saved_config
     except (OSError, ValueError, TypeError, OverflowError) as exc:
         QMessageBox.critical(None, "无法加载配置", f"{path}\n{exc}")
-    return None
+        return None
+    # Earlier releases persisted the development URL even for ordinary GUI users.
+    # Keep explicit --config profiles intact, including local development setups.
+    if default_settings and config.cloud.base_url == "http://127.0.0.1:8080/api/v1":
+        root = config.data_root_dir
+        if getattr(sys, "frozen", False):
+            root = packaged_data_root(root, path)
+        if can_migrate_platform(root):
+            config.cloud.base_url = CloudPlatformConfig().base_url
+    return config
 
 
 class ConfigRepairDialog(QDialog):

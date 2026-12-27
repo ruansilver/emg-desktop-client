@@ -7,6 +7,7 @@ workers can use it without introducing an event loop into the acquisition GUI.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import threading
@@ -135,15 +136,22 @@ class AuthClient:
         *,
         device_label: str = "emg-desktop-client",
         credentials: CredentialStore | None = None,
-        credential_service: str = "emg-desktop-client",
+        credential_service: str | None = None,
         http_client: httpx.Client | None = None,
         transport: httpx.BaseTransport | None = None,
     ) -> None:
         normalized = base_url.rstrip("/")
         self.base_url = normalized if normalized.endswith("/api/v1") else f"{normalized}/api/v1"
         self.device_label = device_label.strip() or "emg-desktop-client"
+        # Keep the original device name in the keyring, even if HTTP cannot carry it.
+        self._header_label = (
+            self.device_label if self.device_label.isascii() and self.device_label.isprintable()
+            else "emg-desktop-client"
+        )
         self.credentials = credentials or _default_credentials()
-        self.credential_service = credential_service
+        # Pre-upgrade entries have no platform identity. Never replay them to a new server.
+        platform_id = hashlib.sha256(self.base_url.encode()).hexdigest()
+        self.credential_service = credential_service or f"emg-desktop-client:{platform_id}"
         self._http = http_client
         self._transport = transport
         self._http_lock = threading.Lock()
@@ -262,7 +270,7 @@ class AuthClient:
             version = self._session_version
         response = self._get_http().request(
             "POST", self._url("/auth/login"), json={"username": username, "password": password},
-            headers={"X-Device-Label": self.device_label},
+            headers={"X-Device-Label": self._header_label},
         )
         payload = self._decode(response)
         tokens = AuthTokens.from_payload(payload)
@@ -312,7 +320,7 @@ class AuthClient:
                     "POST", self._url("/auth/logout"),
                     json={"refresh_token": tokens.refresh_token},
                     headers={"Authorization": f"Bearer {tokens.access_token}",
-                             "X-Device-Label": self.device_label},
+                             "X-Device-Label": self._header_label},
                 )
             except (ApiError, httpx.HTTPError):
                 pass
@@ -336,24 +344,6 @@ class AuthClient:
             self._profile = profile
             self._notify()
         return profile
-
-    def register(self, *, username: str, password: str, email: str | None = None,
-                 real_name: str | None = None, reason: str | None = None) -> dict:
-        payload = {"username": username, "password": password}
-        for key, value in (("email", email), ("realName", real_name), ("reason", reason)):
-            if value and value.strip():
-                payload[key] = value.strip()
-        # Bypass authenticated request/retry, even when a session already exists.
-        http = self._get_http()
-        request = http.build_request(
-            "POST", self._url("/registration"), json=payload,
-            headers={"X-Device-Label": self.device_label},
-        )
-        request.headers.pop("Authorization", None)
-        response = http.send(request, auth=None)
-        result = self._decode(response)
-        result["message"] = result.get("message") or "申请已提交，审批通过后将通过邮件通知"
-        return result
 
     def change_password(self, old_password: str, new_password: str) -> None:
         # Build the body for EACH attempt: refresh rotation changes currentRefreshToken.
@@ -411,7 +401,7 @@ class AuthClient:
             response = self._get_http().request(
                 "POST", self._url("/auth/refresh"),
                 json={"refresh_token": current.refresh_token},
-                headers={"X-Device-Label": self.device_label},
+                headers={"X-Device-Label": self._header_label},
             )
             payload = self._decode(response)
             tokens = AuthTokens.from_payload(payload)
@@ -452,7 +442,7 @@ class AuthClient:
                 observed = self._token_version
                 payload = dict(kwargs)
                 headers = dict(payload.pop("headers", {}) or {})
-                headers["X-Device-Label"] = self.device_label
+                headers["X-Device-Label"] = self._header_label
                 tokens = self._tokens
                 if tokens:
                     scheme = ("Bearer" if tokens.token_type.lower() == "bearer"

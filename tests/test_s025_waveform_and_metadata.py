@@ -512,9 +512,15 @@ def test_session_metadata_editing_zip_sqlite_and_cloud_sync(tmp_path: Path) -> N
         return httpx.Response(404)
 
     creds = _MemoryCredentials()
+    api_client = AuthClient(
+        "http://platform.test",
+        device_label="desktop-client-01",
+        credentials=creds,
+        transport=httpx.MockTransport(handler),
+    )
     creds.set_password(
-        "emg-desktop-client",
-        "desktop-client-01",
+        api_client.credential_service,
+        api_client.device_label,
         json.dumps(
             {
                 "access_token": "test-token",
@@ -523,12 +529,6 @@ def test_session_metadata_editing_zip_sqlite_and_cloud_sync(tmp_path: Path) -> N
                 "expires_in": 3600,
             }
         ),
-    )
-    api_client = AuthClient(
-        "http://platform.test",
-        device_label="desktop-client-01",
-        credentials=creds,
-        transport=httpx.MockTransport(handler),
     )
     api_client.load_saved_session()
     upload_manager = CloudUploadManager(api_client, ledger)

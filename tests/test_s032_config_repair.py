@@ -7,6 +7,7 @@ import os
 import subprocess
 import sys
 from pathlib import Path
+from zipfile import ZipFile
 
 import pytest
 from PySide6.QtCore import QCoreApplication, QEvent
@@ -21,6 +22,7 @@ from emg_client.config.models import (
 from emg_client.gui import config_repair
 from emg_client.gui.app import EmgMainWindow
 from emg_client.gui.config_repair import ConfigRepairDialog, load_startup_config
+from emg_client.storage.sqlite_repo import SessionLedger
 
 # Default settings saved by 718a7380a9560e8d8c65089fdf2fc2185b26bd14. Keep tests usable
 # in source archives and shallow checkouts without importing an old model at runtime.
@@ -65,6 +67,60 @@ def _check(path, passed):
     assert check["name"] == "configuration"
     assert check["status"] == ("ok" if passed else "error")
     return check["detail"]
+
+
+@pytest.mark.parametrize(("base_url", "default_settings", "expected"), [
+    ("http://127.0.0.1:8080/api/v1", True, "https://oemg.ruansilver.com/api/v1"),
+    ("http://127.0.0.1:8080/api/v1", False, "http://127.0.0.1:8080/api/v1"),
+    ("https://lab.invalid/api/v1", True, "https://lab.invalid/api/v1"),
+])
+def test_only_auto_saved_local_default_moves_to_production(
+    tmp_path, base_url, default_settings, expected,
+):
+    path = tmp_path / "settings.json"
+    config = AppConfig()
+    config.data_root_dir = str(tmp_path / "sessions")
+    config.cloud.base_url = base_url
+    config.cloud.device_label = "实验室 B"
+    config.save_json(path)
+    original = path.read_bytes()
+    loaded = load_startup_config(path, default_settings=default_settings)
+    config.cloud.base_url = expected
+    assert loaded == config
+    assert path.read_bytes() == original
+    assert not Path(config.data_root_dir).exists()
+
+
+@pytest.mark.parametrize(
+    "history", ["empty", "local", "paused", "uploaded", "synced", "unreadable"],
+)
+def test_legacy_platform_respects_packaged_ledger(tmp_path, monkeypatch, history):
+    monkeypatch.setattr(sys, "frozen", True, raising=False)
+    path = tmp_path / "settings.json"
+    config = AppConfig()
+    config.data_root_dir = "实验记录 #1"
+    config.cloud.base_url = "http://127.0.0.1:8080/api/v1"
+    config.save_json(path)
+    ledger = SessionLedger(tmp_path / config.data_root_dir)
+    ledger.initialize()
+    if history == "synced":
+        ledger.set_sync_cursor("mirror", "42")
+    if history in ("local", "paused", "uploaded"):
+        bundle = ledger.data_root_dir / "test.zip"
+        with ZipFile(bundle, "w") as archive:
+            archive.writestr("manifest.json", json.dumps({"session_id": "test"}))
+            archive.writestr("quality.json", "{}")
+        ledger.register_bundle(bundle, uploaded=history == "uploaded")
+        if history == "paused":
+            ledger.save_upload_job("job", "test", status="paused", upload_id="42")
+    ledger.close()
+    if history == "unreadable":
+        ledger.db_path.write_bytes(b"invalid database")
+    before = ledger.db_path.read_bytes()
+    loaded = load_startup_config(path, default_settings=True)
+    expected = (AppConfig() if history in ("empty", "local") else config).cloud.base_url
+    assert loaded.cloud.base_url == expected
+    assert ledger.db_path.read_bytes() == before
 
 
 @pytest.mark.parametrize("case", ["default", "custom"])

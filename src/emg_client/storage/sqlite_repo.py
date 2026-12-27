@@ -13,7 +13,7 @@ import time
 import zipfile
 import zlib
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -28,6 +28,25 @@ if TYPE_CHECKING:
     from emg_client.storage.bundle_writer import BundleFinalizeSummary
 
 DB_FILENAME = "sessions.sqlite3"
+
+
+def can_migrate_platform(data_root_dir: str | Path) -> bool:
+    """Legacy cloud IDs are local to one server. Never migrate an uncertain ledger."""
+    try:
+        path = Path(data_root_dir).expanduser().resolve() / DB_FILENAME
+        if not path.exists():
+            return True
+        with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro", uri=True, timeout=0)) as db:
+            linked = db.execute("""
+                SELECT EXISTS (SELECT 1 FROM upload_jobs)
+                    OR EXISTS (SELECT 1 FROM cloud_experiment_mirror)
+                    OR EXISTS (SELECT 1 FROM purged_cloud_experiments)
+                    OR EXISTS (SELECT 1 FROM sync_cursor)
+                    OR EXISTS (SELECT 1 FROM sessions WHERE uploaded = 1)
+            """).fetchone()[0]
+            return not linked
+    except (OSError, sqlite3.Error):
+        return False
 
 
 def _utc_now() -> str:
