@@ -1,6 +1,6 @@
 # 源码交付与运行说明
 
-1.2.3 提供 Windows x64 原生包与 macOS ARM64 源码构建包。Mac 用户可在解压目录运行 `bash BUILD-MAC.command`。构建条件和验证方式见 [原生打包说明](README-native.md)。下文保留源码包的运行方式及 1.0.0 历史验收背景，当前平台状态以 [发布清单](release-manifest.json) 和每份制品的构建记录为准。
+1.2.3 提供 Windows x64 和 macOS ARM64 原生应用包。Mac 用户解压原生包后打开 `EMGDesktop.app`。如需自行构建，可下载另附的源码构建包，解压后在包内运行 `bash BUILD-MAC.command`。构建条件和验证方式见[原生打包说明](README-native.md)。下文保留源码包的运行方式及 1.0.0 历史验收背景，当前平台状态以[发布清单](release-manifest.json)和每份制品的构建记录为准。
 
 1.0.0 本地交付是含模型的源码包，使用 Python 3.12 运行。
 当前 Ubuntu 主机与绿联 B 的产品场景和扫描修复已通过真机验证。

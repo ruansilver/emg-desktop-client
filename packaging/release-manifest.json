@@ -1,8 +1,8 @@
 {
   "application": "emg-desktop-client",
   "version": "1.2.3",
-  "delivery_kind": "native_windows_x64_and_macos_arm64_source_build_kit",
-  "acceptance_as_of": "2026-12-26",
+  "delivery_kind": "native_windows_x64_and_macos_arm64",
+  "acceptance_as_of": "2026-12-27",
   "acceptance_status": "see_per_artifact_validation",
   "changes": [
     "Restrict BLE hardware rates to 250, 500, 1000, 1200 and 2000 Hz, confirm dependent changes before downgrading, and require configuration readback and a valid first packet on the current stream before recording",
@@ -43,14 +43,14 @@
       "architecture": "arm64",
       "minimum_os": "13",
       "packaging_qt": "6.11.0",
-      "validation": "Source build kit verified against the release commit, bundled model and SHA-256 file manifest. Hosted ARM64 jobs timed out in the queue. Native build, signing, startup, camera, Keychain and physical BLE checks remain unverified for this version."
+      "validation": "Native ARM64 build passed ad-hoc signature verification, startup self-check, CPU model inference, headless smoke and camera discovery. Apple notarization was not performed. Physical BLE, camera switching and Keychain persistence remain unverified on target hardware."
     }
   },
   "dependency_constraints": "packaging/constraints-runtime.txt",
   "build_tool_requirements": "packaging/requirements-native.txt",
   "build_instructions": "packaging/README-native.md",
   "software_baseline": "source_commit in build-info.json",
-  "artifact_provenance": "The Windows ZIP includes build-info.json and is published with its validation report. The macOS build kit includes SOURCE_COMMIT, build-info.json and SHA256SUMS. Each ZIP has a .zip.sha256 checksum.",
+  "artifact_provenance": "Each native ZIP is published with a platform-specific build-info.json and validation.json. The optional macOS source build kit includes SOURCE_COMMIT, build-info.json and SHA256SUMS. Each ZIP has a .zip.sha256 checksum.",
   "known_unverified_hardware": [
     "Windows (WinRT) real BLE 500/1000 Hz 30-minute steady-state, credentials, and multi-camera",
     "macOS (CoreBluetooth) installation, permissions, real BLE 500/1000 Hz 30-minute steady-state, camera, and Keychain",

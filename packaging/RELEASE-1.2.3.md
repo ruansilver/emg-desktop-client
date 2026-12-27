@@ -1,8 +1,10 @@
 # EMG Desktop 1.2.3
 
-本次更新加强了腕带开采前的检查，改进了缺样统计和停采摘要。查看波形时可以冻结画面、逐道读数，采集仍在后台继续。
+本次更新加强了开始采集前的腕带检查，改进了缺样统计和停采摘要。查看波形时可以冻结画面、逐道读数，采集仍在后台继续。
 
-> **下载提示**　Windows x64 提供可直接运行的应用。macOS ARM64 本次提供含模型的源码构建包。GitHub 未能分配 Mac 运行机，v1.2.3 暂无预编译的 `.app`。需要直接运行的 Mac 用户可继续下载 [v1.2.2 原生应用](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.2.2/emg-desktop-client-1.2.2-darwin-arm64.zip)。
+[下载 Windows x64 应用](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.2.3/emg-desktop-client-1.2.3-windows-x64.zip) · [下载 Mac ARM64 应用](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.2.3/emg-desktop-client-1.2.3-darwin-arm64.zip)
+
+2026 年 12 月 27 日补充发布 Mac 原生应用，与 Windows 版使用相同的 `v1.2.3` 源码。两个应用包均包含运行环境和手部模型。需要自行构建的用户仍可下载 [Mac 源码构建包](https://github.com/ruansilver/emg-desktop-client/releases/download/v1.2.3/emg-desktop-client-1.2.3-macos-arm64-build-kit.zip)。
 
 ## 采集与保存
 
@@ -19,14 +21,14 @@
 
 ## 升级和兼容性
 
-1. 停止采集，保留旧应用目录、配置与实验数据，解压新版本到独立目录。Windows x64 运行 `EMGDesktop/EMGDesktop.exe`。在 macOS 13 及以上的 Apple Silicon 设备上，准备原生 Python 3.12 和 Xcode 命令行工具，进入解压后的构建包目录并运行 `bash BUILD-MAC.command`。首次构建需要联网安装依赖。成功后打开 `dist/native/EMGDesktop.app`。
+1. 停止采集，保留旧应用目录、配置与实验数据，解压新版本到独立目录。Windows x64 运行 `EMGDesktop/EMGDesktop.exe`。使用 macOS 13 或更高版本的 Apple Silicon 设备请解压 Mac 原生应用包，打开 `EMGDesktop.app`。
 2. 本版仅支持 V5 腕带，沿用 **1.2.1 固件、1.2.1 配套平台**和 `schema_version="1.2"` 实验包。尚未升级固件的旧版腕带请继续使用 [v1.1.4](https://github.com/ruansilver/emg-desktop-client/releases/tag/v1.1.4)。
 3. 如果旧版配置的带通范围与采样率冲突，或时长不足以安排一次离散试次，请在启动窗口修正参数，点击“备份并保存”。原文件会备份为同目录下的 `.bak` 文件。取消会退出并保留原文件。若旧配置使用五档以外的硬件采样率，请在连接腕带前重新选择。
 
 ## 验证范围
 
 - **Windows x64**　[原生构建](https://github.com/ruansilver/emg-desktop-client/actions/runs/51966465163)通过启动自检、手部模型 CPU 推理、四进程启动退出和摄像头枚举。运行机未接实体摄像头。应用未签名。ZIP 随附 SHA-256、构建信息和验证记录。
-- **macOS ARM64**　[默认运行机](https://github.com/ruansilver/emg-desktop-client/actions/runs/51962138231)和 [macOS 15 运行机](https://github.com/ruansilver/emg-desktop-client/actions/runs/51966465652)均在排队阶段超时。已核对源码包的 280 个文件、手部模型和提交号，尚未验证 Mac 原生构建、签名或运行。源码包随附 SHA-256。
+- **macOS ARM64**　[原生构建](https://github.com/ruansilver/emg-desktop-client/actions/runs/52033606081)通过签名校验、启动自检、手部模型 CPU 推理、四进程启动退出和摄像头枚举。46 项测试全部通过。运行机未接实体摄像头。应用采用 ad-hoc 签名，未经 Apple 公证，首次打开时可能出现系统安全提示。ZIP 随附 SHA-256、构建信息和验证记录。
 - **Linux**　1,905 项离线测试通过，另排除 1 项会打开真实摄像头的用例。启动自检和四进程模拟运行通过。
 
 本次未在实体腕带上重测。历史 500 Hz 和 1000 Hz 的 30 分钟稳态结果仅适用于 1.2.1 的 Ubuntu 测试组合。Windows 和 macOS 的实体蓝牙采集、多摄像头切换及长时间稳态仍需现场验收。
